@@ -57,6 +57,8 @@ else
   echo "==> Reusing existing kind cluster '$KIND_CLUSTER'"
 fi
 
+# SKIP_BUILD=true skips this block only. The images must then already be in the
+# kind nodes: `make kind-load` builds them and puts them there.
 if [[ "$SKIP_BUILD" != "true" ]]; then
   echo "==> Building static binaries"
   CGO_ENABLED=0 go build -trimpath -o bin/manager ./cmd
@@ -72,13 +74,14 @@ if [[ "$SKIP_BUILD" != "true" ]]; then
 
   echo "==> Loading images into kind cluster '$KIND_CLUSTER'"
   ./hack/kind-load.sh --cluster "$KIND_CLUSTER" "$IMG" "$PLUGIN_TAINTS_IMG" "$BUSYBOX_IMG"
-
-  echo "==> Installing CRDs and deploying controller manager"
-  make install
-  make deploy IMG="$IMG"
-  # Re-trigger a rollout so mutable tags like :dev pick up the freshly loaded image.
-  kubectl -n "$SYSTEM_NAMESPACE" rollout restart deploy/node-health-engine-controller-manager >/dev/null
 fi
+# Runs on every invocation, whatever SKIP_BUILD is: a fresh cluster has neither
+# the CRDs nor the manager, and a changed manifest must reach an existing one.
+echo "==> Installing CRDs and deploying controller manager"
+make install
+make deploy IMG="$IMG"
+# Re-trigger a rollout so mutable tags like :dev pick up the freshly loaded image.
+kubectl -n "$SYSTEM_NAMESPACE" rollout restart deploy/node-health-engine-controller-manager >/dev/null
 
 echo "==> Waiting for controller manager rollout in $SYSTEM_NAMESPACE"
 kubectl -n "$SYSTEM_NAMESPACE" rollout status deploy/node-health-engine-controller-manager --timeout=120s
