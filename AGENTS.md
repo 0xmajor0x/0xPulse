@@ -540,7 +540,9 @@ EOF
   changes into that directory and uses the tools of the main tree: lint with
   `/home/danil/projects/node-health-engine/bin/golangci-lint run ./...`, generate with
   `make manifests generate LOCALBIN=/home/danil/projects/node-health-engine/bin`. Never
-  let make download a second copy of a tool.
+  let make download a second copy of a tool. With a Makefile that is younger than
+  the tools (every fresh worktree) make runs the tool recipes once; they only
+  re-create the symlinks, nothing is rebuilt.
 - **API or RBAC markers changed:** `make manifests generate`, then the drift block
   below (it writes to `/tmp`, never into the tree), then sync `charts/` (T17).
 - **Binaries/images:** `make build build-plugins` then
@@ -605,6 +607,11 @@ go test -tags=integration -v -count=1 -timeout=10m ./test/integration/...
   (count before and after when the tree is not at zero).
 - [ ] `go test -race -count=1 ./...` output pasted verbatim into the report, not
   paraphrased.
+- [ ] The proof is a test that CI runs. What the fake client cannot show
+  (admission, what the API server stores, cache lag, real Pods, a rollout) has a
+  scenario in `test/integration` that fails without the change. A command run by
+  hand on a cluster is triage; it is never reported as verification, by a worker
+  or by the architect.
 - [ ] Every new `internal/engine` function has a table-driven test that includes the
   empty, nil and zero-time inputs; every new controller branch has a fake-client test
   in `internal/controller`.
@@ -657,11 +664,13 @@ go test -tags=integration -v -count=1 -timeout=10m ./test/integration/...
   pull request (`Fixes #N`, based on the branch it was cut from). The architect reviews
   it; requested changes go back to the same worker, the cluster proof is run by the
   architect.
-- **The cluster is used by one worker at a time.** The integration suite and anything
-  that deploys run against `nhe` only when the brief says so. A worker that has to prove
-  something on a fresh cluster creates its own
-  (`kind create cluster --name nhe-<name> --config hack/kind/cluster.yaml`) and deletes
-  it afterwards.
+- **The cluster `nhe` is shared through a lock.** The machine has 7 GB of memory:
+  nobody creates a second kind cluster unless the brief grants one. A command that
+  uses `nhe` runs inside a script that takes `/tmp/nhe-cluster.lock` (`mkdir`, it is
+  atomic), writes its name into `owner` of the lock, and removes the lock in an EXIT
+  trap, also when the command fails. One run per acquisition; image tags of its own,
+  never `:dev`; the reference manager (`nodehealth-engine/manager:dev`) back on the
+  cluster before the lock goes. Never remove a lock whose `owner` is somebody else.
 - **Re-read before every edit.** Another agent may have changed the file since your
   last read; an edit applied to stale content corrupts the file silently.
 - **Never leave the tree broken.** A file that does not compile blocks every other
@@ -721,6 +730,10 @@ be decided and say so. Other agents were editing `checkrun_controller.go`,
 | NHE-30 | MEDIUM | `charts/node-health-engine/templates/deployment.yaml` | FIXED the Pod security context was rendered under `podSecurityContext`, a field that does not exist: a strict API server rejects it, a lenient one drops it, so the manager installed through Helm was not `restricted`. Found by a server-side dry run of the rendered chart; `hack/e2e.sh` runs that check on every e2e run (T21) | (`charts/node-health-engine/templates/deployment.yaml`; `hack/e2e.sh`) |
 | NHE-31 | MEDIUM | `test/integration` | PARTLY FIXED the restart scenario passed on the old process, back-to-back runs failed on a Terminating namespace, unguarded Get+Update conflicted with the engine, and the first scenario tainted the node of the manager: all four are fixed. Open: the queue scenario verifies the per-test cap, not the priority order (unit-tested in `engine.SortPending`); the hot-swap has no barrier before the next trigger; two negative assertions read the Node right after the run is final | (`test/integration/scenarios_test.go`) |
 | NHE-32 | MEDIUM | `cmd/main.go`, manager Deployment | OPEN `LeaderElectionReleaseOnCancel` is set, yet a rolling restart during the e2e suite of 2026-12-20 left the cluster without a manager for about 28 s (lease attempted 21:01:01Z, acquired 21:01:29Z). Hypothesis, not measured: the old manager is terminated only after the new Pod is Ready, and the lease then expires instead of being released. Record the Pod timeline of a rollout and make the handover immediate | (`cmd/main.go`; `config/manager/manager.yaml`) |
+| NHE-33 | HIGH | `.github/workflows` | FIXED (PR #17) the repository uses SHA-256 object ids and `actions/checkout` could not clone it: every workflow, on `main` and on every pull request, failed at "Clone the code" with `couldn't find remote ref <64 hex characters>` (#14). `GIT_DEFAULT_HASH: sha256` on the four clone steps (T25) | (`.github/workflows/*.yml`; T25) |
+| NHE-34 | LOW | `hack/e2e.sh` | FIXED (PR #11) the commit that added the Helm check to the script carried `mode change 100755 => 100644`, so `make e2e` failed on a fresh clone with `Permission denied` (#15). The bit is restored inside that commit; a CI check for it is proposed in #27 | (`hack/e2e.sh`; T26) |
+| NHE-35 | LOW | `.github/workflows` | FIXED (PR #17) a push to a branch with an open pull request started every workflow twice, for `push` and for `pull_request` (#16); the push trigger is limited to `main` | (`.github/workflows/*.yml`; §11) |
+| NHE-36 | HIGH | `hack/e2e.sh`, `Makefile` | OPEN (PR #17, #18) `make e2e` exports `SKIP_BUILD=true`, and the build block of the script was the only place that installed the CRDs and deployed the manager: on a fresh cluster, which is every run of GitHub Actions, the suite never started (`namespaces "node-health-engine-system" not found`). Hidden on the developer machine by the cluster that always had the engine. Fix direction: the deploy leaves the block, busybox goes through `make kind-load` | (`hack/e2e.sh`; `Makefile`; #18) |
 
 ## 11. Environment facts (2026-12-20)
 
@@ -730,6 +743,8 @@ Re-read on 2026-12-20 by reading files only. What is marked "carried over" comes
 - WSL Ubuntu 24.04.5 LTS (carried over); Go 1.27.5 (`/usr/local/go/VERSION`; `go.mod`
   says `go 1.26.0`); `CGO_ENABLED=1` by default and `GOPATH=/home/danil/go` (carried
   over).
+- The WSL VM has 14 cores and 7 GB of memory: two kind clusters of three nodes
+  are the limit, a parallel build is fine and a third cluster is not.
 - Docker 29.10.2 with the containerd image store (T2). kind v0.33.0, kubectl client
   v1.38.0, helm v3.22.2 (tool versions carried over).
 - kind cluster `nhe`: `nhe-control-plane`, `nhe-worker`, `nhe-worker2`. The kubeconfig
@@ -759,7 +774,8 @@ Re-read on 2026-12-20 by reading files only. What is marked "carried over" comes
   `leaderElection.enabled: true`).
 - Repository: `github.com/0xmajor0x/0xPulse` (public), default branch `main`, project
   name 0xPulse (T16). It is a SHA-256 repository (T25): object ids have 64 hex
-  characters.
+  characters. Worktrees of the workers live under `/home/danil/projects/nhe-wt/`
+  (§9); the local directory keeps the old name until the owner renames it.
 - Manager Pod: tolerations `node.kubernetes.io/not-ready` and `unreachable` with
   `tolerationSeconds: 300`, then a keyless `Exists`/`NoExecute` (NHE-29, T19), both in
   the Kustomize manifests and as the chart default; `LeaderElectionReleaseOnCancel` is
