@@ -1,0 +1,47 @@
+{{/*
+RBAC of the "taints" sample plugin: config/samples/rbac-plugin-taints.yaml.
+
+The engine launches the Pod of a Plugin with the ServiceAccount named in the
+Plugin (pod.serviceAccountName). The "taints" plugin reads the Node it runs
+on, so it needs a ServiceAccount with "get" on nodes. The ServiceAccount
+lives in taintsPlugin.namespace, the namespace of the Plugins and NodeTests,
+which is not necessarily the namespace of the release.
+*/}}
+{{- if .Values.taintsPlugin.enabled }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .Values.taintsPlugin.serviceAccountName }}
+  namespace: {{ .Values.taintsPlugin.namespace }}
+  labels:
+    {{- include "node-health-engine.labels" . | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "node-health-engine.fullname" . }}-plugin-taints
+  labels:
+    {{- include "node-health-engine.labels" . | nindent 4 }}
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - nodes
+    verbs:
+      - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "node-health-engine.fullname" . }}-plugin-taints
+  labels:
+    {{- include "node-health-engine.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "node-health-engine.fullname" . }}-plugin-taints
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Values.taintsPlugin.serviceAccountName }}
+    namespace: {{ .Values.taintsPlugin.namespace }}
+{{- end }}

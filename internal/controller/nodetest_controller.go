@@ -1,0 +1,579 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"cmp"
+	"context"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/client-go/tools/record"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	cron "github.com/robfig/cron/v3"
+
+	"github.com/nodehealth-io/node-health-engine/api/v1alpha1"
+	"github.com/nodehealth-io/node-health-engine/internal/engine"
+)
+
+// Condition types of a NodeTest.
+const (
+	// ConditionReady is False while the NodeTest cannot schedule runs.
+	ConditionReady = "Ready"
+	// ConditionExpectations is False when an expectation uses a metric the
+	// Plugin does not declare.
+	ConditionExpectations = "Expectations"
+)
+
+// Reason of the Ready condition.
+const (
+	ReasonReady            = "Ready"
+	ReasonInvalidSchedule  = "InvalidSchedule"
+	ReasonPluginNotFound   = "PluginNotFound"
+	ReasonNoTargetNodes    = "NoTargetNodes"
+	ReasonMetricsDeclared  = "MetricsDeclared"
+	ReasonUndeclaredMetric = "UndeclaredMetric"
+)
+
+// NodeTestReconciler reconciles a NodeTest object. It schedules CheckRuns,
+// derives the state of every target node from the run history and prunes
+// that history.
+type NodeTestReconciler struct {
+	client.Client
+	Scheme   *runtime.Scheme
+	Recorder record.EventRecorder
+}
+
+// +kubebuilder:rbac:groups=nodehealth.io,resources=nodetests,verbs=get;list;watch
+// +kubebuilder:rbac:groups=nodehealth.io,resources=nodetests/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=nodehealth.io,resources=checkruns,verbs=get;list;watch;create;delete
+// +kubebuilder:rbac:groups=nodehealth.io,resources=plugins,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
+
+// Reconcile is part of the main Kubernetes reconciliation loop.
+func (r *NodeTestReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	result, err := r.reconcile(ctx, req)
+	return requeueOnConflict(result, err)
+}
+
+// reconcile schedules whatever cron slot is due, handles a trigger
+// annotation, recomputes the status from the CheckRuns and prunes old runs.
+// It is level triggered: running it twice in a row changes nothing the second
+// time.
+func (r *NodeTestReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+
+	var test v1alpha1.NodeTest
+	if err := r.Get(ctx, req.NamespacedName, &test); err != nil {
+		if apierrors.IsNotFound(err) {
+			engine.DeleteTest(req.Namespace, req.Name)
+		}
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if !test.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, nil
+	}
+
+	var nodes corev1.NodeList
+	if err := r.List(ctx, &nodes); err != nil {
+		return ctrl.Result{}, err
+	}
+	var runs v1alpha1.CheckRunList
+	if err := r.List(ctx, &runs, client.InNamespace(test.Namespace), client.MatchingFields{CheckRunTestIndex: test.Name}); err != nil {
+		return ctrl.Result{}, err
+	}
+	plugin, found, err := r.plugin(ctx, &test)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
+	settings := engine.SettingsOf(&test)
+	targets := engine.SelectNodes(nodes.Items, &test.Spec)
+	before := indexStates(test.Status.Nodes)
+
+	status := *test.Status.DeepCopy()
+	status.ObservedGeneration = test.Generation
+
+	now := time.Now()
+	var requeue time.Duration
+	var scheduleErr error
+	sched, err := engine.ParseSchedule(test.Spec.Schedule, now)
+	if err != nil {
+		scheduleErr = err
+		status.NextScheduleTime = nil
+	} else {
+		if slot, due := dueSlot(sched, &test, &status, now); due {
+			if _, err := r.createRuns(ctx, &test, targets, runs.Items, slot, v1alpha1.TriggerSchedule, nil); err != nil {
+				return ctrl.Result{}, err
+			}
+			log.V(1).Info("Scheduled CheckRuns", "slot", slot.Format(time.RFC3339), "nodes", len(targets))
+			status.LastScheduleTime = &metav1.Time{Time: slot}
+		}
+		status.NextScheduleTime = nil
+		if !test.Spec.Suspend {
+			next := engine.NextSlot(sched, scheduleBase(&test, &status))
+			if !next.After(now) {
+				// Missed slots were skipped (for example by startingDeadlineSeconds);
+				// advance past now so NextScheduleTime points to a future slot.
+				next = engine.NextSlot(sched, now)
+			}
+			status.NextScheduleTime = &metav1.Time{Time: next}
+			requeue = clamp(next.Sub(now)+time.Second, time.Second, time.Hour)
+		}
+	}
+
+	// The trigger annotation fires a run on every target node; the nonce
+	// makes run names deterministic, so a retried reconcile adds nothing.
+	if nonce := test.Annotations[v1alpha1.AnnotationTrigger]; nonce != "" && nonce != status.LastTrigger {
+		created, err := r.createRuns(ctx, &test, targets, runs.Items, now, v1alpha1.TriggerByEvent, func(node string) string {
+			return engine.TriggerRunName(test.Name, node, nonce)
+		})
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		status.LastTrigger = nonce
+		log.Info("Triggered CheckRuns", "created", created, "nodes", len(targets))
+		if !test.Spec.Actions.DisableEvents {
+			r.Recorder.Eventf(&test, corev1.EventTypeNormal, "Triggered",
+				"Created %d run(s) across %d target node(s) through the %s annotation", created, len(targets), v1alpha1.AnnotationTrigger)
+		}
+	}
+
+	status.Nodes = nodeStates(targets, runs.Items, settings)
+	status.Summary = engine.Summarize(status.Nodes)
+	status.Active = countActive(runs.Items)
+	setConditions(&status, &test, found, plugin, targets, scheduleErr)
+
+	if !test.Spec.Actions.DisableEvents {
+		r.emitTransitions(&test, before, status.Nodes)
+	}
+
+	keep := engine.RetentionLimit(settings.HistoryLimit, settings.FailureThreshold, settings.SuccessThreshold)
+	if err := r.prune(ctx, runs.Items, keep); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	if !apiequality.Semantic.DeepEqual(test.Status, status) {
+		test.Status = status
+		if err := r.Status().Update(ctx, &test); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	engine.SetTestStates(&test, test.Spec.Plugin)
+	return ctrl.Result{RequeueAfter: requeue}, nil
+}
+
+// dueSlot returns the cron slot that has to be scheduled now, if any.
+func dueSlot(sched cron.Schedule, test *v1alpha1.NodeTest, status *v1alpha1.NodeTestStatus, now time.Time) (time.Time, bool) {
+	if test.Spec.Suspend {
+		return time.Time{}, false
+	}
+	if status.LastScheduleTime == nil && !test.Spec.DeferFirstRun {
+		// A new test runs right away. A slot that was already missed serves
+		// as the first run so that the schedule stays aligned.
+		if slot, ok := engine.MissedSlot(sched, test.CreationTimestamp.Time, now); ok {
+			return slot, true
+		}
+		return now, true
+	}
+	earliest := scheduleBase(test, status)
+	if deadline := test.Spec.StartingDeadlineSeconds; deadline != nil && *deadline > 0 {
+		if cutoff := now.Add(-time.Duration(*deadline) * time.Second); cutoff.After(earliest) {
+			earliest = cutoff
+		}
+	}
+	return engine.MissedSlot(sched, earliest, now)
+}
+
+// scheduleBase is the instant after which cron slots count as missed.
+func scheduleBase(test *v1alpha1.NodeTest, status *v1alpha1.NodeTestStatus) time.Time {
+	if status.LastScheduleTime != nil {
+		return status.LastScheduleTime.Time
+	}
+	return test.CreationTimestamp.Time
+}
+
+func clamp(d, min, max time.Duration) time.Duration {
+	if d < min {
+		return min
+	}
+	if d > max {
+		return max
+	}
+	return d
+}
+
+// createRuns creates one CheckRun per target node for slot. nameFor overrides
+// the run name; nil means the name of a scheduled run. runs are the runs of
+// the test that already exist. The concurrency policy decides what happens
+// when a node still has an active run. The returned error is nil when every
+// run either exists or was created.
+func (r *NodeTestReconciler) createRuns(ctx context.Context, test *v1alpha1.NodeTest, targets []string, runs []v1alpha1.CheckRun, slot time.Time, trigger v1alpha1.Trigger, nameFor func(string) string) (int, error) {
+	if nameFor == nil {
+		nameFor = func(node string) string { return engine.RunName(test.Name, node, slot) }
+	}
+	active := map[string][]*v1alpha1.CheckRun{}
+	for i := range runs {
+		run := &runs[i]
+		if engine.IsActive(run) {
+			active[run.Spec.Node] = append(active[run.Spec.Node], run)
+		}
+	}
+
+	created := 0
+	for _, node := range targets {
+		name := nameFor(node)
+		busy := false
+		for _, existing := range active[node] {
+			if existing.Name == name {
+				// A retry of a slot whose run already exists: creating it
+				// again is a no-op.
+				continue
+			}
+			switch test.Spec.ConcurrencyPolicy {
+			case v1alpha1.ConcurrencyForbid:
+				busy = true
+			case v1alpha1.ConcurrencyReplace:
+				if err := client.IgnoreNotFound(r.Delete(ctx, existing)); err != nil {
+					return created, err
+				}
+			}
+		}
+		if busy {
+			continue
+		}
+
+		run := &v1alpha1.CheckRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: test.Namespace,
+				Labels: map[string]string{
+					v1alpha1.LabelManaged: "true",
+					v1alpha1.LabelTest:    labelValue(test.Name),
+					v1alpha1.LabelNode:    labelValue(node),
+				},
+			},
+			Spec: v1alpha1.CheckRunSpec{Test: test.Name, Node: node, Trigger: trigger},
+		}
+		if trigger == v1alpha1.TriggerSchedule {
+			run.Spec.ScheduledTime = &metav1.Time{Time: slot}
+		}
+		// Deleting the test deletes its scheduled runs and, through them,
+		// their Pods.
+		if err := controllerutil.SetControllerReference(test, run, r.Scheme); err != nil {
+			return created, err
+		}
+		if err := r.Create(ctx, run); err != nil {
+			if !apierrors.IsAlreadyExists(err) {
+				return created, err
+			}
+		} else {
+			created++
+		}
+	}
+	return created, nil
+}
+
+// labelValue returns v when it is usable as a label value and "" otherwise.
+func labelValue(v string) string {
+	if len(validation.IsValidLabelValue(v)) > 0 {
+		return ""
+	}
+	return v
+}
+
+// plugin returns the Plugin of a test and whether it exists.
+func (r *NodeTestReconciler) plugin(ctx context.Context, test *v1alpha1.NodeTest) (*v1alpha1.Plugin, bool, error) {
+	plugin := &v1alpha1.Plugin{}
+	err := r.Get(ctx, types.NamespacedName{Namespace: test.Namespace, Name: test.Spec.Plugin}, plugin)
+	if apierrors.IsNotFound(err) {
+		return plugin, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return plugin, true, nil
+}
+
+// nodeStates derives the state of every target node from the finished runs.
+func nodeStates(targets []string, runs []v1alpha1.CheckRun, settings engine.Settings) []v1alpha1.NodeState {
+	history := map[string][]engine.RunView{}
+	for i := range runs {
+		run := &runs[i]
+		if !run.Status.Phase.Final() || run.Status.FinishedTime == nil {
+			continue
+		}
+		var metrics map[string]float64
+		if run.Status.Result != nil {
+			metrics = run.Status.Result.Metrics
+		}
+		history[run.Spec.Node] = append(history[run.Spec.Node], engine.RunView{
+			Name:       run.Name,
+			Verdict:    run.Status.Phase.Verdict(),
+			FinishedAt: run.Status.FinishedTime.Time,
+			Reason:     run.Status.Reason,
+			Summary:    summaryOf(run),
+			Metrics:    metrics,
+		})
+	}
+	states := make([]v1alpha1.NodeState, 0, len(targets))
+	for _, node := range targets {
+		runsOfNode := history[node]
+		engine.SortRuns(runsOfNode)
+		state := engine.DeriveNodeState(runsOfNode, settings.FailureThreshold, settings.SuccessThreshold)
+		state.Name = node
+		states = append(states, state)
+	}
+	return states
+}
+
+// summaryOf is the one line description of a finished run.
+func summaryOf(run *v1alpha1.CheckRun) string {
+	if run.Status.Result != nil && run.Status.Result.Summary != "" {
+		return run.Status.Result.Summary
+	}
+	return run.Status.Message
+}
+
+func countActive(runs []v1alpha1.CheckRun) int32 {
+	var active int32
+	for i := range runs {
+		if engine.IsActive(&runs[i]) {
+			active++
+		}
+	}
+	return active
+}
+
+func indexStates(states []v1alpha1.NodeState) map[string]v1alpha1.NodeState {
+	index := make(map[string]v1alpha1.NodeState, len(states))
+	for _, state := range states {
+		index[state.Name] = state
+	}
+	return index
+}
+
+// setConditions fills the Ready and Expectations conditions.
+func setConditions(status *v1alpha1.NodeTestStatus, test *v1alpha1.NodeTest, pluginFound bool, plugin *v1alpha1.Plugin, targets []string, scheduleErr error) {
+	ready := metav1.Condition{
+		Type:               ConditionReady,
+		Status:             metav1.ConditionTrue,
+		Reason:             ReasonReady,
+		Message:            "runs are scheduled",
+		ObservedGeneration: test.Generation,
+	}
+	switch {
+	case scheduleErr != nil:
+		ready.Status, ready.Reason, ready.Message = metav1.ConditionFalse, ReasonInvalidSchedule, scheduleErr.Error()
+	case !pluginFound:
+		ready.Status, ready.Reason, ready.Message = metav1.ConditionFalse, ReasonPluginNotFound,
+			"Plugin "+test.Spec.Plugin+" does not exist in namespace "+test.Namespace
+	case len(targets) == 0:
+		ready.Status, ready.Reason, ready.Message = metav1.ConditionFalse, ReasonNoTargetNodes, "no node is targeted by the test"
+	}
+	meta.SetStatusCondition(&status.Conditions, ready)
+
+	expectations := metav1.Condition{
+		Type:               ConditionExpectations,
+		Status:             metav1.ConditionTrue,
+		Reason:             ReasonMetricsDeclared,
+		Message:            "every expectation uses a declared metric",
+		ObservedGeneration: test.Generation,
+	}
+	if pluginFound && len(plugin.Spec.Outputs) > 0 {
+		declared := map[string]bool{}
+		for _, output := range plugin.Spec.Outputs {
+			declared[output.Name] = true
+		}
+		var missing []string
+		for _, expectation := range test.Spec.Expect {
+			if !declared[expectation.Metric] {
+				missing = append(missing, expectation.Metric)
+			}
+		}
+		if len(missing) > 0 {
+			expectations.Status, expectations.Reason = metav1.ConditionFalse, ReasonUndeclaredMetric
+			expectations.Message = "metrics not declared by Plugin " + plugin.Name + ": " + strings.Join(missing, ", ")
+		}
+	}
+	meta.SetStatusCondition(&status.Conditions, expectations)
+}
+
+// emitTransitions reports nodes that started or stopped failing. The event
+// message carries the plugin summary, so it is cut like every other.
+func (r *NodeTestReconciler) emitTransitions(test *v1alpha1.NodeTest, before map[string]v1alpha1.NodeState, states []v1alpha1.NodeState) {
+	for _, state := range states {
+		old, had := before[state.Name]
+		switch {
+		case state.Failing && (!had || !old.Failing):
+			r.Recorder.Eventf(test, corev1.EventTypeWarning, "NodeCheckFailed", "%s",
+				truncateUTF8("Node "+state.Name+" fails: "+describe(state), 1000))
+		case had && old.Failing && !state.Failing:
+			r.Recorder.Eventf(test, corev1.EventTypeNormal, "NodeRecovered", "%s",
+				truncateUTF8("Node "+state.Name+" passes again: "+describe(state), 1000))
+		}
+	}
+}
+
+func describe(state v1alpha1.NodeState) string {
+	text := state.Summary
+	if state.Reason != "" {
+		if text != "" {
+			text += " (" + state.Reason + ")"
+		} else {
+			text = state.Reason
+		}
+	}
+	if text == "" {
+		text = "no verdict"
+	}
+	return text
+}
+
+// prune keeps the newest keep finished runs per node and deletes the rest.
+// Their Pods go with them through the owner reference.
+func (r *NodeTestReconciler) prune(ctx context.Context, runs []v1alpha1.CheckRun, keep int32) error {
+	var finished []v1alpha1.CheckRun
+	for i := range runs {
+		if runs[i].Status.Phase.Final() {
+			finished = append(finished, runs[i])
+		}
+	}
+	slices.SortFunc(finished, func(a, b v1alpha1.CheckRun) int {
+		if a.Status.FinishedTime != nil && b.Status.FinishedTime != nil {
+			if c := b.Status.FinishedTime.Compare(a.Status.FinishedTime.Time); c != 0 {
+				return c
+			}
+		}
+		return cmp.Compare(b.Name, a.Name)
+	})
+	kept := map[string]int32{}
+	for i := range finished {
+		run := &finished[i]
+		if kept[run.Spec.Node] < keep {
+			kept[run.Spec.Node]++
+			continue
+		}
+		if err := r.Delete(ctx, run); client.IgnoreNotFound(err) != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SetupWithManager sets up the controller with the Manager. The NodeTest is
+// reconciled when its runs, its Plugin or any Node changes, and again when
+// the next cron slot is due.
+func (r *NodeTestReconciler) SetupWithManager(mgr ctrl.Manager, concurrency int) error {
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&v1alpha1.NodeTest{}).
+		Named("nodetest").
+		Watches(&v1alpha1.CheckRun{}, handler.EnqueueRequestsFromMapFunc(runToTest)).
+		Watches(&v1alpha1.Plugin{}, handler.EnqueueRequestsFromMapFunc(r.testsUsingPlugin),
+			builder.WithPredicates(predicate.ResourceVersionChangedPredicate{})).
+		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(r.allTests),
+			builder.WithPredicates(nodeUpdatesOnly())).
+		WithOptions(controller.Options{MaxConcurrentReconciles: concurrency}).
+		Complete(r)
+}
+
+func runToTest(_ context.Context, obj client.Object) []reconcile.Request {
+	run, ok := obj.(*v1alpha1.CheckRun)
+	if !ok {
+		return nil
+	}
+	return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.Test}}}
+}
+
+func (r *NodeTestReconciler) testsUsingPlugin(ctx context.Context, plugin client.Object) []reconcile.Request {
+	var tests v1alpha1.NodeTestList
+	if err := r.List(ctx, &tests, client.InNamespace(plugin.GetNamespace()), client.MatchingFields{NodeTestPluginIndex: plugin.GetName()}); err != nil {
+		return nil
+	}
+	return requestsFor(tests.Items)
+}
+
+func (r *NodeTestReconciler) allTests(ctx context.Context, _ client.Object) []reconcile.Request {
+	var tests v1alpha1.NodeTestList
+	if err := r.List(ctx, &tests); err != nil {
+		return nil
+	}
+	return requestsFor(tests.Items)
+}
+
+func requestsFor(tests []v1alpha1.NodeTest) []reconcile.Request {
+	requests := make([]reconcile.Request, 0, len(tests))
+	for i := range tests {
+		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&tests[i])})
+	}
+	return requests
+}
+
+// nodeUpdatesOnly is a predicate for Node watches that ignores updates which
+// only move heartbeat timestamps, so that the periodic kubelet updates do not
+// reconcile every NodeTest.
+func nodeUpdatesOnly() predicate.Predicate {
+	return predicate.Funcs{
+		UpdateFunc: func(e event.TypedUpdateEvent[client.Object]) bool {
+			oldNode, oldOK := e.ObjectOld.(*corev1.Node)
+			newNode, newOK := e.ObjectNew.(*corev1.Node)
+			if !oldOK || !newOK {
+				return true
+			}
+			return nodeFingerprint(oldNode) != nodeFingerprint(newNode)
+		},
+	}
+}
+
+// nodeFingerprint is the part of a Node the engine reacts to: schedulability,
+// taints, labels and the state of the conditions, without timestamps.
+func nodeFingerprint(node *corev1.Node) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "unschedulable=%t;", node.Spec.Unschedulable)
+	for _, taint := range node.Spec.Taints {
+		fmt.Fprintf(&b, "taint=%s=%s:%s;", taint.Key, taint.Value, taint.Effect)
+	}
+	for _, label := range slices.Sorted(maps.Keys(node.Labels)) {
+		fmt.Fprintf(&b, "label=%s=%s;", label, node.Labels[label])
+	}
+	for _, condition := range node.Status.Conditions {
+		fmt.Fprintf(&b, "condition=%s:%s;", condition.Type, condition.Status)
+	}
+	return b.String()
+}

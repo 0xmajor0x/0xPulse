@@ -1,0 +1,64 @@
+{{/*
+RBAC of the secure metrics endpoint (metrics.enabled and metrics.secure).
+
+The manager authenticates and authorizes every request to /metrics with a
+TokenReview and a SubjectAccessReview: it needs the metrics-auth ClusterRole.
+The requesting ServiceAccount needs the metrics-reader ClusterRole; bind it
+to the ServiceAccount of your scraper, the chart does not, because that
+ServiceAccount is not known here:
+
+  kubectl create clusterrolebinding <name> \
+    --clusterrole=<fullname>-metrics-reader \
+    --serviceaccount=<namespace>:<serviceaccount>
+
+The rules are the ones of config/rbac/metrics_auth_role.yaml and
+config/rbac/metrics_reader_role.yaml.
+*/}}
+{{- if and .Values.metrics.enabled .Values.metrics.secure .Values.rbac.create -}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "node-health-engine.fullname" . }}-metrics-auth-role
+  labels:
+    {{- include "node-health-engine.labels" . | nindent 4 }}
+rules:
+- apiGroups:
+  - authentication.k8s.io
+  resources:
+  - tokenreviews
+  verbs:
+  - create
+- apiGroups:
+  - authorization.k8s.io
+  resources:
+  - subjectaccessreviews
+  verbs:
+  - create
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "node-health-engine.fullname" . }}-metrics-auth-rolebinding
+  labels:
+    {{- include "node-health-engine.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "node-health-engine.fullname" . }}-metrics-auth-role
+subjects:
+- kind: ServiceAccount
+  name: {{ include "node-health-engine.serviceAccountName" . }}
+  namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "node-health-engine.fullname" . }}-metrics-reader
+  labels:
+    {{- include "node-health-engine.labels" . | nindent 4 }}
+rules:
+- nonResourceURLs:
+  - /metrics
+  verbs:
+  - get
+{{- end }}

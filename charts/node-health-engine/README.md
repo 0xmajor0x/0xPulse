@@ -1,0 +1,55 @@
+# node-health-engine Helm Chart
+
+Installs the `node-health-engine` Kubernetes operator, its four CRDs (`Plugin`, `NodeTest`, `CheckRun`, `NodeHealth`), RBAC, metrics service, and optional Prometheus `ServiceMonitor`, Prometheus alerting rules (`PrometheusRule`) and `taints` plugin RBAC.
+
+## Install
+
+```sh
+helm install node-health-engine ./charts/node-health-engine \
+  --namespace node-health-engine-system \
+  --create-namespace
+```
+
+## Key Values
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `image.repository` | `nodehealth-engine/manager` | Operator container image repository |
+| `image.tag` | `dev` | Operator image tag |
+| `replicaCount` | `1` | Controller manager replicas |
+| `leaderElection.enabled` | `true` | Enable leader election |
+| `queue.maxConcurrentRuns` | `20` | Global concurrent CheckRuns limit (`0` = unlimited) |
+| `queue.maxConcurrentPerNode` | `2` | Per-node concurrent CheckRuns limit (`0` = unlimited) |
+| `queue.podStartTimeout` | `30s` | Timeout waiting for plugin Pod container start |
+| `queue.keepFailedPods` | `false` | Keep failed plugin Pods for debugging |
+| `metrics.enabled` | `true` | Enable metrics endpoint & Service |
+| `metrics.secure` | `true` | Serve metrics over HTTPS with authn/authz |
+| `metrics.serviceMonitor.enabled` | `false` | Create Prometheus Operator `ServiceMonitor` |
+| `metrics.serviceMonitor.labels` | `{}` | Labels Prometheus selects ServiceMonitors by (e.g. `release: kube-prometheus-stack`) |
+| `metrics.prometheusRule.enabled` | `false` | Create a Prometheus Operator `PrometheusRule` with the alerting rules of the engine |
+| `metrics.prometheusRule.labels` | `{}` | Labels Prometheus selects rules by (e.g. `release: kube-prometheus-stack`) |
+| `pprof.enabled` | `false` | Enable pprof debug server |
+| `taintsPlugin.enabled` | `false` | Create `ServiceAccount` and `nodes get` RBAC for the `taints` plugin |
+
+## Alerting rules
+
+With `metrics.prometheusRule.enabled=true` the chart installs the alerting rules of the engine as a `PrometheusRule`: a node that is `Unhealthy` or `Degraded`, a high share of runs ending in `Error` or `TimedOut`, a queue backlog, slow runs, and metrics that stopped arriving. Prometheus loads only the rules that carry the labels of its `ruleSelector`, and scrapes only the ServiceMonitors of its `serviceMonitorSelector`, so set both:
+
+```sh
+helm upgrade --install node-health-engine ./charts/node-health-engine \
+  --namespace node-health-engine-system --create-namespace \
+  --set metrics.serviceMonitor.enabled=true \
+  --set metrics.prometheusRule.enabled=true \
+  --set-json 'metrics.serviceMonitor.labels={"release":"kube-prometheus-stack"}' \
+  --set-json 'metrics.prometheusRule.labels={"release":"kube-prometheus-stack"}'
+```
+
+The rules are the ones of `config/prometheus/alerts.yaml` (the kustomize deployment applies the same file); their expressions are listed in the [README](../../README.md#observability-and-prometheus-metrics).
+
+## Uninstall
+
+```sh
+helm uninstall node-health-engine --namespace node-health-engine-system
+```
+
+Note: Helm does not delete CRDs automatically on uninstall. Any `nodehealth.io/*` labels or taints placed on nodes while tests are failing are automatically removed if you delete the `NodeTest`s (or set `spec.suspend: true` after recovery) before uninstalling the operator.

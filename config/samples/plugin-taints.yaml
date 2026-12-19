@@ -1,0 +1,26 @@
+# The taints plugin: a Go plugin built from pkg/sdk that counts the taints
+# of the node it runs on.
+apiVersion: nodehealth.io/v1alpha1
+kind: Plugin
+metadata:
+  name: taints
+spec:
+  displayName: Taints
+  description: Counts the taints of a node and reports them as metrics.
+  pod:
+    image: nodehealth-engine/plugin-taints:dev
+    # The plugin reads the Node object, so it needs an identity with RBAC
+    # (see rbac-plugin-taints.yaml) and a token for it.
+    serviceAccountName: plugin-taints
+    automountServiceAccountToken: true
+  outputs:
+    - name: taints
+      description: Number of taints after applying the ignore filters.
+    - name: taints_total
+      description: Number of taints on the node before filtering.
+    - name: taints_no_schedule
+      description: Counted taints with effect NoSchedule.
+    - name: taints_no_execute
+      description: Counted taints with effect NoExecute.
+    - name: taints_prefer_no_schedule
+      description: Counted taints with effect PreferNoSchedule.

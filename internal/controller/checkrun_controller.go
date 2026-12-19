@@ -1,0 +1,642 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/record"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+
+	"github.com/nodehealth-io/node-health-engine/api/v1alpha1"
+	"github.com/nodehealth-io/node-health-engine/internal/engine"
+)
+
+// Tunables of the executor that are not exposed as flags.
+const (
+	// watchInterval is how often an active run is looked at again, so that
+	// timeouts and stuck Pods are noticed without waiting for an event.
+	watchInterval = 2 * time.Second
+	// podGrace is added to the test timeout before the engine gives up on a
+	// Pod the kubelet has not stopped yet.
+	podGrace = 15 * time.Second
+	// logGrace is how long the engine keeps retrying to read the output of a
+	// finished Pod before it records the run as an error.
+	logGrace = 30 * time.Second
+	// maxLogBytes is how much of the Pod output is read.
+	maxLogBytes = 1 << 20
+	// logTailBytes is how much of the output is kept on the CheckRun.
+	logTailBytes = 4096
+	// maxPodAttempts is how many Pods the engine creates for one run before
+	// it gives up.
+	maxPodAttempts = 3
+)
+
+// CheckRunReconciler reconciles a CheckRun object. It is both the queue
+// dispatcher, which moves Pending runs to Running while capacity lasts, and
+// the executor, which launches the plugin Pod of a Running run and records
+// the outcome.
+type CheckRunReconciler struct {
+	client.Client
+	Scheme   *runtime.Scheme
+	Recorder record.EventRecorder
+
+	// MaxConcurrentRuns limits the runs that are Running at the same time
+	// across all NodeTests. Zero means unlimited.
+	MaxConcurrentRuns int
+	// MaxConcurrentPerNode limits the runs that are Running at the same time
+	// on one node. Zero means unlimited.
+	MaxConcurrentPerNode int
+	// PodStartTimeout is how long a plugin Pod may take to start its
+	// container before the run fails as stuck.
+	PodStartTimeout time.Duration
+	// KeepFailedPods leaves the plugin Pod of runs that did not succeed in
+	// place for debugging.
+	KeepFailedPods bool
+	// LogReader reads the output of a plugin Pod. It defaults to the
+	// Kubernetes API and is replaced in unit tests.
+	LogReader func(ctx context.Context, namespace, name string, opts *corev1.PodLogOptions) (io.ReadCloser, error)
+
+	// dispatchMu serializes dispatch so parallel reconciles cannot admit more
+	// runs than the concurrency limits while informer cache updates lag behind.
+	dispatchMu       sync.Mutex
+	admittedInFlight map[types.NamespacedName]struct{}
+}
+
+// +kubebuilder:rbac:groups=nodehealth.io,resources=checkruns,verbs=get;list;watch;patch
+// +kubebuilder:rbac:groups=nodehealth.io,resources=checkruns/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=nodehealth.io,resources=nodetests,verbs=get;list;watch
+// +kubebuilder:rbac:groups=nodehealth.io,resources=plugins,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;delete
+// +kubebuilder:rbac:groups="",resources=pods/log,verbs=get
+// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
+
+// Reconcile is part of the main Kubernetes reconciliation loop.
+func (r *CheckRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	result, err := r.reconcile(ctx, req)
+	return requeueOnConflict(result, err)
+}
+
+// reconcile gives a Pending run a chance to be dispatched, looks after the
+// Pod of a Running run and does nothing for a final run.
+func (r *CheckRunReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+
+	var run v1alpha1.CheckRun
+	if err := r.Get(ctx, req.NamespacedName, &run); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if !run.DeletionTimestamp.IsZero() || run.Status.Phase.Final() {
+		return ctrl.Result{}, nil
+	}
+
+	if run.Status.Phase != v1alpha1.CheckRunRunning {
+		admitted, err := r.dispatch(ctx)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		// Work on the object the dispatcher updated: reading it back from the
+		// informer cache could still return the version from before the
+		// status write.
+		started, ok := admitted[req.NamespacedName]
+		if !ok {
+			// Still queued, or failed while being dispatched. Come back with
+			// the next tick.
+			return ctrl.Result{RequeueAfter: watchInterval}, nil
+		}
+		run = *started
+		log.V(1).Info("Dispatched CheckRun", "queueDuration", run.Status.QueueDuration.Duration.String())
+	}
+
+	if err := r.execute(ctx, &run); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: watchInterval}, nil
+}
+
+// dispatch moves Pending runs to Running while the concurrency limits allow
+// it and returns the keys of the runs it dispatched. Pending runs whose
+// NodeTest or Plugin is gone fail right away instead of waiting for capacity.
+// The map holds the runs that were dispatched, with their updated status.
+func (r *CheckRunReconciler) dispatch(ctx context.Context) (map[types.NamespacedName]*v1alpha1.CheckRun, error) {
+	r.dispatchMu.Lock()
+	defer r.dispatchMu.Unlock()
+
+	log := logf.FromContext(ctx)
+
+	var pending, running v1alpha1.CheckRunList
+	if err := r.List(ctx, &pending, client.MatchingFields{CheckRunPhaseIndex: string(v1alpha1.CheckRunPending)}); err != nil {
+		return nil, err
+	}
+	if err := r.List(ctx, &running, client.MatchingFields{CheckRunPhaseIndex: string(v1alpha1.CheckRunRunning)}); err != nil {
+		return nil, err
+	}
+	engine.SetActive(len(pending.Items), len(running.Items))
+
+	tests := map[types.NamespacedName]*v1alpha1.NodeTest{}
+	plugins := map[types.NamespacedName]*v1alpha1.Plugin{}
+
+	// Track runs admitted in a previous dispatch whose status update may not
+	// yet have reached the informer cache as Running.
+	pendingKeys := make(map[types.NamespacedName]bool, len(pending.Items))
+	for i := range pending.Items {
+		pendingKeys[client.ObjectKeyFromObject(&pending.Items[i])] = true
+	}
+	inFlight := make(map[types.NamespacedName]*v1alpha1.CheckRun)
+	for i := range pending.Items {
+		run := &pending.Items[i]
+		key := client.ObjectKeyFromObject(run)
+		if _, tracked := r.admittedInFlight[key]; tracked {
+			inFlight[key] = run
+		}
+	}
+	for key := range r.admittedInFlight {
+		if !pendingKeys[key] {
+			delete(r.admittedInFlight, key)
+		}
+	}
+
+	budget := engine.NewBudget(r.MaxConcurrentRuns, r.MaxConcurrentPerNode)
+	for i := range running.Items {
+		run := &running.Items[i]
+		if !engine.IsActive(run) {
+			continue
+		}
+		if _, already := inFlight[client.ObjectKeyFromObject(run)]; already {
+			continue
+		}
+		test, err := r.lookupTest(ctx, run, tests)
+		if err != nil {
+			return nil, err
+		}
+		limit := int32(0)
+		if test != nil {
+			limit = engine.SettingsOf(test).MaxConcurrent
+		}
+		budget.Add(run, limit)
+	}
+	for _, run := range inFlight {
+		test, err := r.lookupTest(ctx, run, tests)
+		if err != nil {
+			return nil, err
+		}
+		limit := int32(0)
+		if test != nil {
+			limit = engine.SettingsOf(test).MaxConcurrent
+		}
+		budget.Add(run, limit)
+	}
+
+	candidates := make([]engine.Candidate, 0, len(pending.Items))
+	admitted := map[types.NamespacedName]*v1alpha1.CheckRun{}
+	for i := range pending.Items {
+		run := &pending.Items[i]
+		if !engine.IsActive(run) {
+			continue
+		}
+		if _, already := inFlight[client.ObjectKeyFromObject(run)]; already {
+			continue
+		}
+		test, err := r.lookupTest(ctx, run, tests)
+		if err != nil {
+			return nil, err
+		}
+		if test == nil {
+			log.Error(nil, "NodeTest of pending CheckRun is gone", "checkRun", run.Name, "nodeTest", run.Spec.Test)
+			_ = r.finish(ctx, run, v1alpha1.CheckRunError, engine.ReasonTestNotFound,
+				fmt.Sprintf("NodeTest %q was deleted before the run was dispatched", run.Spec.Test))
+			continue
+		}
+		// Best effort: without it the run only outlives its NodeTest.
+		if err := r.adopt(ctx, run, test); err != nil {
+			log.Error(err, "Could not make the NodeTest the owner of the CheckRun", "checkRun", run.Name, "nodeTest", test.Name)
+		}
+		settings := engine.SettingsOf(test)
+		candidates = append(candidates, engine.Candidate{Run: run, Priority: settings.Priority, MaxConcurrent: settings.MaxConcurrent})
+	}
+	engine.SortPending(candidates)
+
+	for _, candidate := range candidates {
+		run := candidate.Run
+		if !budget.Fits(run, candidate.MaxConcurrent) {
+			continue
+		}
+		test := tests[types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.Test}]
+		plugin, err := r.lookupPlugin(ctx, run.Namespace, test.Spec.Plugin, plugins)
+		if err != nil {
+			return admitted, err
+		}
+		if plugin == nil {
+			log.Error(nil, "Plugin of pending CheckRun is gone", "checkRun", run.Name, "plugin", test.Spec.Plugin)
+			_ = r.finish(ctx, run, v1alpha1.CheckRunError, engine.ReasonPluginNotFound,
+				fmt.Sprintf("Plugin %q of NodeTest %q does not exist", test.Spec.Plugin, run.Spec.Test))
+			continue
+		}
+		// Params that are not a JSON object can never reach a plugin.
+		if _, err := engine.BuildInput(run, test, plugin, time.Now()); err != nil {
+			_ = r.finish(ctx, run, v1alpha1.CheckRunError, engine.ReasonInvalidParams, err.Error())
+			continue
+		}
+		if err := r.start(ctx, run, test, plugin); err != nil {
+			if !apierrors.IsConflict(err) {
+				log.Error(err, "Could not dispatch CheckRun", "checkRun", run.Name)
+			}
+			continue
+		}
+		budget.Reserve(run, candidate.MaxConcurrent)
+		key := client.ObjectKeyFromObject(run)
+		if r.admittedInFlight == nil {
+			r.admittedInFlight = map[types.NamespacedName]struct{}{}
+		}
+		r.admittedInFlight[key] = struct{}{}
+		admitted[key] = run
+	}
+	return admitted, nil
+}
+
+// lookupPlugin returns the Plugin of a test, or nil when it does not exist.
+func (r *CheckRunReconciler) lookupPlugin(ctx context.Context, namespace, name string, cache map[types.NamespacedName]*v1alpha1.Plugin) (*v1alpha1.Plugin, error) {
+	key := types.NamespacedName{Namespace: namespace, Name: name}
+	if plugin, ok := cache[key]; ok {
+		return plugin, nil
+	}
+	plugin := &v1alpha1.Plugin{}
+	err := r.Get(ctx, key, plugin)
+	if apierrors.IsNotFound(err) {
+		cache[key] = nil
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	cache[key] = plugin
+	return plugin, nil
+}
+
+// lookupTest returns the NodeTest of a run, or nil when it was deleted.
+func (r *CheckRunReconciler) lookupTest(ctx context.Context, run *v1alpha1.CheckRun, cache map[types.NamespacedName]*v1alpha1.NodeTest) (*v1alpha1.NodeTest, error) {
+	key := types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.Test}
+	if test, ok := cache[key]; ok {
+		return test, nil
+	}
+	test := &v1alpha1.NodeTest{}
+	err := r.Get(ctx, key, test)
+	if apierrors.IsNotFound(err) {
+		cache[key] = nil
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	cache[key] = test
+	return test, nil
+}
+
+// start moves a run out of the queue.
+func (r *CheckRunReconciler) start(ctx context.Context, run *v1alpha1.CheckRun, test *v1alpha1.NodeTest, plugin *v1alpha1.Plugin) error {
+	settings := engine.SettingsOf(test)
+	now := time.Now()
+	waited := now.Sub(run.CreationTimestamp.Time)
+	priority := settings.Priority
+
+	run.Status.Phase = v1alpha1.CheckRunRunning
+	run.Status.StartedTime = &metav1.Time{Time: now}
+	run.Status.QueueDuration = &metav1.Duration{Duration: waited}
+	run.Status.Plugin = plugin.Name
+	run.Status.Image = plugin.Spec.Pod.Image
+	run.Status.Priority = &priority
+	if err := r.Status().Update(ctx, run); err != nil {
+		return err
+	}
+	engine.ObserveDispatch(run, waited.Seconds())
+	return nil
+}
+
+// adopt makes the NodeTest the controller owner of a run that has none. Runs
+// the engine schedules get their owner at creation; a run created by hand
+// does not, so it would outlive its NodeTest and count as history for a test
+// created later under the same name. A run another controller owns is left
+// to it.
+func (r *CheckRunReconciler) adopt(ctx context.Context, run *v1alpha1.CheckRun, test *v1alpha1.NodeTest) error {
+	if metav1.GetControllerOf(run) != nil {
+		return nil
+	}
+	patched := run.DeepCopy()
+	if err := controllerutil.SetControllerReference(test, patched, r.Scheme); err != nil {
+		return err
+	}
+	if err := r.Patch(ctx, patched, client.MergeFrom(run)); err != nil {
+		return err
+	}
+	// The status write that follows must carry the version of this patch.
+	run.OwnerReferences = patched.OwnerReferences
+	run.ResourceVersion = patched.ResourceVersion
+	return nil
+}
+
+// execute drives the plugin Pod of a Running run.
+func (r *CheckRunReconciler) execute(ctx context.Context, run *v1alpha1.CheckRun) error {
+	test := &v1alpha1.NodeTest{}
+	err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.Test}, test)
+	if apierrors.IsNotFound(err) {
+		return r.finish(ctx, run, v1alpha1.CheckRunError, engine.ReasonTestNotFound,
+			fmt.Sprintf("NodeTest %q was deleted while the run was active", run.Spec.Test))
+	}
+	if err != nil {
+		return err
+	}
+	plugin := &v1alpha1.Plugin{}
+	err = r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: test.Spec.Plugin}, plugin)
+	if apierrors.IsNotFound(err) {
+		return r.finish(ctx, run, v1alpha1.CheckRunError, engine.ReasonPluginNotFound,
+			fmt.Sprintf("Plugin %q was deleted while the run was active", test.Spec.Plugin))
+	}
+	if err != nil {
+		return err
+	}
+	settings := engine.SettingsOf(test)
+
+	pod := &corev1.Pod{}
+	key := client.ObjectKey{Namespace: run.Namespace, Name: engine.PodName(run.UID, run.Namespace, run.Name)}
+	err = r.Get(ctx, key, pod)
+	switch {
+	case apierrors.IsNotFound(err):
+		return r.ensurePod(ctx, run, test, plugin, settings)
+	case err != nil:
+		return err
+	case !pod.DeletionTimestamp.IsZero():
+		// The Pod is going away; the next look either finds it gone and
+		// recreates it, or sees the run time out.
+		return nil
+	}
+
+	if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+		return r.collect(ctx, run, test, pod)
+	}
+
+	elapsed := time.Since(startedAt(run))
+	if reason := engine.FatalWaitingReason(pod); reason != "" {
+		if err := r.finish(ctx, run, v1alpha1.CheckRunError, reason, waitingMessage(pod)); err != nil {
+			return err
+		}
+		return r.cleanupFailedPod(ctx, pod)
+	}
+	if elapsed > settings.Timeout+podGrace {
+		if err := r.finish(ctx, run, v1alpha1.CheckRunTimedOut, engine.ReasonDeadlineExceeded,
+			fmt.Sprintf("the plugin Pod did not finish within %s", settings.Timeout)); err != nil {
+			return err
+		}
+		return r.cleanupFailedPod(ctx, pod)
+	}
+	if pod.Status.Phase != corev1.PodRunning && elapsed > r.PodStartTimeout {
+		if err := r.finish(ctx, run, v1alpha1.CheckRunError, engine.ReasonPodStuck,
+			fmt.Sprintf("the plugin Pod did not start within %s: %s", r.PodStartTimeout, waitingMessage(pod))); err != nil {
+			return err
+		}
+		return r.cleanupFailedPod(ctx, pod)
+	}
+	return nil
+}
+
+func startedAt(run *v1alpha1.CheckRun) time.Time {
+	if run.Status.StartedTime != nil {
+		return run.Status.StartedTime.Time
+	}
+	return run.CreationTimestamp.Time
+}
+
+func (r *CheckRunReconciler) cleanupFailedPod(ctx context.Context, pod *corev1.Pod) error {
+	if r.KeepFailedPods {
+		return nil
+	}
+	return r.deletePod(ctx, pod)
+}
+
+// ensurePod creates the plugin Pod of a run that does not have one yet.
+func (r *CheckRunReconciler) ensurePod(ctx context.Context, run *v1alpha1.CheckRun, test *v1alpha1.NodeTest, plugin *v1alpha1.Plugin, settings engine.Settings) error {
+	if elapsed := time.Since(startedAt(run)); elapsed > settings.Timeout+podGrace {
+		return r.finish(ctx, run, v1alpha1.CheckRunTimedOut, engine.ReasonDeadlineExceeded,
+			fmt.Sprintf("the plugin Pod is gone and %s passed", settings.Timeout))
+	}
+	if run.Status.Attempts >= maxPodAttempts {
+		return r.finish(ctx, run, v1alpha1.CheckRunError, engine.ReasonPodLost,
+			fmt.Sprintf("the plugin Pod disappeared %d times", run.Status.Attempts))
+	}
+	input, err := engine.BuildInput(run, test, plugin, time.Now().Add(settings.Timeout))
+	if err != nil {
+		return r.finish(ctx, run, v1alpha1.CheckRunError, engine.ReasonInvalidParams, err.Error())
+	}
+	pod, err := engine.BuildPod(run, test, plugin, input, settings.Timeout)
+	if err != nil {
+		return err
+	}
+	if err := controllerutil.SetControllerReference(run, pod, r.Scheme); err != nil {
+		return err
+	}
+	if err := r.Create(ctx, pod); err != nil && !apierrors.IsAlreadyExists(err) {
+		if apierrors.IsInvalid(err) || apierrors.IsForbidden(err) || apierrors.IsBadRequest(err) {
+			return r.finish(ctx, run, v1alpha1.CheckRunError, engine.ReasonPodRejected,
+				fmt.Sprintf("the API server rejected the plugin Pod: %v", err))
+		}
+		return err
+	}
+	run.Status.Attempts++
+	return r.Status().Update(ctx, run)
+}
+
+// collect reads the output of a finished plugin Pod and records the outcome.
+func (r *CheckRunReconciler) collect(ctx context.Context, run *v1alpha1.CheckRun, test *v1alpha1.NodeTest, pod *corev1.Pod) error {
+	output, err := r.readLogs(ctx, pod)
+	if err != nil {
+		if time.Since(startedAt(run)) > engine.SettingsOf(test).Timeout+logGrace {
+			return r.finish(ctx, run, v1alpha1.CheckRunError, engine.ReasonLogsUnavailable, err.Error())
+		}
+		// The kubelet may not have the logs ready yet; try again.
+		return err
+	}
+	outcome := engine.Outcome{Output: output, PodReason: pod.Status.Reason, PodMessage: pod.Status.Message}
+	if terminated, ok := engine.TerminatedState(pod); ok {
+		outcome.Terminated = true
+		outcome.ExitCode = terminated.ExitCode
+		outcome.TerminatedReason = terminated.Reason
+	}
+	judgment := engine.Judge(outcome, test.Spec.Expect)
+
+	now := time.Now()
+	duration := now.Sub(startedAt(run))
+	exitCode := outcome.ExitCode
+	run.Status.Phase = judgment.Phase
+	run.Status.Reason = judgment.Reason
+	run.Status.Message = judgment.Message
+	run.Status.FinishedTime = &metav1.Time{Time: now}
+	run.Status.Duration = &metav1.Duration{Duration: duration}
+	run.Status.Result = judgment.Result
+	run.Status.Expectations = judgment.Expectations
+	if outcome.Terminated {
+		run.Status.ExitCode = &exitCode
+	}
+	if judgment.Phase != v1alpha1.CheckRunSucceeded {
+		run.Status.Log = engine.Tail(output, logTailBytes)
+	}
+	if err := r.Status().Update(ctx, run); err != nil {
+		return err
+	}
+	r.record(run)
+	if judgment.Phase != v1alpha1.CheckRunSucceeded {
+		if !r.KeepFailedPods {
+			if err := r.deletePod(ctx, pod); err != nil {
+				return err
+			}
+		}
+	} else if err := r.deletePod(ctx, pod); err != nil {
+		return err
+	}
+	// The run freed capacity: let the next ones through instead of waiting
+	// for their next tick.
+	if _, err := r.dispatch(ctx); err != nil {
+		return err
+	}
+	return nil
+}
+
+// finish moves a run to a final phase. It is only used for phases the engine
+// decides on its own; collect records the phases that come out of a plugin.
+func (r *CheckRunReconciler) finish(ctx context.Context, run *v1alpha1.CheckRun, phase v1alpha1.CheckRunPhase, reason, message string) error {
+	now := time.Now()
+	run.Status.Phase = phase
+	run.Status.Reason = reason
+	run.Status.Message = message
+	run.Status.FinishedTime = &metav1.Time{Time: now}
+	if run.Status.StartedTime != nil {
+		run.Status.Duration = &metav1.Duration{Duration: now.Sub(run.Status.StartedTime.Time)}
+	}
+	if err := r.Status().Update(ctx, run); err != nil {
+		return err
+	}
+	r.record(run)
+	r.refreshActive(ctx)
+	return nil
+}
+
+// refreshActive updates the active CheckRuns gauge without acquiring the
+// dispatch budget.
+func (r *CheckRunReconciler) refreshActive(ctx context.Context) {
+	var pending, running v1alpha1.CheckRunList
+	if err := r.List(ctx, &pending, client.MatchingFields{CheckRunPhaseIndex: string(v1alpha1.CheckRunPending)}); err != nil {
+		return
+	}
+	if err := r.List(ctx, &running, client.MatchingFields{CheckRunPhaseIndex: string(v1alpha1.CheckRunRunning)}); err != nil {
+		return
+	}
+	engine.SetActive(len(pending.Items), len(running.Items))
+}
+
+// record exports the outcome of a finalised run to Prometheus and Events.
+func (r *CheckRunReconciler) record(run *v1alpha1.CheckRun) {
+	if run.Status.Duration != nil {
+		engine.ObserveRun(run, string(run.Spec.Trigger), run.Status.Duration.Seconds())
+	}
+	if run.Status.Phase != v1alpha1.CheckRunSucceeded && r.Recorder != nil {
+		r.Recorder.Eventf(run, corev1.EventTypeWarning, run.Status.Reason, "%s", truncateUTF8(run.Status.Message, 1000))
+	}
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := s[:maxBytes]
+	for len(cut) > 0 && !utf8.RuneStart(cut[len(cut)-1]) {
+		cut = cut[:len(cut)-1]
+	}
+	if len(cut) > 0 {
+		_, size := utf8.DecodeLastRuneInString(cut)
+		if len(cut)-size >= 0 && cut[len(cut)-1] == 0 {
+			cut = cut[:len(cut)-size]
+		}
+	}
+	// Step back to a guaranteed rune start boundary.
+	for len(cut) > 0 && !utf8.ValidString(cut) {
+		cut = cut[:len(cut)-1]
+	}
+	return cut + "..."
+}
+
+func (r *CheckRunReconciler) readLogs(ctx context.Context, pod *corev1.Pod) (string, error) {
+	logCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	limit := int64(maxLogBytes)
+	reader, err := r.LogReader(logCtx, pod.Namespace, pod.Name, &corev1.PodLogOptions{Container: engine.ContainerName, LimitBytes: &limit})
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = reader.Close() }()
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		return string(data), fmt.Errorf("reading Pod logs: %w", err)
+	}
+	return string(data), nil
+}
+
+func (r *CheckRunReconciler) deletePod(ctx context.Context, pod *corev1.Pod) error {
+	return client.IgnoreNotFound(r.Delete(ctx, pod))
+}
+
+// waitingMessage describes why the plugin container is not running.
+func waitingMessage(pod *corev1.Pod) string {
+	for _, status := range pod.Status.ContainerStatuses {
+		if waiting := status.State.Waiting; status.Name == engine.ContainerName && waiting != nil {
+			return fmt.Sprintf("container %s: %s: %s", engine.ContainerName, waiting.Reason, waiting.Message)
+		}
+	}
+	return fmt.Sprintf("Pod phase %s: %s", pod.Status.Phase, pod.Status.Message)
+}
+
+// SetupWithManager sets up the controller with the Manager.
+func (r *CheckRunReconciler) SetupWithManager(mgr ctrl.Manager, concurrency int) error {
+	if r.LogReader == nil {
+		clientset, err := kubernetes.NewForConfig(mgr.GetConfig())
+		if err != nil {
+			return err
+		}
+		r.LogReader = func(ctx context.Context, namespace, name string, opts *corev1.PodLogOptions) (io.ReadCloser, error) {
+			return clientset.CoreV1().Pods(namespace).GetLogs(name, opts).Stream(ctx)
+		}
+	}
+	engine.SetDispatchCapacity(r.MaxConcurrentRuns, r.MaxConcurrentPerNode)
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&v1alpha1.CheckRun{}).
+		Named("checkrun").
+		Owns(&corev1.Pod{}).
+		WithOptions(controller.Options{MaxConcurrentReconciles: concurrency}).
+		Complete(r)
+}

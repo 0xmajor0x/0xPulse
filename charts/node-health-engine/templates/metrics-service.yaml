@@ -1,0 +1,25 @@
+{{- if .Values.metrics.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "node-health-engine.fullname" . }}-metrics-service
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "node-health-engine.labels" . | nindent 4 }}
+    {{- with .Values.metrics.service.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with .Values.metrics.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.metrics.service.type }}
+  ports:
+    - name: {{ include "node-health-engine.metricsPortName" . }}
+      port: {{ .Values.metrics.port }}
+      protocol: TCP
+      targetPort: {{ include "node-health-engine.metricsPortName" . }}
+  selector:
+    {{- include "node-health-engine.selectorLabels" . | nindent 4 }}
+{{- end }}

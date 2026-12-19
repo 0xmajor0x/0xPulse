@@ -1,0 +1,120 @@
+# Running a check on demand, without touching any schedule.
+#
+# Two ways:
+#
+#   A manual CheckRun runs the Plugin and the settings of any NodeTest once,
+#   on one node, right away. The node does not have to be a target of the
+#   NodeTest. The run is queued like any other; from its dispatch on the
+#   NodeTest owns it, so it is deleted together with the NodeTest.
+#
+#   The nodehealth.io/trigger annotation runs a NodeTest once on every node it
+#   targets. Every value that differs from the last one fires a new run.
+#
+# Apply with. It creates the namespace, a Plugin and the NodeTest to probe
+# with, and a first CheckRun on one node:
+#
+#   kubectl apply -f examples/manual-probe.yaml
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: node-health
+---
+# The vitals of a node at a glance.
+apiVersion: nodehealth.io/v1alpha1
+kind: Plugin
+metadata:
+  name: vitals
+  namespace: node-health
+spec:
+  displayName: Vitals
+  description: Reports how long the node has been up, its load per CPU and the memory available.
+  pod:
+    image: busybox:1.36
+    command: ["sh", "-c"]
+    args:
+      - |
+        set -eu
+        CPUS=$(grep -c '^processor' /host/proc/cpuinfo)
+        UPTIME=$(cut -d' ' -f1 /host/proc/uptime)
+        LOAD1=$(awk -v cpus="${CPUS}" '{ printf "%.2f", $1 / cpus }' /host/proc/loadavg)
+        AVAILABLE=$(awk '/^MemAvailable:/ { print $2 }' /host/proc/meminfo)
+        echo "{\"status\":\"Pass\",\"summary\":\"${NHE_NODE}: up for ${UPTIME} s, load ${LOAD1} per CPU, $(( AVAILABLE / 1024 )) MiB of memory available\",\"metrics\":{\"uptime_seconds\":${UPTIME},\"load1_per_cpu\":${LOAD1},\"mem_available_mb\":$(( AVAILABLE / 1024 ))}}"
+    volumes:
+      - name: proc
+        hostPath:
+          path: /proc
+    volumeMounts:
+      - name: proc
+        mountPath: /host/proc
+        readOnly: true
+  outputs:
+    - name: uptime_seconds
+      unit: seconds
+      description: Seconds since the node booted.
+    - name: load1_per_cpu
+      description: Load average of the last minute, divided by the number of CPUs.
+    - name: mem_available_mb
+      unit: MiB
+      description: Memory available to the workloads of the node (MemAvailable).
+---
+# A NodeTest is needed for its Plugin, so this one is kept for probing with.
+# A schedule is mandatory; deferFirstRun keeps it from running when it is
+# created, so that the CheckRun below is its first run. It has no
+# expectations: a run passes whenever the plugin runs, and the metrics on the
+# CheckRun are the answer.
+#
+# Read a run:
+#
+#   kubectl get checkrun vitals-on-worker -n node-health -o wide
+#   kubectl get checkrun vitals-on-worker -n node-health -o jsonpath='{.status.result}{"\n"}'
+apiVersion: nodehealth.io/v1alpha1
+kind: NodeTest
+metadata:
+  name: vitals
+  namespace: node-health
+spec:
+  plugin: vitals
+  schedule: "@daily"
+  deferFirstRun: true
+  timeoutSeconds: 30
+---
+# A one-off run on a single node.
+#
+# The spec of a CheckRun is immutable and names are unique, so a rerun is a
+# new object:
+#
+#   kubectl delete checkrun vitals-on-worker -n node-health
+#   kubectl apply -f examples/manual-probe.yaml
+#
+# or, without a file and with a fresh name every time:
+#
+#   kubectl create -f - <<EOF
+#   apiVersion: nodehealth.io/v1alpha1
+#   kind: CheckRun
+#   metadata:
+#     generateName: vitals-on-worker-
+#     namespace: node-health
+#   spec:
+#     test: vitals
+#     node: nhe-worker
+#   EOF
+#
+# The trigger annotation runs the NodeTest on every node it targets instead:
+#
+#   kubectl annotate nodetest vitals -n node-health nodehealth.io/trigger="$(date +%s)" --overwrite
+#   kubectl get checkruns -n node-health -l nodehealth.io/test=vitals
+apiVersion: nodehealth.io/v1alpha1
+kind: CheckRun
+metadata:
+  name: vitals-on-worker
+  namespace: node-health
+  labels:
+    # The engine labels the runs it creates the same way, so one selector
+    # lists scheduled, triggered and manual runs alike.
+    nodehealth.io/test: vitals
+spec:
+  test: vitals
+  # Replace with a node of the cluster. It does not have to be a target of
+  # the NodeTest.
+  node: nhe-worker

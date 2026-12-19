@@ -1,0 +1,14 @@
+# Use the same metrics in several ways: this test fails only when the node
+# restarted recently (uptime below one hour).
+apiVersion: nodehealth.io/v1alpha1
+kind: NodeTest
+metadata:
+  name: uptime
+spec:
+  plugin: uptime
+  schedule: "@every 1m"
+  expect:
+    - metric: uptime_seconds
+      op: Gt
+      value: 3600
+  historyLimit: 5

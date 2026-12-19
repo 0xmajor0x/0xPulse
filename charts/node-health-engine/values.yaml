@@ -1,0 +1,271 @@
+# Default values for node-health-engine.
+#
+# Every CLI flag of the manager (cmd/main.go) that this chart exposes is
+# passed from these values, see the "node-health-engine.managerArgs" helper
+# in templates/_helpers.tpl. Flags without a value here, for example the zap
+# logging flags, go into extraArgs.
+#
+# Example:
+#   helm install nhe charts/node-health-engine \
+#     --namespace node-health-engine-system --create-namespace \
+#     --set image.tag=v0.1.0 --set queue.maxConcurrentRuns=50
+
+# -- Number of manager replicas. The manager elects a single leader among
+# them (leaderElection.enabled), so more replicas add fail-over, not
+# throughput. Keep leader election enabled when raising this.
+replicaCount: 1
+
+image:
+  # -- Repository of the manager image.
+  repository: nodehealth-engine/manager
+  # -- Tag of the manager image. The chart appVersion is used when empty.
+  tag: dev
+  # -- Pull policy of the manager image.
+  pullPolicy: IfNotPresent
+
+# -- Secrets used to pull the manager image from a private registry.
+imagePullSecrets: []
+#  - name: registry-credentials
+
+# -- Overrides the name used in resource names. Default: the chart name.
+nameOverride: ""
+# -- Overrides the full name of the resources. Default: "<release>-node-health-engine".
+fullnameOverride: ""
+
+leaderElection:
+  # -- Enable leader election: exactly one replica reconciles at a time, the
+  # others stand by. Creates the Role and RoleBinding on ConfigMaps, Leases
+  # and Events that the election needs.
+  enabled: true
+
+# Limits of the queue: CheckRuns stay Pending until a slot is free.
+queue:
+  # -- Maximum number of CheckRuns running at the same time across all
+  # NodeTests (--max-concurrent-runs). 0 means unlimited.
+  maxConcurrentRuns: 20
+  # -- Maximum number of CheckRuns running at the same time on one node
+  # (--max-concurrent-per-node). 0 means unlimited.
+  maxConcurrentPerNode: 2
+  # -- How long a plugin Pod may take to start its container before the
+  # CheckRun fails as stuck (--pod-start-timeout). A Go duration ("30s",
+  # "2m"): a bare number is read as nanoseconds.
+  podStartTimeout: 30s
+  # -- Keep the plugin Pods of CheckRuns that did not succeed, for debugging.
+  # They are removed together with the CheckRun (--keep-failed-pods).
+  keepFailedPods: false
+
+# How many resources each controller reconciles in parallel.
+concurrency:
+  # -- NodeTests reconciled in parallel (--nodetest-concurrency).
+  nodetest: 4
+  # -- CheckRuns reconciled in parallel (--checkrun-concurrency).
+  checkrun: 8
+  # -- NodeHealths reconciled in parallel (--nodehealth-concurrency).
+  nodehealth: 4
+
+# -- Port of the health and readiness endpoints (/healthz and /readyz) inside
+# the container. Exposed as the container port "health", which the probes
+# use, and passed as --health-probe-bind-address.
+healthProbePort: 8081
+
+metrics:
+  # -- Serve the metrics endpoint and expose it through a Service.
+  enabled: true
+  # -- Serve the metrics over HTTPS and protect them with authentication and
+  # authorization (TokenReview and SubjectAccessReview). Scrapers must then
+  # present the token of a ServiceAccount bound to the
+  # "<fullname>-metrics-reader" ClusterRole. When false the metrics are
+  # served as plain HTTP, without access control.
+  secure: true
+  # -- Port of the metrics endpoint inside the container. The metrics
+  # Service exposes the same port.
+  port: 8443
+  service:
+    # -- Type of the metrics Service.
+    type: ClusterIP
+    # -- Annotations of the metrics Service.
+    annotations: {}
+    # -- Additional labels of the metrics Service.
+    labels: {}
+  serviceMonitor:
+    # -- Create a ServiceMonitor for the Prometheus Operator. Requires the
+    # monitoring.coreos.com ServiceMonitor CRD on the cluster; Helm fails to
+    # install without it.
+    enabled: false
+    # -- Interval at which Prometheus scrapes the metrics.
+    interval: 30s
+    # -- Skip the verification of the TLS certificate of the metrics
+    # endpoint. The manager serves a self-signed certificate that carries no
+    # usable server name, so scraping over HTTPS needs this to be true
+    # unless you mount a certificate (--metrics-cert-path). Only used when
+    # metrics.secure is true.
+    insecureSkipVerify: true
+    # -- Additional labels of the ServiceMonitor, typically the ones the
+    # Prometheus instance selects ServiceMonitors by, e.g. for
+    # kube-prometheus-stack: {release: kube-prometheus-stack}.
+    labels: {}
+    # -- Annotations of the ServiceMonitor.
+    annotations: {}
+  prometheusRule:
+    # -- Create a PrometheusRule with the alerting rules of the engine for the
+    # Prometheus Operator. Requires the monitoring.coreos.com PrometheusRule
+    # CRD on the cluster; Helm fails to install without it.
+    enabled: false
+    # -- Additional labels of the PrometheusRule. Prometheus loads only the
+    # rules that match the label selector of its instance, e.g. for
+    # kube-prometheus-stack: {release: kube-prometheus-stack}.
+    labels: {}
+    # -- Annotations of the PrometheusRule.
+    annotations: {}
+
+pprof:
+  # -- Serve pprof on every replica, not only on the leader. The endpoint has
+  # no authentication and is reachable from inside the cluster: enable it for
+  # debugging only.
+  enabled: false
+  # -- Port of the pprof endpoint inside the container. Not exposed by a
+  # Service; reach it with kubectl port-forward.
+  port: 6060
+
+serviceAccount:
+  # -- Create a ServiceAccount for the manager. The manager needs one: it
+  # talks to the API server. When false, serviceAccount.name must name an
+  # existing ServiceAccount in the release namespace.
+  create: true
+  # -- Name of the manager ServiceAccount. Default: the full name of the
+  # release.
+  name: ""
+  # -- Annotations of the manager ServiceAccount.
+  annotations: {}
+
+rbac:
+  # -- Create the roles and bindings of the manager: the manager ClusterRole
+  # and its binding, the leader election Role and binding (only when
+  # leaderElection.enabled is set) and the metrics roles (only when metrics
+  # are enabled and secure). When false, create them yourself with the rules
+  # of the corresponding templates, bound to the manager ServiceAccount.
+  create: true
+
+# -- Extra arguments of the manager, appended to the ones rendered from the
+# values above. A flag given twice is taken from the last occurrence, so
+# these override the values.
+extraArgs: []
+#  - --zap-log-level=2
+#  - --zap-time-encoding=rfc3339
+
+# -- Extra environment variables of the manager container.
+extraEnv: []
+#  - name: GOMAXPROCS
+#    valueFrom:
+#      resourceFieldRef:
+#        resource: limits.cpu
+
+# -- Extra volumes of the manager Pod.
+extraVolumes: []
+#  - name: metrics-certs
+#    secret:
+#      secretName: metrics-server-cert
+
+# -- Extra volume mounts of the manager container.
+extraVolumeMounts: []
+#  - name: metrics-certs
+#    mountPath: /tmp/k8s-metrics-server/metrics-certs
+#    readOnly: true
+
+# -- Labels added to the manager Pod. The labels that select the Pods
+# (app.kubernetes.io/name and app.kubernetes.io/instance) cannot be
+# overridden: they always win.
+podLabels: {}
+
+# -- Annotations added to the manager Pod. They win over the annotations of
+# the chart (kubectl.kubernetes.io/default-container and checksum/config).
+podAnnotations: {}
+
+# -- Priority class of the manager Pod. Leave empty for the cluster default.
+priorityClassName: ""
+
+# -- Seconds the manager is given to shut down gracefully.
+terminationGracePeriodSeconds: 10
+
+# -- Security context of the manager Pod. The defaults comply with the
+# restricted Pod Security Standard.
+podSecurityContext:
+  runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
+
+# -- Security context of the manager container. The defaults comply with the
+# restricted Pod Security Standard.
+containerSecurityContext:
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+
+# -- Resources of the manager container.
+resources:
+  requests:
+    cpu: 10m
+    memory: 64Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
+
+# -- Liveness probe of the manager container. "health" is the name of the
+# container port, see healthProbePort.
+livenessProbe:
+  # -- Enable the liveness probe.
+  enabled: true
+  httpGet:
+    path: /healthz
+    port: health
+  initialDelaySeconds: 15
+  periodSeconds: 20
+  timeoutSeconds: 1
+  failureThreshold: 3
+
+# -- Readiness probe of the manager container. "health" is the name of the
+# container port, see healthProbePort.
+readinessProbe:
+  # -- Enable the readiness probe.
+  enabled: true
+  httpGet:
+    path: /readyz
+    port: health
+  initialDelaySeconds: 5
+  periodSeconds: 10
+  timeoutSeconds: 1
+  failureThreshold: 3
+
+# -- Node selector of the manager Pod. Scheduling only: the manager reaches
+# every node whatever node it runs on.
+nodeSelector: {}
+
+# -- Tolerations of the manager Pod. The default lets the manager stay on a
+# node carrying a NoExecute taint it set itself (key prefix nodehealth.io/):
+# otherwise its own action would evict it, and on a cluster without another
+# node it could never remove the taint again.
+tolerations:
+  - key: nodehealth.io/
+    operator: Exists
+    effect: NoExecute
+
+# -- Affinity of the manager Pod.
+affinity: {}
+
+# RBAC of the "taints" sample plugin (config/samples/rbac-plugin-taints.yaml).
+# The plugin Pod reads the Node it runs on, so it needs a ServiceAccount with
+# "get" on nodes. The engine launches plugin Pods with the ServiceAccount
+# named in the Plugin (pod.serviceAccountName); the samples use
+# "plugin-taints" in the namespace "node-health".
+taintsPlugin:
+  # -- Create the plugin ServiceAccount, a ClusterRole with "get" on nodes
+  # and a ClusterRoleBinding between the two.
+  enabled: false
+  # -- Namespace of the plugin ServiceAccount. It must exist before the
+  # chart is installed; it is usually the namespace of the Plugins and
+  # NodeTests, which need not be the namespace of the release.
+  namespace: node-health
+  # -- Name of the plugin ServiceAccount.
+  serviceAccountName: plugin-taints

@@ -1,0 +1,30 @@
+{{/*
+PrometheusRule for the Prometheus Operator: the alerting rules of the engine.
+
+Prometheus picks rules by namespace and by label: the rule has to live in a
+namespace its ruleNamespaceSelector admits and to carry the labels its
+ruleSelector asks for (kube-prometheus-stack, for example, selects
+release=<its release>) — set metrics.prometheusRule.labels accordingly.
+
+The rules come from files/prometheus-rules.yaml, a manual mirror of
+config/prometheus/alerts.yaml for the kustomize deployment. Keep the two
+identical; the mirror's header says how to check it.
+*/}}
+{{- if and .Values.metrics.enabled .Values.metrics.prometheusRule.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "node-health-engine.fullname" . }}-alerts
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "node-health-engine.labels" . | nindent 4 }}
+    {{- with .Values.metrics.prometheusRule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with .Values.metrics.prometheusRule.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- .Files.Get "files/prometheus-rules.yaml" | nindent 2 }}
+{{- end }}

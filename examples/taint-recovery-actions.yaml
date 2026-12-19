@@ -1,0 +1,120 @@
+# Recovering a node: thresholds and the actions the engine takes on it.
+#
+# A node is failing a NodeTest after failureThreshold consecutive failed runs
+# and passes again after successThreshold consecutive passed runs. An errored
+# run (a plugin that could not be executed) changes neither streak. While a
+# node is failing, the engine applies the actions of the test to it and takes
+# them away when the node recovers. Only keys under nodehealth.io/ are ever
+# touched, on labels and taints alike: that prefix belongs to the engine.
+#
+# The check counts the taints of the node with the taints plugin of this
+# repository (plugins/taints), which reads the Node object and therefore
+# needs an identity. Build its image and load it into kind before applying:
+#
+#   make docker-build-plugins kind-load
+#   kubectl apply -f examples/taint-recovery-actions.yaml
+#
+# Try it on a worker node. The check runs every minute, so the node fails
+# after three minutes and recovers two minutes after the taint is gone:
+#
+#   kubectl taint node nhe-worker example.com/drill=1:NoSchedule
+#   kubectl get node nhe-worker -o jsonpath='{.spec.taints}{"\n"}'
+#   kubectl get nodehealth nhe-worker
+#   kubectl get events -n node-health --field-selector reason=NodeCheckFailed
+#
+#   kubectl taint node nhe-worker example.com/drill:NoSchedule-
+#   kubectl get events -n node-health --field-selector reason=NodeRecovered
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: node-health
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: plugin-taints
+  namespace: node-health
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: plugin-taints
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: plugin-taints
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: plugin-taints
+subjects:
+  - kind: ServiceAccount
+    name: plugin-taints
+    namespace: node-health
+---
+apiVersion: nodehealth.io/v1alpha1
+kind: Plugin
+metadata:
+  name: taints
+  namespace: node-health
+spec:
+  displayName: Taints
+  description: Counts the taints of a node and reports them as metrics.
+  pod:
+    image: nodehealth-engine/plugin-taints:dev
+    # The plugin reads the Node object, so it needs an identity and a token.
+    serviceAccountName: plugin-taints
+    automountServiceAccountToken: true
+  outputs:
+    - name: taints
+      description: Number of taints after applying the ignore filters.
+    - name: taints_total
+      description: Number of taints on the node before filtering.
+---
+# Fails as soon as the node carries a taint other than the engine's own, and
+# marks the node while it does.
+apiVersion: nodehealth.io/v1alpha1
+kind: NodeTest
+metadata:
+  name: taints
+  namespace: node-health
+spec:
+  plugin: taints
+  schedule: "*/1 * * * *"
+  # The control plane is left out of the check and of its actions.
+  includeControlPlane: false
+  params:
+    ignoreKeys:
+      # The taint this test itself puts on a failing node must not count.
+      # Plugin Pods tolerate every taint, so the check keeps running on a
+      # tainted node, and the node could never recover if the engine's taint
+      # failed the check.
+      - nodehealth.io/unhealthy
+  expect:
+    - metric: taints
+      op: Le
+      value: 0
+  # Three failed runs in a row before the node counts as failing, so a
+  # taint that is gone again in two minutes (a drain, a rolling upgrade)
+  # never trips the actions.
+  failureThreshold: 3
+  # Two passed runs in a row before the node counts as recovered, so one
+  # lucky run does not lift the taint.
+  successThreshold: 2
+  actions:
+    # Keeps new Pods off the node while it is failing. Running Pods are left
+    # alone; NoExecute would evict them as well. The value defaults to
+    # "<namespace>.<NodeTest name>", which tells which test tainted the node.
+    taint:
+      key: nodehealth.io/unhealthy
+      effect: NoSchedule
+    # A label for every other tool to select on.
+    label:
+      key: nodehealth.io/health
+      value: failing

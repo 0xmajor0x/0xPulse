@@ -1,0 +1,90 @@
+{{/*
+ClusterRole of the manager.
+
+The rules are the ones of config/rbac/role.yaml, which `make manifests`
+generates from the kubebuilder RBAC markers of the controllers. Copy them
+here whenever that file changes.
+*/}}
+{{- if .Values.rbac.create -}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "node-health-engine.fullname" . }}-manager-role
+  labels:
+    {{- include "node-health-engine.labels" . | nindent 4 }}
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+- apiGroups:
+  - ""
+  resources:
+  - nodes
+  verbs:
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - pods
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - pods/log
+  verbs:
+  - get
+- apiGroups:
+  - nodehealth.io
+  resources:
+  - checkruns
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - watch
+- apiGroups:
+  - nodehealth.io
+  resources:
+  - checkruns/status
+  - nodehealths/status
+  - nodetests/status
+  - plugins/status
+  verbs:
+  - get
+  - patch
+  - update
+- apiGroups:
+  - nodehealth.io
+  resources:
+  - nodehealths
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - watch
+- apiGroups:
+  - nodehealth.io
+  resources:
+  - nodetests
+  - plugins
+  verbs:
+  - get
+  - list
+  - watch
+{{- end }}

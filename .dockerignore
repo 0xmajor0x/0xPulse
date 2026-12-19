@@ -1,0 +1,6 @@
+# More info: https://docs.docker.com/engine/reference/builder/#dockerignore-file
+# Ignore everything by default and re-include only the binaries that
+# `make build` and `make build-plugins` put in bin/.
+**
+!bin/manager
+!bin/plugin-*

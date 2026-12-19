@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# Copyright 2026.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# End-to-end test runner for node-health-engine against a kind cluster.
+#
+#   IMG=nodehealth-engine/manager:dev \
+#   PLUGIN_TAINTS_IMG=nodehealth-engine/plugin-taints:dev \
+#   KIND_CLUSTER=nhe \
+#   ./hack/e2e.sh
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+IMG="${IMG:-nodehealth-engine/manager:dev}"
+PLUGIN_TAINTS_IMG="${PLUGIN_TAINTS_IMG:-nodehealth-engine/plugin-taints:dev}"
+BUSYBOX_IMG="${BUSYBOX_IMG:-busybox:1.36}"
+KIND_CLUSTER="${KIND_CLUSTER:-nhe}"
+INTEGRATION_NAMESPACE="${INTEGRATION_NAMESPACE:-nhe-it}"
+SYSTEM_NAMESPACE="${SYSTEM_NAMESPACE:-node-health-engine-system}"
+SKIP_BUILD="${SKIP_BUILD:-false}"
+
+dump_diagnostics() {
+  echo ""
+  echo "==================== E2E FAILURE DIAGNOSTICS ===================="
+  echo "--- Controller manager logs (last 80 lines) ---"
+  kubectl -n "$SYSTEM_NAMESPACE" logs deploy/node-health-engine-controller-manager --tail=80 2>&1 || true
+  echo "--- Pods in $INTEGRATION_NAMESPACE ---"
+  kubectl -n "$INTEGRATION_NAMESPACE" get pods -o wide 2>&1 || true
+  echo "--- NodeTests in $INTEGRATION_NAMESPACE ---"
+  kubectl -n "$INTEGRATION_NAMESPACE" get nodetests -o wide 2>&1 || true
+  echo "--- CheckRuns in $INTEGRATION_NAMESPACE ---"
+  kubectl -n "$INTEGRATION_NAMESPACE" get checkruns -o wide 2>&1 || true
+  echo "--- NodeHealths (cluster) ---"
+  kubectl get nodehealths -o wide 2>&1 || true
+  echo "--- Events in $INTEGRATION_NAMESPACE ---"
+  kubectl -n "$INTEGRATION_NAMESPACE" get events --sort-by=.lastTimestamp 2>&1 | tail -30 || true
+  echo "================================================================="
+}
+
+if ! kind get clusters 2>/dev/null | grep -qx "$KIND_CLUSTER"; then
+  echo "==> Creating kind cluster '$KIND_CLUSTER'"
+  kind create cluster --name "$KIND_CLUSTER" --config hack/kind/cluster.yaml
+else
+  echo "==> Reusing existing kind cluster '$KIND_CLUSTER'"
+fi
+
+if [[ "$SKIP_BUILD" != "true" ]]; then
+  echo "==> Building static binaries"
+  CGO_ENABLED=0 go build -trimpath -o bin/manager ./cmd
+  CGO_ENABLED=0 go build -trimpath -o bin/plugin-taints ./plugins/taints
+
+  echo "==> Building container images"
+  docker build -q -t "$IMG" . >/dev/null
+  docker build -q -f plugins/taints/Dockerfile -t "$PLUGIN_TAINTS_IMG" . >/dev/null
+
+  if ! docker image inspect "$BUSYBOX_IMG" >/dev/null 2>&1; then
+    docker pull -q "$BUSYBOX_IMG" >/dev/null
+  fi
+
+  echo "==> Loading images into kind cluster '$KIND_CLUSTER'"
+  ./hack/kind-load.sh --cluster "$KIND_CLUSTER" "$IMG" "$PLUGIN_TAINTS_IMG" "$BUSYBOX_IMG"
+
+  echo "==> Installing CRDs and deploying controller manager"
+  make install
+  make deploy IMG="$IMG"
+  # Re-trigger a rollout so mutable tags like :dev pick up the freshly loaded image.
+  kubectl -n "$SYSTEM_NAMESPACE" rollout restart deploy/node-health-engine-controller-manager >/dev/null
+fi
+
+echo "==> Waiting for controller manager rollout in $SYSTEM_NAMESPACE"
+kubectl -n "$SYSTEM_NAMESPACE" rollout status deploy/node-health-engine-controller-manager --timeout=120s
+
+echo "==> Running integration test suite"
+set +e
+INTEGRATION_NAMESPACE="$INTEGRATION_NAMESPACE" \
+TAINTS_PLUGIN_IMAGE="$PLUGIN_TAINTS_IMG" \
+BUSYBOX_IMAGE="$BUSYBOX_IMG" \
+go test -tags=integration -v -count=1 -timeout=10m ./test/integration/...
+rc=$?
+set -e
+
+if [[ "$rc" -ne 0 ]]; then
+  dump_diagnostics
+fi
+exit "$rc"

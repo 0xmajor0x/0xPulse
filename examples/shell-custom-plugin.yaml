@@ -1,0 +1,150 @@
+# A custom Plugin that needs no image of its own: a shell script in busybox.
+#
+# The engine starts the Pod of the Plugin on the node under test with the
+# input in the NHE_INPUT environment variable (NHE_NODE, NHE_TEST, NHE_RUN,
+# NHE_PLUGIN and NHE_TRIGGER are set as well) and takes the last stdout line
+# that is a JSON object as the result:
+#
+#   {"status":"Pass"|"Fail", "summary": "...", "metrics": {"name": 1.5}}
+#
+# Everything the script prints to stderr is kept as the log of a run that did
+# not pass; a non-zero exit makes the run an Error. The plugin only reports:
+# the NodeTest decides what is acceptable through its expectations, so one
+# Plugin can serve several policies.
+#
+# Apply with:
+#
+#   kubectl apply -f examples/shell-custom-plugin.yaml
+#
+# The hostPath volume needs a namespace that allows it (Pod Security
+# Admission level baseline or privileged). Run the script by hand against
+# the /proc of the machine:
+#
+#   kubectl get plugin node-capacity -n node-health -o jsonpath='{.spec.pod.args[0]}' \
+#     | docker run --rm -i -e NHE_NODE=worker-1 -v /proc:/host/proc:ro busybox:1.36 sh
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: node-health
+---
+# Reports the load per CPU and the memory available on the node.
+apiVersion: nodehealth.io/v1alpha1
+kind: Plugin
+metadata:
+  name: node-capacity
+  namespace: node-health
+spec:
+  displayName: Node capacity
+  description: Reports the load per CPU and the memory available on the node, read from its /proc.
+  pod:
+    image: busybox:1.36
+    command: ["sh", "-c"]
+    args:
+      - |
+        set -eu
+        # /proc/loadavg is "0.52 0.58 0.59 1/234 5678": the load averages of
+        # the last 1, 5 and 15 minutes. Divided by the number of CPUs they
+        # compare across node sizes.
+        CPUS=$(grep -c '^processor' /host/proc/cpuinfo)
+        [ "${CPUS}" -gt 0 ] || { echo "found no CPU in /host/proc/cpuinfo" >&2; exit 1; }
+        LOAD1=$(awk -v cpus="${CPUS}" '{ printf "%.2f", $1 / cpus }' /host/proc/loadavg)
+        LOAD5=$(awk -v cpus="${CPUS}" '{ printf "%.2f", $2 / cpus }' /host/proc/loadavg)
+        LOAD15=$(awk -v cpus="${CPUS}" '{ printf "%.2f", $3 / cpus }' /host/proc/loadavg)
+        # /proc/meminfo is in kB.
+        MEM_TOTAL=$(awk '/^MemTotal:/ { print $2 }' /host/proc/meminfo)
+        MEM_AVAILABLE=$(awk '/^MemAvailable:/ { print $2 }' /host/proc/meminfo)
+        MEM_AVAILABLE_PCT=$(awk -v a="${MEM_AVAILABLE}" -v t="${MEM_TOTAL}" 'BEGIN { printf "%.1f", a * 100 / t }')
+        echo "{\"status\":\"Pass\",\"summary\":\"${NHE_NODE}: load ${LOAD1}/${LOAD5}/${LOAD15} per CPU, ${MEM_AVAILABLE_PCT}% memory available\",\"metrics\":{\"load1_per_cpu\":${LOAD1},\"load5_per_cpu\":${LOAD5},\"load15_per_cpu\":${LOAD15},\"cpu_count\":${CPUS},\"mem_total_mb\":$(( MEM_TOTAL / 1024 )),\"mem_available_percent\":${MEM_AVAILABLE_PCT}}}"
+    # The /proc of the node, read only.
+    volumes:
+      - name: proc
+        hostPath:
+          path: /proc
+    volumeMounts:
+      - name: proc
+        mountPath: /host/proc
+        readOnly: true
+    resources:
+      requests:
+        cpu: 10m
+        memory: 16Mi
+      limits:
+        cpu: 100m
+        memory: 64Mi
+    # Once set, the security context replaces the default of the engine
+    # instead of extending it, so it has to carry the whole hardening. The
+    # user must be given explicitly: busybox runs as root by default, and
+    # runAsNonRoot refuses to start such a container.
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 1000
+      readOnlyRootFilesystem: true
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop: ["ALL"]
+      seccompProfile:
+        type: RuntimeDefault
+  # Declared outputs let the engine warn about expectations on metrics the
+  # plugin does not report.
+  outputs:
+    - name: load1_per_cpu
+      description: Load average of the last minute, divided by the number of CPUs.
+    - name: load5_per_cpu
+      description: Load average of the last 5 minutes, divided by the number of CPUs.
+    - name: load15_per_cpu
+      description: Load average of the last 15 minutes, divided by the number of CPUs.
+    - name: cpu_count
+      description: Number of CPUs of the node.
+    - name: mem_total_mb
+      unit: MiB
+      description: Memory of the node.
+    - name: mem_available_percent
+      unit: percent
+      description: Share of the memory of the node that is available to workloads.
+---
+# The policy for every node: not overloaded, and with enough memory left.
+apiVersion: nodehealth.io/v1alpha1
+kind: NodeTest
+metadata:
+  name: node-capacity
+  namespace: node-health
+spec:
+  plugin: node-capacity
+  schedule: "*/2 * * * *"
+  timeoutSeconds: 30
+  # Every expectation must hold for a run to pass.
+  expect:
+    - metric: load1_per_cpu
+      op: Le
+      value: 1.5
+    - metric: mem_available_percent
+      op: Ge
+      value: 10
+  # Three bad readings in a row before a node counts as failing and two good
+  # ones before it counts as recovered, so that a short spike is not an
+  # incident and a single good reading is not a recovery.
+  failureThreshold: 3
+  successThreshold: 2
+  historyLimit: 20
+---
+# The same Plugin with another policy: the nodes of a pool must meet a
+# minimum size.
+apiVersion: nodehealth.io/v1alpha1
+kind: NodeTest
+metadata:
+  name: pool-large-baseline
+  namespace: node-health
+spec:
+  plugin: node-capacity
+  # Replace with a label of your own node pools.
+  nodeSelector:
+    nodepool: large
+  schedule: "@daily"
+  expect:
+    - metric: cpu_count
+      op: Ge
+      value: 8
+    - metric: mem_total_mb
+      op: Gt
+      value: 15000

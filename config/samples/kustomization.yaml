@@ -1,0 +1,16 @@
+## Samples: apply with `kubectl apply -k config/samples` after
+## `make kind-load` put the plugin image into the kind cluster.
+##
+## They create two Plugins, the RBAC one of them needs, and a NodeTest for
+## each of them.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: node-health
+
+resources:
+- namespace.yaml
+- plugin-taints.yaml
+- rbac-plugin-taints.yaml
+- nodetest-taints.yaml
+- plugin-uptime.yaml
+- nodetest-uptime.yaml

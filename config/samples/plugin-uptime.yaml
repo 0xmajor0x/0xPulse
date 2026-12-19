@@ -1,0 +1,29 @@
+# A plugin does not have to be written in Go: any image that prints a JSON
+# result works. This one is a busybox shell snippet that reads the node
+# uptime through a hostPath mount.
+apiVersion: nodehealth.io/v1alpha1
+kind: Plugin
+metadata:
+  name: uptime
+spec:
+  displayName: Uptime
+  description: Reports how long the node has been up, read from the node's /proc.
+  pod:
+    image: busybox:1.36
+    command: ["sh", "-c"]
+    args:
+      - |
+        set -eu
+        UPTIME=$(cut -d' ' -f1 /host/proc/uptime)
+        echo "{\"status\":\"Pass\",\"summary\":\"node is up for ${UPTIME} s\",\"metrics\":{\"uptime_seconds\":${UPTIME}}}"
+    volumes:
+      - name: proc
+        hostPath:
+          path: /proc
+    volumeMounts:
+      - name: proc
+        mountPath: /host/proc
+        readOnly: true
+  outputs:
+    - name: uptime_seconds
+      description: Seconds since the node booted.

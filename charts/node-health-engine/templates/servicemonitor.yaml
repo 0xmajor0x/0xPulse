@@ -1,0 +1,40 @@
+{{/*
+ServiceMonitor for the Prometheus Operator.
+
+It scrapes the metrics Service of this release through its port "https" or
+"http", following metrics.secure. Prometheus selects ServiceMonitors by
+labels: set metrics.serviceMonitor.labels to the ones your Prometheus
+instance uses. With secure metrics the token of the Prometheus
+ServiceAccount is sent, and that ServiceAccount must be bound to the
+"<fullname>-metrics-reader" ClusterRole (see templates/metrics-rbac.yaml).
+*/}}
+{{- if and .Values.metrics.enabled .Values.metrics.serviceMonitor.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "node-health-engine.fullname" . }}-metrics-monitor
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "node-health-engine.labels" . | nindent 4 }}
+    {{- with .Values.metrics.serviceMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with .Values.metrics.serviceMonitor.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "node-health-engine.selectorLabels" . | nindent 6 }}
+  endpoints:
+    - port: {{ include "node-health-engine.metricsPortName" . }}
+      path: /metrics
+      scheme: {{ include "node-health-engine.metricsPortName" . }}
+      interval: {{ .Values.metrics.serviceMonitor.interval }}
+      {{- if .Values.metrics.secure }}
+      bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+      tlsConfig:
+        insecureSkipVerify: {{ .Values.metrics.serviceMonitor.insecureSkipVerify }}
+      {{- end }}
+{{- end }}

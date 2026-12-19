@@ -1,0 +1,185 @@
+# Alerting rules for node-health-engine.
+#
+# They use the metrics the engine exports on its metrics endpoint, which
+# config/prometheus/monitor.yaml tells the Prometheus Operator to scrape:
+#
+#   node_health_engine_node_health{node, health}
+#       1 for every node; health is Healthy, Degraded, Unhealthy or Unknown.
+#   node_health_engine_node_verdict{namespace, test, node, verdict, failing}
+#       1 for every node a NodeTest targets; verdict is Pass, Fail, Error or
+#       None, failing is "true" once failureThreshold is reached.
+#   node_health_engine_check_runs_total{namespace, test, node, trigger, phase}
+#       Finished CheckRuns; phase is Succeeded, Failed, Error or TimedOut.
+#   node_health_engine_check_run_duration_seconds{namespace, test, node}
+#       Histogram of the time from dispatch to the final phase.
+#   node_health_engine_check_run_queue_seconds{namespace, test}
+#       Histogram of the time a CheckRun waited before it was dispatched.
+#   node_health_engine_check_runs_active{phase}
+#       Pending and Running CheckRuns, as the dispatcher saw them at its
+#       last pass.
+#   node_health_engine_dispatch_capacity{limit}
+#       The global and per_node limits of the dispatcher.
+#
+# Apply with:
+#
+#   kubectl apply -f config/prometheus/alerts.yaml
+#
+# The kustomize component config/prometheus includes this file (enable the
+# PROMETHEUS sections of config/default/kustomization.yaml). The Helm chart
+# ships the same rules as a mirror, charts/node-health-engine/files/
+# prometheus-rules.yaml, behind metrics.prometheusRule.enabled.
+#
+# A Prometheus picks rules by namespace and by label: the rule has to live in
+# a namespace its ruleNamespaceSelector admits and to carry the labels its
+# ruleSelector asks for (kube-prometheus-stack, for example, selects
+# release=<its release>).
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: alerts
+  namespace: node-health-engine-system
+  labels:
+    control-plane: controller-manager
+    app.kubernetes.io/name: node-health-engine
+    app.kubernetes.io/managed-by: kustomize
+spec:
+  groups:
+    - name: node-health-engine.node
+      rules:
+        - alert: NodeHealthUnhealthy
+          expr: node_health_engine_node_health{health="Unhealthy"} == 1
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Node {{ $labels.node }} is unhealthy"
+            description: >-
+              Node {{ $labels.node }} has been unhealthy for more than 5 minutes:
+              its kubelet is not Ready, or it fails NodeTests and passes none.
+              {{- with query (printf "topk(10, node_health_engine_node_verdict{node=%q,failing=\"true\"})" $labels.node) }}
+              Failing tests: {{ range $i, $s := . }}{{ if $i }}, {{ end }}{{ $s.Labels.namespace }}/{{ $s.Labels.test }}{{ end }}.{{ end }}
+              Inspect with `kubectl get nodehealth {{ $labels.node }} -o yaml`.
+
+        - alert: NodeHealthDegraded
+          expr: node_health_engine_node_health{health="Degraded"} == 1
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Node {{ $labels.node }} is degraded"
+            description: >-
+              Node {{ $labels.node }} has been degraded for more than 10 minutes:
+              some NodeTests pass on it and some fail or error.
+              {{- with query (printf "topk(10, node_health_engine_node_verdict{node=%q,verdict=~\"Fail|Error\"})" $labels.node) }}
+              Tests not passing: {{ range $i, $s := . }}{{ if $i }}, {{ end }}{{ $s.Labels.namespace }}/{{ $s.Labels.test }} ({{ $s.Labels.verdict }}){{ end }}.{{ end }}
+              Inspect with `kubectl get nodehealth {{ $labels.node }} -o yaml`.
+
+    - name: node-health-engine.check-runs
+      rules:
+        # Error and TimedOut mean that a check could not be executed, as
+        # opposed to Failed, which is the check finding a problem. Such runs
+        # say nothing about the node: while they last, the nodes are blind
+        # spots.
+        - alert: NodeCheckRunHighErrorRate
+          expr: >-
+            (
+              sum by (namespace, test) (rate(node_health_engine_check_runs_total{phase=~"Error|TimedOut"}[1h]))
+              /
+              sum by (namespace, test) (rate(node_health_engine_check_runs_total[1h]))
+            ) > 0.2
+            and on (namespace, test)
+            sum by (namespace, test) (increase(node_health_engine_check_runs_total[1h])) >= 5
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "More than 20% of the runs of {{ $labels.namespace }}/{{ $labels.test }} end in an error"
+            description: >-
+              Over the last hour {{ $value | humanizePercentage }} of the CheckRuns of
+              NodeTest {{ $labels.namespace }}/{{ $labels.test }} ended in Error or
+              TimedOut. While this lasts the nodes are not being checked, whatever
+              their real state is. The reasons (ImagePullBackOff, PluginExited,
+              DeadlineExceeded, ...) and the log tails are on the runs:
+              `kubectl get checkruns -n {{ $labels.namespace }} -l nodehealth.io/test={{ $labels.test }} -o wide`.
+
+        # The active gauges are a snapshot taken at the start of a dispatch
+        # pass: a pass that admits every pending run leaves "Pending: N"
+        # published until the gauges are read again, when a run finishes.
+        # Pending alone therefore also reads above zero while nothing is
+        # waiting. A real backlog has runs that occupy the dispatcher, hence
+        # the Running condition.
+        - alert: NodeCheckQueueBacklog
+          expr: >-
+            node_health_engine_check_runs_active{phase="Pending"} > 0
+            and on (job, instance)
+            node_health_engine_check_runs_active{phase="Running"} > 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "CheckRuns have been waiting in the queue for more than 10 minutes"
+            description: >-
+              {{ $value }} CheckRuns have been Pending for more than 10 minutes while
+              other runs occupy the dispatcher. Either the limits are too low for
+              the number of runs (--max-concurrent-runs and
+              --max-concurrent-per-node of the manager, maxConcurrentRuns of a
+              NodeTest), or single runs take too long to finish.
+              Queue: `kubectl get checkruns -A -o wide` (column Wait).
+              Limits: `node_health_engine_dispatch_capacity`.
+
+        # The thresholds stand for "a run that takes half the default
+        # timeoutSeconds (60) is slow"; raise them for tests that run longer
+        # by design.
+        - alert: NodeCheckRunSlow
+          expr: >-
+            histogram_quantile(0.95, sum by (le, namespace, test) (rate(node_health_engine_check_run_duration_seconds_bucket[1h]))) > 30
+            and on (namespace, test)
+            sum by (namespace, test) (increase(node_health_engine_check_run_duration_seconds_count[1h])) >= 10
+          for: 15m
+          labels:
+            severity: warning
+            signal: duration
+          annotations:
+            summary: "Runs of {{ $labels.namespace }}/{{ $labels.test }} are slow"
+            description: >-
+              Over the last hour the p95 of the run duration of NodeTest
+              {{ $labels.namespace }}/{{ $labels.test }} was {{ $value | printf "%.1f" }}s
+              (at least 10 runs). Slow runs delay the verdicts of every other test
+              queued behind them and end as TimedOut once they reach timeoutSeconds.
+
+        - alert: NodeCheckRunSlow
+          expr: >-
+            histogram_quantile(0.95, sum by (le, namespace, test) (rate(node_health_engine_check_run_queue_seconds_bucket[1h]))) > 30
+            and on (namespace, test)
+            sum by (namespace, test) (increase(node_health_engine_check_run_queue_seconds_count[1h])) >= 10
+          for: 15m
+          labels:
+            severity: warning
+            signal: queue
+          annotations:
+            summary: "Runs of {{ $labels.namespace }}/{{ $labels.test }} wait long in the queue"
+            description: >-
+              Over the last hour the p95 of the queue wait of NodeTest
+              {{ $labels.namespace }}/{{ $labels.test }} was {{ $value | printf "%.1f" }}s
+              (at least 10 runs): the dispatcher had no free slot for them. Raise the
+              limits of the manager (--max-concurrent-runs,
+              --max-concurrent-per-node), lower maxConcurrentRuns of the tests that
+              hog the queue, or give this test a higher priority.
+
+    - name: node-health-engine.engine
+      rules:
+        # Without the metrics none of the rules above can fire: an engine that
+        # is down, or is no longer scraped, is otherwise silent.
+        - alert: NodeHealthEngineMetricsAbsent
+          expr: absent(node_health_engine_dispatch_capacity)
+          for: 10m
+          labels:
+            severity: critical
+          annotations:
+            summary: "node-health-engine is not scraped by Prometheus"
+            description: >-
+              The metrics of node-health-engine have been missing for more than
+              10 minutes. Either the engine is down and no node is being checked,
+              or the scrape is broken (ServiceMonitor, metrics RBAC, network).
+              Check the Deployment of the engine in the namespace it was
+              installed to, and the targets of the Prometheus.

@@ -1,0 +1,25 @@
+apiVersion: nodehealth.io/v1alpha1
+kind: Plugin
+metadata:
+  name: taints
+  namespace: node-health
+spec:
+  displayName: Taints
+  description: Counts the taints of a node and reports them as metrics.
+  pod:
+    image: nodehealth-engine/plugin-taints:dev
+    serviceAccountName: plugin-taints
+    automountServiceAccountToken: true
+  outputs:
+    - name: taints
+      unit: taints
+      description: Number of taints after applying the ignore filters.
+    - name: taints_total
+      unit: taints
+      description: Number of taints on the node before filtering.
+    - name: taints_no_schedule
+      description: Counted taints with effect NoSchedule.
+    - name: taints_no_execute
+      description: Counted taints with effect NoExecute.
+    - name: taints_prefer_no_schedule
+      description: Counted taints with effect PreferNoSchedule.

@@ -1,0 +1,21 @@
+apiVersion: nodehealth.io/v1alpha1
+kind: NodeTest
+metadata:
+  name: taints
+  namespace: node-health
+spec:
+  plugin: taints
+  schedule: "*/5 * * * *"
+  params:
+    ignoreKeys:
+      - node-role.kubernetes.io/control-plane
+  expect:
+    - metric: taints
+      op: Le
+      value: 0
+  failureThreshold: 2
+  successThreshold: 1
+  actions:
+    label:
+      key: nodehealth.io/unhealthy
+      value: taints

@@ -1,0 +1,28 @@
+# RBAC of the taints plugin. The ServiceAccount is created in the namespace
+# the samples are applied to (kustomize sets it).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: plugin-taints
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: plugin-taints
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: plugin-taints
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: plugin-taints
+subjects:
+  - kind: ServiceAccount
+    name: plugin-taints
+    namespace: node-health

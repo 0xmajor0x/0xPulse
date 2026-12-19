@@ -1,0 +1,19 @@
+apiVersion: v2
+name: node-health-engine
+description: Kubernetes operator that checks node health by launching plugin Pods on nodes
+type: application
+# The chart version: bump it for every change to the chart (templates, values, crds/).
+version: 0.1.0
+# The version of the operator being deployed. Keep it in sync with image.tag
+# (an empty image.tag falls back to this value).
+appVersion: "0.1.0"
+home: https://github.com/nodehealth-io/node-health-engine
+sources:
+  - https://github.com/nodehealth-io/node-health-engine
+keywords:
+  - kubernetes
+  - operator
+  - kubebuilder
+  - node-health
+  - nodehealth
+  - health-check

@@ -1,0 +1,261 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.22.0
+  name: checkruns.nodehealth.io
+spec:
+  group: nodehealth.io
+  names:
+    categories:
+    - nodehealth
+    kind: CheckRun
+    listKind: CheckRunList
+    plural: checkruns
+    shortNames:
+    - nhrun
+    singular: checkrun
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.test
+      name: Test
+      type: string
+    - jsonPath: .spec.node
+      name: Node
+      type: string
+    - jsonPath: .status.priority
+      name: Priority
+      priority: 1
+      type: integer
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.reason
+      name: Reason
+      priority: 1
+      type: string
+    - jsonPath: .status.queueDuration
+      name: Wait
+      priority: 1
+      type: string
+    - jsonPath: .status.duration
+      name: Duration
+      priority: 1
+      type: string
+    - jsonPath: .status.result.summary
+      name: Summary
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          CheckRun is the Schema for the checkruns API. It is one execution of a
+          NodeTest plugin on one node and the unit the engine queues: a Pending
+          CheckRun waits for capacity, a Running one has a plugin Pod on the node.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: spec defines the desired state of CheckRun
+            properties:
+              node:
+                description: |-
+                  Node is the name of the node to run on. It does not have to be a target
+                  of the NodeTest, which makes a manually created CheckRun a way to probe
+                  any node on demand.
+                maxLength: 253
+                minLength: 1
+                type: string
+              scheduledTime:
+                description: ScheduledTime is the cron slot the run belongs to. Empty
+                  for manual runs.
+                format: date-time
+                type: string
+              test:
+                description: |-
+                  Test is the name of the NodeTest, in the same namespace, whose plugin
+                  and settings are used.
+                maxLength: 253
+                minLength: 1
+                type: string
+              trigger:
+                default: Manual
+                description: Trigger tells how the run was created.
+                enum:
+                - Schedule
+                - Trigger
+                - Manual
+                type: string
+            required:
+            - node
+            - test
+            type: object
+            x-kubernetes-validations:
+            - message: spec is immutable
+              rule: self == oldSelf
+          status:
+            description: status defines the observed state of CheckRun
+            properties:
+              attempts:
+                description: |-
+                  Attempts is how many plugin Pods were created for the run. It grows
+                  when the engine restarts and has to recreate a Pod.
+                format: int32
+                type: integer
+              duration:
+                description: Duration is how long the run took from dispatch to its
+                  final phase.
+                type: string
+              exitCode:
+                description: ExitCode of the plugin container.
+                format: int32
+                type: integer
+              expectations:
+                description: Expectations evaluated against the result.
+                items:
+                  description: ExpectationStatus records how one Expectation evaluated
+                    for a run.
+                  properties:
+                    actual:
+                      description: |-
+                        Actual is the value the plugin reported. Nil when the plugin reported no
+                        such metric, which is an Error for the run.
+                      type: number
+                    metric:
+                      type: string
+                    op:
+                      description: Comparison is the operator of an Expectation.
+                      enum:
+                      - Eq
+                      - Ne
+                      - Gt
+                      - Ge
+                      - Lt
+                      - Le
+                      type: string
+                    satisfied:
+                      description: Satisfied reports whether the comparison held.
+                      type: boolean
+                    value:
+                      type: number
+                  required:
+                  - metric
+                  - op
+                  - satisfied
+                  - value
+                  type: object
+                type: array
+              finishedTime:
+                description: FinishedTime is when the run reached its final phase.
+                format: date-time
+                type: string
+              image:
+                description: Image is the plugin image the run used.
+                type: string
+              log:
+                description: |-
+                  Log is the tail of the plugin Pod output. Only kept for runs that did
+                  not succeed.
+                type: string
+              message:
+                description: Message explains the reason.
+                type: string
+              phase:
+                description: |-
+                  Phase of the run. Empty until the engine picks the run up, which counts
+                  as Pending.
+                enum:
+                - Pending
+                - Running
+                - Succeeded
+                - Failed
+                - Error
+                - TimedOut
+                type: string
+              plugin:
+                description: Plugin is the name of the plugin that was resolved for
+                  the run.
+                type: string
+              priority:
+                description: Priority the run was queued with, copied from the NodeTest.
+                format: int32
+                type: integer
+              queueDuration:
+                description: QueueDuration is how long the run waited before it was
+                  dispatched.
+                type: string
+              reason:
+                description: |-
+                  Reason qualifies a non successful phase, e.g. PluginExited,
+                  InvalidOutput, ImagePullBackOff or the violated expectation.
+                type: string
+              result:
+                description: Result the plugin printed.
+                properties:
+                  details:
+                    description: Details are the findings the plugin reported.
+                    items:
+                      description: PluginFinding is one Detail of a PluginResult.
+                      properties:
+                        message:
+                          type: string
+                        name:
+                          type: string
+                        severity:
+                          type: string
+                        value:
+                          type: string
+                      required:
+                      - name
+                      type: object
+                    type: array
+                  metrics:
+                    additionalProperties:
+                      type: number
+                    description: Metrics are the numeric values the plugin reported.
+                    maxProperties: 128
+                    type: object
+                  status:
+                    description: Status is the verdict the plugin reported.
+                    enum:
+                    - Pass
+                    - Fail
+                    type: string
+                  summary:
+                    description: Summary is the one line explanation the plugin reported.
+                    type: string
+                required:
+                - status
+                type: object
+              startedTime:
+                description: StartedTime is when the run left the queue.
+                format: date-time
+                type: string
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

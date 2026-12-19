@@ -1,0 +1,27 @@
+# Check every five minutes that no unexpected taint shows up. The plugin
+# only reports; this NodeTest decides what is acceptable.
+apiVersion: nodehealth.io/v1alpha1
+kind: NodeTest
+metadata:
+  name: taints
+spec:
+  plugin: taints
+  schedule: "*/5 * * * *"
+  params:
+    # the control-plane taint is expected, do not count it
+    ignoreKeys:
+      - node-role.kubernetes.io/control-plane
+  expect:
+    - metric: taints
+      op: Le
+      value: 0
+  # Two failed runs in a row before the node counts as failing, so that a
+  # single flaky run does not raise an alarm.
+  failureThreshold: 2
+  successThreshold: 1
+  actions:
+    # Mark failing nodes with a label. A taint action would keep new Pods
+    # off the node; see the README for the trade offs.
+    label:
+      key: nodehealth.io/unhealthy
+      value: taints

@@ -1,0 +1,14 @@
+# A CheckRun created by hand runs a NodeTest's plugin once, right away, on
+# any node. Apply with:
+#
+#   kubectl apply -f config/samples/checkrun-manual.yaml
+#
+# It is queued like any other run (phase Pending). When the engine dispatches
+# it, the NodeTest becomes its owner, so the run is deleted with the NodeTest.
+apiVersion: nodehealth.io/v1alpha1
+kind: CheckRun
+metadata:
+  name: taints-once
+spec:
+  test: taints
+  node: nhe-worker

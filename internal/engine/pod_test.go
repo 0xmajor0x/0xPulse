@@ -1,0 +1,237 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package engine
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+
+	"github.com/nodehealth-io/node-health-engine/api/v1alpha1"
+	"github.com/nodehealth-io/node-health-engine/pkg/sdk"
+)
+
+func fixture() (*v1alpha1.CheckRun, *v1alpha1.NodeTest, *v1alpha1.Plugin) {
+	run := &v1alpha1.CheckRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "taints-w1-1", Namespace: "ns", UID: "uid-1"},
+		Spec:       v1alpha1.CheckRunSpec{Test: "taints", Node: "w1", Trigger: v1alpha1.TriggerSchedule},
+	}
+	test := &v1alpha1.NodeTest{
+		ObjectMeta: metav1.ObjectMeta{Name: "taints", Namespace: "ns"},
+		Spec: v1alpha1.NodeTestSpec{
+			Plugin:   "taints",
+			Params:   &runtime.RawExtension{Raw: []byte(`{"maxTaints":2}`)},
+			Priority: ptrTo(int32(7)),
+		},
+	}
+	plugin := &v1alpha1.Plugin{
+		ObjectMeta: metav1.ObjectMeta{Name: "taints", Namespace: "ns"},
+		Spec: v1alpha1.PluginSpec{Pod: v1alpha1.PluginPod{
+			Image:              "example.com/taints:v1",
+			Args:               []string{"--verbose"},
+			Env:                []corev1.EnvVar{{Name: "EXTRA", Value: "yes"}},
+			ServiceAccountName: "taints",
+		}},
+	}
+	return run, test, plugin
+}
+
+func TestSettingsOf(t *testing.T) {
+	_, test, _ := fixture()
+	got := SettingsOf(test)
+	if got.Timeout != 60*time.Second || got.Priority != 7 || got.HistoryLimit != 10 ||
+		got.FailureThreshold != 1 || got.SuccessThreshold != 1 || got.MaxConcurrent != 0 {
+		t.Errorf("SettingsOf() = %+v", got)
+	}
+	empty := SettingsOf(&v1alpha1.NodeTest{})
+	if empty.Timeout != time.Duration(v1alpha1.DefaultTimeoutSeconds)*time.Second || empty.Priority != 0 ||
+		empty.HistoryLimit != v1alpha1.DefaultHistoryLimit {
+		t.Errorf("SettingsOf() of a test without optional fields = %+v", empty)
+	}
+}
+
+func TestBuildInput(t *testing.T) {
+	run, test, plugin := fixture()
+	deadline := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+
+	in, err := BuildInput(run, test, plugin, deadline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in.APIVersion != sdk.APIVersion || in.Node != "w1" || in.Run.Name != "taints-w1-1" || in.Run.Test != "taints" ||
+		in.Run.Plugin != "taints" || in.Run.UID != "uid-1" || in.Run.Trigger != sdk.TriggerSchedule || *in.Deadline != deadline {
+		t.Errorf("BuildInput() = %+v", in)
+	}
+	p := struct {
+		MaxTaints int `json:"maxTaints"`
+	}{}
+	if err := in.DecodeParams(&p); err != nil || p.MaxTaints != 2 {
+		t.Errorf("params did not survive the Input: %+v, %v", p, err)
+	}
+
+	// The Input must decode with the SDK types, that is the contract.
+	raw, err := in.JSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded sdk.Input
+	if err := json.Unmarshal(raw, &decoded); err != nil || decoded.Node != "w1" || decoded.Params["maxTaints"] != float64(2) {
+		t.Errorf("the Input does not round trip through the SDK: %+v, %v", decoded, err)
+	}
+}
+
+func TestBuildInputRejectsParamsThatAreNotAnObject(t *testing.T) {
+	run, test, plugin := fixture()
+	for _, raw := range []string{`[1,2]`, `"text"`, `not json`} {
+		test.Spec.Params = &runtime.RawExtension{Raw: []byte(raw)}
+		if _, err := BuildInput(run, test, plugin, time.Now()); err == nil || !strings.Contains(err.Error(), ReasonInvalidParams) {
+			t.Errorf("params %q: BuildInput() error = %v, want %s", raw, err, ReasonInvalidParams)
+		}
+	}
+	// null params are the same as no params.
+	test.Spec.Params = &runtime.RawExtension{Raw: []byte(`null`)}
+	if _, err := BuildInput(run, test, plugin, time.Now()); err != nil {
+		t.Errorf("null params: BuildInput() unexpected error %v", err)
+	}
+}
+
+func TestBuildPod(t *testing.T) {
+	run, test, plugin := fixture()
+	deadline := time.Now().Add(time.Minute)
+	input, err := BuildInput(run, test, plugin, deadline)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pod, err := BuildPod(run, test, plugin, input, 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if pod.Name != "nhe-uid-1" || pod.Namespace != "ns" {
+		t.Errorf("pod identity = %s/%s", pod.Namespace, pod.Name)
+	}
+	if pod.Spec.NodeName != "w1" || pod.Spec.RestartPolicy != corev1.RestartPolicyNever {
+		t.Errorf("pod must be pinned to the node and never restart: %+v", pod.Spec)
+	}
+	if pod.Spec.ActiveDeadlineSeconds == nil || *pod.Spec.ActiveDeadlineSeconds != 30 {
+		t.Errorf("activeDeadlineSeconds = %v, want 30", pod.Spec.ActiveDeadlineSeconds)
+	}
+	// Checks must reach tainted nodes when the plugin says nothing about tolerations.
+	if len(pod.Spec.Tolerations) != 1 || pod.Spec.Tolerations[0].Operator != corev1.TolerationOpExists || pod.Spec.Tolerations[0].Key != "" {
+		t.Errorf("default tolerations = %+v, want tolerate everything", pod.Spec.Tolerations)
+	}
+	if pod.Spec.ServiceAccountName != "taints" || pod.Spec.AutomountServiceAccountToken == nil || !*pod.Spec.AutomountServiceAccountToken {
+		t.Errorf("a plugin with a ServiceAccount must get a token: %q %v", pod.Spec.ServiceAccountName, pod.Spec.AutomountServiceAccountToken)
+	}
+	if pod.Labels[v1alpha1.LabelManaged] != "true" || pod.Labels[v1alpha1.LabelTest] != "taints" ||
+		pod.Labels[v1alpha1.LabelNode] != "w1" || pod.Labels[v1alpha1.LabelPlugin] != "taints" || pod.Labels[v1alpha1.LabelCheckRun] != "taints-w1-1" {
+		t.Errorf("labels = %v", pod.Labels)
+	}
+
+	if len(pod.Spec.Containers) != 1 {
+		t.Fatalf("got %d containers, want 1", len(pod.Spec.Containers))
+	}
+	c := pod.Spec.Containers[0]
+	if c.Name != ContainerName || c.Image != "example.com/taints:v1" || len(c.Args) != 1 || c.Args[0] != "--verbose" {
+		t.Errorf("container = %+v", c)
+	}
+	if c.Resources.Requests.Cpu().Equal(resource.MustParse("10m")) == false || c.Resources.Limits.Memory().Equal(resource.MustParse("256Mi")) == false {
+		t.Errorf("default resources not applied: %+v", c.Resources)
+	}
+	sc := c.SecurityContext
+	if sc == nil || sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation || sc.Capabilities == nil || len(sc.Capabilities.Drop) != 1 {
+		t.Errorf("default security context not applied: %+v", sc)
+	}
+
+	// Environment: the engine variables first, then the ones of the plugin.
+	varnames := make([]string, 0, len(c.Env))
+	env := map[string]corev1.EnvVar{}
+	for _, v := range c.Env {
+		env[v.Name] = v
+		varnames = append(varnames, v.Name)
+	}
+	if strings.Join(varnames, ",") != "EXTRA,NHE_INPUT,NHE_NODE,NHE_RUN,NHE_TEST,NHE_PLUGIN,NHE_TRIGGER" {
+		t.Errorf("env order = %v", varnames)
+	}
+	if env["NHE_NODE"].Value != "w1" || env["NHE_TEST"].Value != "taints" || env["NHE_TRIGGER"].Value != "Schedule" || env["EXTRA"].Value != "yes" {
+		t.Errorf("env = %+v", env)
+	}
+	var decoded sdk.Input
+	if err := json.Unmarshal([]byte(env["NHE_INPUT"].Value), &decoded); err != nil || decoded.Node != "w1" || decoded.Params["maxTaints"] != float64(2) {
+		t.Errorf("NHE_INPUT = %q (%v)", env["NHE_INPUT"].Value, err)
+	}
+	if decoded.Deadline == nil {
+		t.Error("NHE_INPUT carries no deadline")
+	}
+}
+
+func TestBuildPodHonoursThePluginPod(t *testing.T) {
+	run, test, plugin := fixture()
+	input, err := BuildInput(run, test, plugin, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	plugin.Spec.Pod.Tolerations = []corev1.Toleration{{Key: "dedicated", Operator: corev1.TolerationOpEqual, Value: "gpu", Effect: corev1.TaintEffectNoSchedule}}
+	plugin.Spec.Pod.ServiceAccountName = ""
+	automount := false
+	plugin.Spec.Pod.AutomountServiceAccountToken = &automount
+	plugin.Spec.Pod.Resources = corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}}
+	plugin.Spec.Pod.Volumes = []corev1.Volume{{Name: "proc"}}
+	plugin.Spec.Pod.VolumeMounts = []corev1.VolumeMount{{Name: "proc", MountPath: "/host/proc"}}
+	plugin.Spec.Pod.HostNetwork = true
+
+	pod, err := BuildPod(run, test, plugin, input, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := pod.Spec.Containers[0]
+	if len(pod.Spec.Tolerations) != 1 && pod.Spec.Tolerations[0].Key == "" {
+		t.Errorf("plugin tolerations were replaced: %+v", pod.Spec.Tolerations)
+	}
+	if pod.Spec.AutomountServiceAccountToken == nil || *pod.Spec.AutomountServiceAccountToken {
+		t.Error("the plugin asked for no token")
+	}
+	if c.Resources.Requests.Cpu().Equal(resource.MustParse("2")) == false || c.Resources.Limits.Cpu().Equal(resource.MustParse("1")) == false {
+		t.Errorf("plugin resources must be kept and only missing ones defaulted: %+v", c.Resources)
+	}
+	if len(pod.Spec.Volumes) != 1 || len(c.VolumeMounts) != 1 || !pod.Spec.HostNetwork {
+		t.Errorf("volumes and hostNetwork not applied: %+v", pod.Spec)
+	}
+}
+
+func TestBuildPodWithoutAServiceAccountGetsNoToken(t *testing.T) {
+	run, test, plugin := fixture()
+	plugin.Spec.Pod.ServiceAccountName = ""
+	input, err := BuildInput(run, test, plugin, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pod, err := BuildPod(run, test, plugin, input, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pod.Spec.AutomountServiceAccountToken == nil || *pod.Spec.AutomountServiceAccountToken {
+		t.Error("a plugin without a ServiceAccount must not get an API token")
+	}
+}

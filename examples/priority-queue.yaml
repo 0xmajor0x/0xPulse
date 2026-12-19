@@ -1,0 +1,148 @@
+# Priority, concurrency limits and the concurrency policy of the queue.
+#
+# Every cron slot creates one CheckRun per target node. The CheckRuns wait in
+# Pending until the dispatcher has a free slot (--max-concurrent-runs and
+# --max-concurrent-per-node of the manager, 20 and 2 by default). When more
+# runs are waiting than slots are free, three settings of a NodeTest decide
+# what happens to its runs:
+#
+#   priority          Higher values are dispatched first (-100 to 100). Runs
+#                     of equal priority go oldest first.
+#   maxConcurrentRuns Caps how many runs of the test may be Running at once,
+#                     so that the other slots stay free for other tests.
+#   concurrencyPolicy What to do when a run of the test is still Pending or
+#                     Running on a node when the next slot is due: Forbid
+#                     skips the slot, Replace discards the old run.
+#
+# The Plugins are busybox shell snippets, so no extra image is needed.
+# Apply with:
+#
+#   kubectl apply -f examples/priority-queue.yaml
+#
+# The order shows only when runs have to wait. The columns Priority, Wait and
+# Duration are printed with -o wide:
+#
+#   kubectl get checkruns -n node-health -o wide
+#
+# To see it on a small cluster, run the manager with --max-concurrent-runs=1.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: node-health
+---
+# Reports how full the root filesystem of the node is.
+apiVersion: nodehealth.io/v1alpha1
+kind: Plugin
+metadata:
+  name: root-disk
+  namespace: node-health
+spec:
+  displayName: Root disk
+  description: Reports how full the root filesystem of the node is.
+  pod:
+    image: busybox:1.36
+    command: ["sh", "-c"]
+    args:
+      - |
+        set -eu
+        USED=$(df -P /host | awk 'NR == 2 { sub("%", "", $5); print $5 }')
+        [ -n "${USED}" ] || { echo "could not read the usage of the root filesystem" >&2; exit 1; }
+        echo "{\"status\":\"Pass\",\"summary\":\"${NHE_NODE}: root filesystem is ${USED}% full\",\"metrics\":{\"root_disk_used_percent\":${USED}}}"
+    # The root filesystem of the node, read only.
+    volumes:
+      - name: root
+        hostPath:
+          path: /
+    volumeMounts:
+      - name: root
+        mountPath: /host
+        readOnly: true
+  outputs:
+    - name: root_disk_used_percent
+      unit: percent
+      description: Share of the root filesystem's space that is in use.
+---
+# Counts the processes of the node that exited and were not reaped.
+apiVersion: nodehealth.io/v1alpha1
+kind: Plugin
+metadata:
+  name: zombies
+  namespace: node-health
+spec:
+  displayName: Zombie processes
+  description: Counts the processes of the node that are stuck in state Z.
+  pod:
+    image: busybox:1.36
+    command: ["sh", "-c"]
+    args:
+      - |
+        set -eu
+        # /proc/<pid>/stat is "pid (comm) S ppid ...". The state follows the
+        # last ")", because comm may itself contain parentheses and spaces.
+        ZOMBIES=$(cat /host/proc/[0-9]*/stat 2>/dev/null | sed -n 's/.*) \(Z\) [0-9]* .*/\1/p' | wc -l | tr -d ' ')
+        echo "{\"status\":\"Pass\",\"summary\":\"${NHE_NODE}: ${ZOMBIES} zombie process(es)\",\"metrics\":{\"zombie_processes\":${ZOMBIES}}}"
+    volumes:
+      - name: proc
+        hostPath:
+          path: /proc
+    volumeMounts:
+      - name: proc
+        mountPath: /host/proc
+        readOnly: true
+  outputs:
+    - name: zombie_processes
+      description: Processes of the node in state Z (exited, not reaped).
+---
+# The important check: first in the queue, and never two runs on one node.
+apiVersion: nodehealth.io/v1alpha1
+kind: NodeTest
+metadata:
+  name: root-disk
+  namespace: node-health
+spec:
+  plugin: root-disk
+  schedule: "*/2 * * * *"
+  # Dispatched before every run with a lower priority (the default is 0), so
+  # it does not wait behind a large batch of other checks.
+  priority: 90
+  # No cap (the default): the check is quick and may use every free slot.
+  maxConcurrentRuns: 0
+  # A run that is still Pending or Running when the next slot is due means
+  # the engine is behind. Skip the slot instead of queueing a second run on
+  # top of the first; the next slot follows two minutes later.
+  concurrencyPolicy: Forbid
+  timeoutSeconds: 30
+  expect:
+    - metric: root_disk_used_percent
+      op: Le
+      value: 85
+  # Two failed runs in a row before the node counts as failing, so a single
+  # flaky reading is not an incident.
+  failureThreshold: 2
+---
+# The secondary check: last in the queue, a small share of the slots, and
+# only its newest run is kept.
+apiVersion: nodehealth.io/v1alpha1
+kind: NodeTest
+metadata:
+  name: zombies
+  namespace: node-health
+spec:
+  plugin: zombies
+  schedule: "*/15 * * * *"
+  # Dispatched after every run with the default priority (0) or higher.
+  priority: -50
+  # At most four runs of this test execute at the same time, whatever else
+  # is free. The others stay Pending and are admitted as slots open up.
+  maxConcurrentRuns: 4
+  # When the previous run is still Pending or Running on a node, discard it
+  # and queue the new slot instead: a result that old is not worth having.
+  # Replace stops a Running run too, so only use it when a run normally
+  # finishes well within one schedule period.
+  concurrencyPolicy: Replace
+  timeoutSeconds: 60
+  expect:
+    - metric: zombie_processes
+      op: Le
+      value: 5

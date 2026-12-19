@@ -1,0 +1,3156 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation/field"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/record"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/config"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	metrics "sigs.k8s.io/controller-runtime/pkg/metrics"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	"github.com/nodehealth-io/node-health-engine/api/v1alpha1"
+	"github.com/nodehealth-io/node-health-engine/internal/engine"
+	"github.com/nodehealth-io/node-health-engine/pkg/sdk"
+)
+
+// errAPIDown stands in for a call to the API server that did not succeed.
+var errAPIDown = errors.New("the API server is not answering")
+
+// ---- helpers shared by these tests ----
+
+// reconcileLoop is the part of a reconciler the tests drive.
+type reconcileLoop interface {
+	Reconcile(context.Context, ctrl.Request) (ctrl.Result, error)
+}
+
+// expectReconcile calls Reconcile and fails the test unless it returned
+// exactly want and an error that matches wantErr.
+func expectReconcile(t *testing.T, ctx context.Context, r reconcileLoop, request ctrl.Request, want ctrl.Result, wantErr error) {
+	t.Helper()
+	got, err := r.Reconcile(ctx, request)
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("Reconcile(%s) error = %v, want %v", request.Name, err, wantErr)
+	}
+	if got != want {
+		t.Fatalf("Reconcile(%s) = %+v, want %+v", request.Name, got, want)
+	}
+}
+
+// reconcileOK calls Reconcile, fails the test on an error and returns the
+// result for the test to look at.
+func reconcileOK(t *testing.T, ctx context.Context, r reconcileLoop, request ctrl.Request) ctrl.Result {
+	t.Helper()
+	got, err := r.Reconcile(ctx, request)
+	if err != nil {
+		t.Fatalf("Reconcile(%s) error = %v", request.Name, err)
+	}
+	return got
+}
+
+// requireRequeueWithin fails unless result asks to be looked at again after
+// more than min and at most max.
+func requireRequeueWithin(t *testing.T, result ctrl.Result, min, max time.Duration) {
+	t.Helper()
+	if result.RequeueAfter <= min || result.RequeueAfter > max {
+		t.Fatalf("result = %+v, want a requeue after more than %s and at most %s", result, min, max)
+	}
+}
+
+// req is the request of an object; namespace is empty for cluster scoped ones.
+func req(namespace, name string) ctrl.Request {
+	return ctrl.Request{NamespacedName: types.NamespacedName{Namespace: namespace, Name: name}}
+}
+
+// fetch copies the object at key out of the cluster and fails the test when
+// it is gone.
+func fetch[T client.Object](t *testing.T, ctx context.Context, c client.Client, key client.ObjectKey, obj T) T {
+	t.Helper()
+	if err := c.Get(ctx, key, obj); err != nil {
+		t.Fatalf("getting %T %s: %v", obj, key, err)
+	}
+	return obj
+}
+
+// requirePods returns the Pods of a namespace and fails unless there are
+// exactly want of them.
+func requirePods(t *testing.T, ctx context.Context, c client.Client, namespace string, want int) []corev1.Pod {
+	t.Helper()
+	var list corev1.PodList
+	if err := c.List(ctx, &list, client.InNamespace(namespace)); err != nil {
+		t.Fatalf("listing the Pods: %v", err)
+	}
+	if len(list.Items) != want {
+		names := make([]string, 0, len(list.Items))
+		for _, pod := range list.Items {
+			names = append(names, pod.Name)
+		}
+		t.Fatalf("%d Pods in %s (%v), want %d", len(list.Items), namespace, names, want)
+	}
+	return list.Items
+}
+
+// requireRuns fails unless the namespace holds exactly want CheckRuns and
+// returns their sorted names.
+func requireRuns(t *testing.T, c client.Client, namespace string, want int) []string {
+	t.Helper()
+	runs := listRuns(t, c, namespace)
+	names := make([]string, 0, len(runs))
+	for _, run := range runs {
+		names = append(names, run.Name)
+	}
+	slices.Sort(names)
+	if len(names) != want {
+		t.Fatalf("CheckRuns = %v, want %d", names, want)
+	}
+	return names
+}
+
+// requirePhase fails unless the CheckRun is in the phase with the reason, and
+// returns it. A run without a status counts as Pending, the way the engine
+// treats it.
+func requirePhase(t *testing.T, ctx context.Context, c client.Client, key client.ObjectKey, phase v1alpha1.CheckRunPhase, reason string) *v1alpha1.CheckRun {
+	t.Helper()
+	run := fetch(t, ctx, c, key, &v1alpha1.CheckRun{})
+	got := run.Status.Phase
+	if got == "" {
+		got = v1alpha1.CheckRunPending
+	}
+	if got != phase || run.Status.Reason != reason {
+		t.Fatalf("CheckRun %s is %s/%s (message %q), want %s/%s", key.Name, run.Status.Phase, run.Status.Reason, run.Status.Message, phase, reason)
+	}
+	return run
+}
+
+// recorded drains the events that are waiting on the recorder.
+func recorded(t *testing.T, recorder record.EventRecorder) []string {
+	t.Helper()
+	fake, ok := recorder.(*record.FakeRecorder)
+	if !ok {
+		t.Fatalf("the recorder is a %T, want a *record.FakeRecorder", recorder)
+	}
+	var events []string
+	for {
+		select {
+		case message := <-fake.Events:
+			events = append(events, message)
+		default:
+			return events
+		}
+	}
+}
+
+// requireEvents fails unless the recorder holds exactly one event per entry
+// of want, in this order, each containing its entry. No entry means that
+// nothing was recorded.
+func requireEvents(t *testing.T, recorder record.EventRecorder, want ...string) {
+	t.Helper()
+	got := recorded(t, recorder)
+	if len(got) != len(want) {
+		t.Fatalf("events = %q, want %d event(s) containing %q", got, len(want), want)
+	}
+	for i := range want {
+		if !strings.Contains(got[i], want[i]) {
+			t.Errorf("event %d = %q, want it to contain %q", i, got[i], want[i])
+		}
+	}
+}
+
+// writes counts what a reconciler wrote through a wrapped client.
+type writes struct {
+	patch  int
+	status int
+}
+
+// trackWrites wraps c so that Patch and status Update calls are counted.
+func trackWrites(c client.Client) (client.WithWatch, *writes) {
+	count := &writes{}
+	return intercepting(c, interceptor.Funcs{
+		Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			count.patch++
+			return cl.Patch(ctx, obj, patch, opts...)
+		},
+		SubResourceUpdate: func(ctx context.Context, cl client.Client, subResource string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			count.status++
+			return cl.SubResource(subResource).Update(ctx, obj, opts...)
+		},
+	}), count
+}
+
+// intercepting wraps c so that its calls go through funcs first.
+func intercepting(c client.Client, funcs interceptor.Funcs) client.WithWatch {
+	return interceptor.NewClient(c.(client.WithWatch), funcs)
+}
+
+// conflictOn wraps c so that every status update of an object of the type
+// kind loses an optimistic concurrency race: another writer gets to the
+// object first and moves its resourceVersion on.
+func conflictOn(c client.Client, kind string) client.WithWatch {
+	return intercepting(c, interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, cl client.Client, subResource string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if fmt.Sprintf("%T", obj) == kind {
+				latest := obj.DeepCopyObject().(client.Object)
+				if err := cl.Get(ctx, client.ObjectKeyFromObject(obj), latest); err != nil {
+					return err
+				}
+				latest.SetAnnotations(map[string]string{"example.com/concurrent-writer": time.Now().Format(time.RFC3339Nano)})
+				if err := cl.Update(ctx, latest); err != nil {
+					return err
+				}
+			}
+			return cl.SubResource(subResource).Update(ctx, obj, opts...)
+		},
+	})
+}
+
+// queued is a CheckRun that waits for capacity.
+func queued(namespace, name, test, nodeName string, created time.Time) *v1alpha1.CheckRun {
+	return &v1alpha1.CheckRun{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, CreationTimestamp: metav1.Time{Time: created}},
+		Spec:       v1alpha1.CheckRunSpec{Test: test, Node: nodeName},
+	}
+}
+
+// started is a Running CheckRun whose Pod was created attempts times and
+// whose plugin startedAgo.
+func started(namespace, name, test, nodeName string, startedAgo time.Duration, attempts int32) *v1alpha1.CheckRun {
+	return &v1alpha1.CheckRun{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, UID: types.UID("uid-" + name)},
+		Spec:       v1alpha1.CheckRunSpec{Test: test, Node: nodeName},
+		Status: v1alpha1.CheckRunStatus{
+			Phase:       v1alpha1.CheckRunRunning,
+			Attempts:    attempts,
+			StartedTime: &metav1.Time{Time: time.Now().Add(-startedAgo)},
+		},
+	}
+}
+
+// pluginPod is the plugin Pod of run.
+func pluginPod(run *v1alpha1.CheckRun, mutate func(*corev1.Pod)) *corev1.Pod {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: engine.PodName(run.UID, run.Namespace, run.Name), Namespace: run.Namespace},
+		Spec:       corev1.PodSpec{NodeName: run.Spec.Node},
+	}
+	if mutate != nil {
+		mutate(pod)
+	}
+	return pod
+}
+
+// waiting makes the plugin container of a Pod wait with the reason.
+func waiting(reason, message string) func(*corev1.Pod) {
+	return func(pod *corev1.Pod) {
+		pod.Status.Phase = corev1.PodPending
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: engine.ContainerName, State: corev1.ContainerState{
+			Waiting: &corev1.ContainerStateWaiting{Reason: reason, Message: message},
+		}}}
+	}
+}
+
+// done finishes a plugin Pod: its phase and the exit code of its container.
+func done(pod *corev1.Pod, phase corev1.PodPhase, exitCode int32) {
+	pod.Status.Phase = phase
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: engine.ContainerName, State: corev1.ContainerState{
+		Terminated: &corev1.ContainerStateTerminated{ExitCode: exitCode},
+	}}}
+}
+
+// logsThat returns a LogReader whose stream holds content and then fails
+// with err, if err is not nil.
+func logsThat(content string, err error) func(context.Context, string, string, *corev1.PodLogOptions) (io.ReadCloser, error) {
+	return func(context.Context, string, string, *corev1.PodLogOptions) (io.ReadCloser, error) {
+		var stream io.Reader = strings.NewReader(content)
+		if err != nil {
+			stream = io.MultiReader(stream, failingReader{err})
+		}
+		return io.NopCloser(stream), nil
+	}
+}
+
+// failingReader always fails.
+type failingReader struct{ err error }
+
+func (r failingReader) Read([]byte) (int, error) { return 0, r.err }
+
+// newRunReconciler is a CheckRunReconciler whose plugin Pods print output.
+func newRunReconciler(c client.Client, output string, mutate func(*CheckRunReconciler)) *CheckRunReconciler {
+	r := &CheckRunReconciler{
+		Client:            c,
+		Scheme:            testScheme(),
+		Recorder:          record.NewFakeRecorder(256),
+		MaxConcurrentRuns: 4,
+		PodStartTimeout:   time.Minute,
+	}
+	r.LogReader = logsThat(output, nil)
+	if mutate != nil {
+		mutate(r)
+	}
+	return r
+}
+
+// newNodeTestReconciler is a NodeTestReconciler on c.
+func newNodeTestReconciler(c client.Client) *NodeTestReconciler {
+	return &NodeTestReconciler{Client: c, Scheme: testScheme(), Recorder: record.NewFakeRecorder(256)}
+}
+
+// newNodeHealthReconciler is a NodeHealthReconciler on c.
+func newNodeHealthReconciler(c client.Client) *NodeHealthReconciler {
+	return &NodeHealthReconciler{Client: c, Scheme: testScheme(), Recorder: record.NewFakeRecorder(256)}
+}
+
+// setStates replaces the node states recorded on a NodeTest.
+func setStates(t *testing.T, ctx context.Context, c client.Client, key client.ObjectKey, states ...v1alpha1.NodeState) {
+	t.Helper()
+	test := fetch(t, ctx, c, key, &v1alpha1.NodeTest{})
+	test.Status.Nodes = states
+	if err := c.Status().Update(ctx, test); err != nil {
+		t.Fatalf("updating the status of NodeTest %s: %v", key.Name, err)
+	}
+}
+
+// setSuspend changes spec.suspend of a NodeTest.
+func setSuspend(t *testing.T, ctx context.Context, c client.Client, key client.ObjectKey, suspend bool) {
+	t.Helper()
+	test := fetch(t, ctx, c, key, &v1alpha1.NodeTest{})
+	test.Spec.Suspend = suspend
+	if err := c.Update(ctx, test); err != nil {
+		t.Fatalf("updating spec.suspend of NodeTest %s: %v", key.Name, err)
+	}
+}
+
+// requestKeys renders requests as "namespace/name" so that they compare.
+func requestKeys(requests []reconcile.Request) []string {
+	keys := make([]string, 0, len(requests))
+	for _, request := range requests {
+		keys = append(keys, request.Namespace+"/"+request.Name)
+	}
+	return keys
+}
+
+// taintKeys renders the taints of a node as sorted "key=value:effect".
+func taintKeys(n *corev1.Node) []string {
+	keys := make([]string, 0, len(n.Spec.Taints))
+	for _, taint := range n.Spec.Taints {
+		keys = append(keys, fmt.Sprintf("%s=%s:%s", taint.Key, taint.Value, taint.Effect))
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+// hasLabels reports whether labels carries every label of want.
+func hasLabels(labels, want map[string]string) bool {
+	for name, value := range want {
+		if labels[name] != value {
+			return false
+		}
+	}
+	return true
+}
+
+// exportedGauge reads the value of the engine gauge series that carries the
+// labels want, and reports whether it exists.
+func exportedGauge(t *testing.T, name string, want map[string]string) (float64, bool) {
+	t.Helper()
+	families, err := metrics.Registry.Gather()
+	if err != nil {
+		t.Fatalf("gathering the metrics: %v", err)
+	}
+	for _, f := range families {
+		if f.GetName() != "node_health_engine_"+name {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			labels := map[string]string{}
+			for _, pair := range m.GetLabel() {
+				labels[pair.GetName()] = pair.GetValue()
+			}
+			if hasLabels(labels, want) {
+				return m.GetGauge().GetValue(), true
+			}
+		}
+	}
+	return 0, false
+}
+
+// requireGauge fails unless the engine gauge series with the labels want
+// exists and has the value want.
+func requireGauge(t *testing.T, name string, labels map[string]string, want float64) {
+	t.Helper()
+	got, ok := exportedGauge(t, name, labels)
+	if !ok || got != want {
+		t.Fatalf("%s%v = %v (exported %t), want %v", name, labels, got, ok, want)
+	}
+}
+
+// ---- PluginReconciler ----
+
+func TestPluginReconcilerReportsUsageAndImage(t *testing.T) {
+	ctx := context.Background()
+	plugin := echoPlugin("ns")
+	plugin.Generation = 7
+	// Two NodeTests of the namespace use the plugin, one uses another plugin
+	// and one in another namespace merely uses a plugin with the same name.
+	unused := echoPlugin("ns")
+	unused.Name = "lonely"
+	c, w := trackWrites(newClient(t, plugin,
+		newTest("ns", "a", nil),
+		newTest("ns", "b", nil),
+		newTest("ns", "c", func(test *v1alpha1.NodeTest) { test.Spec.Plugin = "other" }),
+		newTest("other", "d", nil),
+		unused,
+	))
+	r := &PluginReconciler{Client: c, Recorder: record.NewFakeRecorder(256)}
+
+	expectReconcile(t, ctx, r, req("ns", "echo"), ctrl.Result{}, nil)
+
+	got := fetch(t, ctx, c, client.ObjectKeyFromObject(plugin), &v1alpha1.Plugin{})
+	if got.Status.Tests != 2 {
+		t.Errorf("status.tests = %d, want the 2 NodeTests of the namespace that use the plugin", got.Status.Tests)
+	}
+	if got.Status.Image != plugin.Spec.Pod.Image {
+		t.Errorf("status.image = %q, want %q", got.Status.Image, plugin.Spec.Pod.Image)
+	}
+	if got.Status.ObservedGeneration != 7 {
+		t.Errorf("status.observedGeneration = %d, want 7", got.Status.ObservedGeneration)
+	}
+	if len(got.Status.Conditions) != 1 {
+		t.Fatalf("%d conditions, want only Ready: %+v", len(got.Status.Conditions), got.Status.Conditions)
+	}
+	ready := findCondition(t, got.Status.Conditions, ConditionReady)
+	if ready.Status != metav1.ConditionTrue || ready.Reason != "Accepted" || ready.ObservedGeneration != 7 || ready.Message == "" {
+		t.Errorf("Ready condition = %+v, want True/Accepted with a message, observed at generation 7", ready)
+	}
+	// The first observation only records the image: there is no earlier one to announce.
+	requireEvents(t, r.Recorder)
+
+	// Nothing changed, so nothing is written.
+	expectReconcile(t, ctx, r, req("ns", "echo"), ctrl.Result{}, nil)
+	if w.status != 1 {
+		t.Errorf("%d status writes for two reconciles of an unchanged plugin, want 1", w.status)
+	}
+
+	// A plugin that no NodeTest uses reports zero.
+	expectReconcile(t, ctx, r, req("ns", "lonely"), ctrl.Result{}, nil)
+	lonely := fetch(t, ctx, c, client.ObjectKey{Namespace: "ns", Name: "lonely"}, &v1alpha1.Plugin{})
+	if lonely.Status.Tests != 0 {
+		t.Errorf("status.tests of an unused plugin = %d, want 0", lonely.Status.Tests)
+	}
+}
+
+func TestPluginReconcilerAnnouncesImageChanges(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("a changed image is announced once", func(t *testing.T) {
+		plugin := echoPlugin("ns")
+		c := newClient(t, plugin)
+		r := &PluginReconciler{Client: c, Recorder: record.NewFakeRecorder(256)}
+		key := client.ObjectKeyFromObject(plugin)
+
+		expectReconcile(t, ctx, r, req("ns", "echo"), ctrl.Result{}, nil)
+		requireEvents(t, r.Recorder)
+
+		got := fetch(t, ctx, c, key, &v1alpha1.Plugin{})
+		got.Spec.Pod.Image = "busybox:1.37"
+		if err := c.Update(ctx, got); err != nil {
+			t.Fatalf("changing the image: %v", err)
+		}
+		expectReconcile(t, ctx, r, req("ns", "echo"), ctrl.Result{}, nil)
+		requireEvents(t, r.Recorder, `Normal PluginUpdated Image changed from "busybox:1.36" to "busybox:1.37"; the next CheckRun uses the new one`)
+		if got := fetch(t, ctx, c, key, &v1alpha1.Plugin{}); got.Status.Image != "busybox:1.37" {
+			t.Errorf("status.image = %q, want busybox:1.37", got.Status.Image)
+		}
+
+		// The change was announced: repeating it would be noise.
+		expectReconcile(t, ctx, r, req("ns", "echo"), ctrl.Result{}, nil)
+		requireEvents(t, r.Recorder)
+
+		// A change elsewhere in the spec is observed but not announced.
+		got = fetch(t, ctx, c, key, &v1alpha1.Plugin{})
+		got.Spec.Pod.Args = []string{"echo hi"}
+		got.Generation++
+		if err := c.Update(ctx, got); err != nil {
+			t.Fatalf("changing the arguments: %v", err)
+		}
+		expectReconcile(t, ctx, r, req("ns", "echo"), ctrl.Result{}, nil)
+		requireEvents(t, r.Recorder)
+		if got := fetch(t, ctx, c, key, &v1alpha1.Plugin{}); got.Status.ObservedGeneration != 1 {
+			t.Errorf("status.observedGeneration = %d, want 1", got.Status.ObservedGeneration)
+		}
+	})
+
+	t.Run("an image recorded earlier is announced by the first reconcile", func(t *testing.T) {
+		plugin := echoPlugin("ns")
+		plugin.Status.Image = "busybox:1.35"
+		c := newClient(t, plugin)
+		r := &PluginReconciler{Client: c, Recorder: record.NewFakeRecorder(256)}
+
+		expectReconcile(t, ctx, r, req("ns", "echo"), ctrl.Result{}, nil)
+		requireEvents(t, r.Recorder, `Normal PluginUpdated Image changed from "busybox:1.35" to "busybox:1.36"`)
+	})
+
+	t.Run("without a recorder nothing is announced", func(t *testing.T) {
+		plugin := echoPlugin("ns")
+		plugin.Status.Image = "busybox:1.35"
+		c := newClient(t, plugin)
+		r := &PluginReconciler{Client: c}
+
+		expectReconcile(t, ctx, r, req("ns", "echo"), ctrl.Result{}, nil)
+		if got := fetch(t, ctx, c, client.ObjectKeyFromObject(plugin), &v1alpha1.Plugin{}); got.Status.Image != "busybox:1.36" {
+			t.Errorf("status.image = %q, want busybox:1.36", got.Status.Image)
+		}
+	})
+}
+
+func TestPluginReconcilerErrors(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("a Plugin that is gone is ignored", func(t *testing.T) {
+		r := &PluginReconciler{Client: newClient(t), Recorder: record.NewFakeRecorder(16)}
+		expectReconcile(t, ctx, r, req("ns", "gone"), ctrl.Result{}, nil)
+	})
+
+	t.Run("listing the NodeTests fails", func(t *testing.T) {
+		c := intercepting(newClient(t, echoPlugin("ns")), interceptor.Funcs{
+			List: func(_ context.Context, _ client.WithWatch, list client.ObjectList, _ ...client.ListOption) error {
+				return errAPIDown
+			},
+		})
+		r := &PluginReconciler{Client: c, Recorder: record.NewFakeRecorder(16)}
+		expectReconcile(t, ctx, r, req("ns", "echo"), ctrl.Result{}, errAPIDown)
+	})
+
+	t.Run("a status conflict is requeued", func(t *testing.T) {
+		plugin := echoPlugin("ns")
+		c := conflictOn(newClient(t, plugin, newTest("ns", "t", nil)), "*v1alpha1.Plugin")
+		r := &PluginReconciler{Client: c, Recorder: record.NewFakeRecorder(16)}
+
+		expectReconcile(t, ctx, r, req("ns", "echo"), ctrl.Result{RequeueAfter: time.Millisecond}, nil)
+		// The lost write left no trace: the retry starts from scratch.
+		if got := fetch(t, ctx, c, client.ObjectKeyFromObject(plugin), &v1alpha1.Plugin{}); got.Status.Tests != 0 || got.Status.Image != "" {
+			t.Errorf("status = %+v after a conflicted write, want it untouched", got.Status)
+		}
+	})
+}
+
+// ---- NodeTestReconciler: scheduling ----
+
+func TestNodeTestConcurrencyPolicy(t *testing.T) {
+	ctx := context.Background()
+	fresh := engine.TriggerRunName("t", "w1", "nonce-1")
+	for _, tc := range []struct {
+		name    string
+		policy  v1alpha1.ConcurrencyPolicy
+		phase   v1alpha1.CheckRunPhase // the phase of the run that is already on the node
+		keepOld bool
+		wantNew bool
+	}{
+		{"Forbid waits for the pending run on the node", v1alpha1.ConcurrencyForbid, v1alpha1.CheckRunPending, true, false},
+		{"Forbid waits for the running run on the node", v1alpha1.ConcurrencyForbid, v1alpha1.CheckRunRunning, true, false},
+		{"Forbid waits for a queued run that has no status yet", v1alpha1.ConcurrencyForbid, "", true, false},
+		{"Replace discards the pending run on the node", v1alpha1.ConcurrencyReplace, v1alpha1.CheckRunPending, false, true},
+		{"Replace discards the running run on the node", v1alpha1.ConcurrencyReplace, v1alpha1.CheckRunRunning, false, true},
+		{"Allow runs next to the active run", v1alpha1.ConcurrencyAllow, v1alpha1.CheckRunRunning, true, true},
+		{"an unset policy allows", "", v1alpha1.CheckRunRunning, true, true},
+		{"a succeeded run does not keep the node busy", v1alpha1.ConcurrencyForbid, v1alpha1.CheckRunSucceeded, true, true},
+		{"a failed run does not keep the node busy", v1alpha1.ConcurrencyForbid, v1alpha1.CheckRunFailed, true, true},
+		{"an errored run does not keep the node busy", v1alpha1.ConcurrencyForbid, v1alpha1.CheckRunError, true, true},
+		{"a timed out run does not keep the node busy", v1alpha1.ConcurrencyForbid, v1alpha1.CheckRunTimedOut, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now()
+			old := queued("ns", "old", "t", "w1", now)
+			old.Status.Phase = tc.phase
+			if tc.phase.Final() {
+				old.Status.FinishedTime = &metav1.Time{Time: now}
+			}
+			test := newTest("ns", "t", func(test *v1alpha1.NodeTest) {
+				test.Spec.DeferFirstRun = true
+				test.Spec.ConcurrencyPolicy = tc.policy
+				test.Annotations = map[string]string{v1alpha1.AnnotationTrigger: "nonce-1"}
+			})
+			c := newClient(t, node("w1", nil), echoPlugin("ns"), test, old)
+			r := newNodeTestReconciler(c)
+
+			// The hourly schedule is still ahead: come back for its next slot.
+			requireRequeueWithin(t, reconcileOK(t, ctx, r, req("ns", "t")), 55*time.Minute, time.Hour)
+
+			want := 0
+			if tc.keepOld {
+				want++
+			}
+			if tc.wantNew {
+				want++
+			}
+			names := requireRuns(t, c, "ns", want)
+			if slices.Contains(names, "old") != tc.keepOld || slices.Contains(names, fresh) != tc.wantNew {
+				t.Fatalf("CheckRuns = %v, want old=%t and new=%t", names, tc.keepOld, tc.wantNew)
+			}
+			var active int32
+			if tc.keepOld && !tc.phase.Final() {
+				active++
+			}
+			if tc.wantNew {
+				active++
+				for _, run := range listRuns(t, c, "ns") {
+					if run.Name == fresh && (run.Spec.Trigger != v1alpha1.TriggerByEvent || run.Spec.Node != "w1" || len(run.OwnerReferences) != 1) {
+						t.Errorf("the new run = %+v, want a Trigger run on w1 owned by the NodeTest", run)
+					}
+				}
+			}
+			// The trigger is consumed whether or not anything could be
+			// scheduled, and its event reports what it created. A run that
+			// finished Failed also makes the node fail, which is reported after.
+			got := fetch(t, ctx, c, client.ObjectKey{Namespace: "ns", Name: "t"}, &v1alpha1.NodeTest{})
+			if got.Status.LastTrigger != "nonce-1" {
+				t.Errorf("status.lastTrigger = %q, want nonce-1", got.Status.LastTrigger)
+			}
+			created := 0
+			if tc.wantNew {
+				created = 1
+			}
+			events := []string{fmt.Sprintf("Normal Triggered Created %d run(s) across 1 target node(s) through the %s annotation", created, v1alpha1.AnnotationTrigger)}
+			if tc.phase == v1alpha1.CheckRunFailed {
+				events = append(events, "Warning NodeCheckFailed Node w1 fails: no verdict")
+			}
+			requireEvents(t, r.Recorder, events...)
+
+			// status.active counts the runs that existed when the reconcile
+			// began: a run it created shows up on the next look, which the
+			// watch on the runs asks for.
+			reconcileOK(t, ctx, r, req("ns", "t"))
+			requireEvents(t, r.Recorder)
+			got = fetch(t, ctx, c, client.ObjectKey{Namespace: "ns", Name: "t"}, &v1alpha1.NodeTest{})
+			if got.Status.Active != active {
+				t.Errorf("status.active = %d, want %d", got.Status.Active, active)
+			}
+			requireRuns(t, c, "ns", want)
+		})
+	}
+}
+
+func TestNodeTestRetryOfAHandledTriggerCreatesNothing(t *testing.T) {
+	ctx := context.Background()
+	name := engine.TriggerRunName("t", "w1", "nonce-1")
+	// The run of the trigger exists, but the status write that recorded the
+	// nonce was lost, so the trigger looks new again.
+	existing := queued("ns", name, "t", "w1", time.Now())
+	existing.Status.Phase = v1alpha1.CheckRunRunning
+	test := newTest("ns", "t", func(test *v1alpha1.NodeTest) {
+		test.Spec.DeferFirstRun = true
+		test.Spec.ConcurrencyPolicy = v1alpha1.ConcurrencyForbid
+		test.Annotations = map[string]string{v1alpha1.AnnotationTrigger: "nonce-1"}
+	})
+	c := newClient(t, node("w1", nil), echoPlugin("ns"), test, existing)
+	r := newNodeTestReconciler(c)
+
+	requireRequeueWithin(t, reconcileOK(t, ctx, r, req("ns", "t")), 55*time.Minute, time.Hour)
+
+	// Not even Forbid makes the retry touch or duplicate its own run: a
+	// replaced one would be back in the queue without a status.
+	if names := requireRuns(t, c, "ns", 1); names[0] != name {
+		t.Errorf("CheckRuns = %v, want only %q", names, name)
+	}
+	key := client.ObjectKey{Namespace: "ns", Name: name}
+	requirePhase(t, ctx, c, key, v1alpha1.CheckRunRunning, "")
+	if got := fetch(t, ctx, c, client.ObjectKey{Namespace: "ns", Name: "t"}, &v1alpha1.NodeTest{}); got.Status.LastTrigger != "nonce-1" {
+		t.Errorf("status.lastTrigger = %q, want nonce-1", got.Status.LastTrigger)
+	}
+	requireEvents(t, r.Recorder, "Normal Triggered")
+}
+
+func TestNodeTestSuspendStopsTheCron(t *testing.T) {
+	ctx := context.Background()
+	test := newTest("ns", "t", func(test *v1alpha1.NodeTest) { test.Spec.Suspend = true })
+	// What an earlier reconcile published must not survive the suspension.
+	test.Status.NextScheduleTime = &metav1.Time{Time: time.Now().Add(-time.Minute)}
+	c := newClient(t, node("w1", nil), echoPlugin("ns"), test)
+	r := newNodeTestReconciler(c)
+	key := client.ObjectKey{Namespace: "ns", Name: "t"}
+
+	// Suspended: nothing is scheduled, the next slot is cleared and the
+	// controller does not ask to be woken for a slot.
+	expectReconcile(t, ctx, r, req("ns", "t"), ctrl.Result{}, nil)
+	requireRuns(t, c, "ns", 0)
+	got := fetch(t, ctx, c, key, &v1alpha1.NodeTest{})
+	if got.Status.NextScheduleTime != nil || got.Status.LastScheduleTime != nil {
+		t.Errorf("next/last schedule time = %v/%v while suspended, want none", got.Status.NextScheduleTime, got.Status.LastScheduleTime)
+	}
+	// The targets are still tracked, so the status does not go blank.
+	if got.Status.Summary.Total != 1 {
+		t.Errorf("summary.total = %d while suspended, want 1", got.Status.Summary.Total)
+	}
+
+	// Resumed: a test that never ran goes out right away.
+	setSuspend(t, ctx, c, key, false)
+	expectReconcile(t, ctx, r, req("ns", "t"), ctrl.Result{RequeueAfter: time.Hour}, nil)
+	requireRuns(t, c, "ns", 1)
+	got = fetch(t, ctx, c, key, &v1alpha1.NodeTest{})
+	if got.Status.LastScheduleTime == nil || got.Status.NextScheduleTime == nil {
+		t.Fatalf("last/next schedule time = %v/%v after the resume, want both", got.Status.LastScheduleTime, got.Status.NextScheduleTime)
+	}
+	first := *got.Status.LastScheduleTime
+
+	// Suspended again: the next slot goes, the run that went out stays.
+	setSuspend(t, ctx, c, key, true)
+	expectReconcile(t, ctx, r, req("ns", "t"), ctrl.Result{}, nil)
+	requireRuns(t, c, "ns", 1)
+	got = fetch(t, ctx, c, key, &v1alpha1.NodeTest{})
+	if got.Status.NextScheduleTime != nil || got.Status.LastScheduleTime == nil || !got.Status.LastScheduleTime.Equal(&first) {
+		t.Errorf("next/last schedule time = %v/%v while suspended, want none and %v", got.Status.NextScheduleTime, got.Status.LastScheduleTime, first)
+	}
+
+	// Reconciling a suspended test again changes nothing.
+	expectReconcile(t, ctx, r, req("ns", "t"), ctrl.Result{}, nil)
+	requireRuns(t, c, "ns", 1)
+
+	// Resumed again: the next slot is published once more and nothing is
+	// caught up, the slot an hour after the first run is still ahead.
+	setSuspend(t, ctx, c, key, false)
+	requireRequeueWithin(t, reconcileOK(t, ctx, r, req("ns", "t")), 55*time.Minute, time.Hour)
+	requireRuns(t, c, "ns", 1)
+	got = fetch(t, ctx, c, key, &v1alpha1.NodeTest{})
+	if next := got.Status.NextScheduleTime; next == nil || !next.Time.Equal(first.Add(time.Hour)) {
+		t.Errorf("next schedule time = %v, want %v", next, first.Add(time.Hour))
+	}
+}
+
+func TestNodeTestSuspendLeavesTheTriggerAlone(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name      string
+		mute      bool
+		wantEvent string
+	}{
+		{"the trigger is announced", false,
+			"Normal Triggered Created 1 run(s) across 1 target node(s) through the " + v1alpha1.AnnotationTrigger + " annotation"},
+		{"events are disabled", true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			test := newTest("ns", "t", func(test *v1alpha1.NodeTest) {
+				test.Spec.Suspend = true
+				test.Spec.Actions.DisableEvents = tc.mute
+				test.Annotations = map[string]string{v1alpha1.AnnotationTrigger: "nonce-1"}
+			})
+			c := newClient(t, node("w1", nil), echoPlugin("ns"), test)
+			r := newNodeTestReconciler(c)
+
+			// Suspension only stops the cron: an explicit trigger still runs.
+			expectReconcile(t, ctx, r, req("ns", "t"), ctrl.Result{}, nil)
+			runs := listRuns(t, c, "ns")
+			if len(runs) != 1 || runs[0].Spec.Trigger != v1alpha1.TriggerByEvent {
+				t.Fatalf("%d CheckRuns, want exactly one Trigger run", len(runs))
+			}
+			if tc.wantEvent == "" {
+				requireEvents(t, r.Recorder)
+			} else {
+				requireEvents(t, r.Recorder, tc.wantEvent)
+			}
+		})
+	}
+}
+
+func TestNodeTestStartingDeadline(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	// The test last ran thirteen hours ago. Its schedule fires once a day,
+	// twelve hours ago and twelve hours from now.
+	stale := now.Add(-13 * time.Hour)
+	at := now.Add(-12 * time.Hour)
+	spec := fmt.Sprintf("%d %d * * *", at.Minute(), at.Hour())
+	sched, err := engine.ParseSchedule(spec, now)
+	if err != nil {
+		t.Fatalf("parsing %q: %v", spec, err)
+	}
+	missed := sched.Next(stale.Truncate(time.Second))
+
+	for _, tc := range []struct {
+		name     string
+		deadline *int64
+		anchored bool // the last slot is recorded; otherwise the test never ran and defers its first run
+		wantRuns int
+	}{
+		{"a slot older than the deadline is skipped", enginePtr(int64(3600)), true, 0},
+		{"a slot within the deadline is scheduled", enginePtr(int64(86400)), true, 1},
+		{"without a deadline every missed slot is scheduled", nil, true, 1},
+		{"a zero deadline disables the limit", enginePtr(int64(0)), true, 1},
+		{"the deadline applies to the first run too", enginePtr(int64(3600)), false, 0},
+		{"the first run takes a missed slot when nothing limits it", nil, false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			test := newTest("ns", "t", func(test *v1alpha1.NodeTest) {
+				test.Spec.Schedule = spec
+				test.Spec.StartingDeadlineSeconds = tc.deadline
+			})
+			if tc.anchored {
+				test.Status.LastScheduleTime = &metav1.Time{Time: stale}
+			} else {
+				test.Spec.DeferFirstRun = true
+				test.CreationTimestamp = metav1.Time{Time: stale}
+			}
+			c := newClient(t, node("w1", nil), echoPlugin("ns"), test)
+			r := newNodeTestReconciler(c)
+
+			result := reconcileOK(t, ctx, r, req("ns", "t"))
+
+			names := requireRuns(t, c, "ns", tc.wantRuns)
+			if tc.wantRuns == 1 && names[0] != engine.RunName("t", "w1", missed) {
+				t.Errorf("the run is %q, want %q, the name of the missed slot", names[0], engine.RunName("t", "w1", missed))
+			}
+			got := fetch(t, ctx, c, client.ObjectKey{Namespace: "ns", Name: "t"}, &v1alpha1.NodeTest{})
+			switch {
+			case tc.wantRuns == 1:
+				if got.Status.LastScheduleTime == nil || !got.Status.LastScheduleTime.Time.Equal(missed) {
+					t.Errorf("last schedule time = %v, want the missed slot %v", got.Status.LastScheduleTime, missed)
+				}
+				if next := got.Status.NextScheduleTime; next == nil || !next.Time.Equal(engine.NextSlot(sched, missed)) {
+					t.Errorf("next schedule time = %v, want the slot a day after the one that ran", next)
+				}
+			case tc.anchored:
+				if got.Status.LastScheduleTime == nil || !got.Status.LastScheduleTime.Time.Equal(stale.Truncate(time.Second)) {
+					t.Errorf("last schedule time = %v, want it untouched at %v", got.Status.LastScheduleTime, stale)
+				}
+			default:
+				if got.Status.LastScheduleTime != nil {
+					t.Errorf("last schedule time = %v, want none: the missed slot was too old to run", got.Status.LastScheduleTime)
+				}
+			}
+			// Ran or skipped, the next slot is half a day away. It is
+			// published as lying ahead, and the controller comes back an hour
+			// later at the latest: a skipped slot must not leave a next slot
+			// in the past that is looked at again every second.
+			if result != (ctrl.Result{RequeueAfter: time.Hour}) {
+				t.Errorf("result = %+v, want a requeue capped at an hour", result)
+			}
+			if next := got.Status.NextScheduleTime; next == nil || !next.After(now) {
+				t.Errorf("next schedule time = %v, want the slot in half a day", next)
+			}
+		})
+	}
+}
+
+func TestNodeTestCatchUpSchedulesOneRunPerNode(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	test := newTest("ns", "t", func(test *v1alpha1.NodeTest) {
+		test.Spec.Schedule = "@every 1m"
+		test.Spec.StartingDeadlineSeconds = enginePtr(int64(120))
+	})
+	// Ten slots went by unnoticed; only the last two minutes are within the deadline.
+	test.Status.LastScheduleTime = &metav1.Time{Time: now.Add(-10 * time.Minute)}
+	c := newClient(t, node("w1", nil), node("w2", nil), echoPlugin("ns"), test)
+	r := newNodeTestReconciler(c)
+	key := client.ObjectKey{Namespace: "ns", Name: "t"}
+
+	// The next slot is a minute away.
+	requireRequeueWithin(t, reconcileOK(t, ctx, r, req("ns", "t")), time.Minute, time.Minute+time.Second)
+
+	// Downtime costs one catch up run per node, not one per missed slot.
+	names := requireRuns(t, c, "ns", 2)
+	got := fetch(t, ctx, c, key, &v1alpha1.NodeTest{})
+	slot := got.Status.LastScheduleTime
+	if slot == nil || slot.Time.Before(now.Add(-2*time.Second)) || slot.After(time.Now()) {
+		t.Fatalf("last schedule time = %v, want the slot that just passed", slot)
+	}
+	want := []string{engine.RunName("t", "w1", slot.Time), engine.RunName("t", "w2", slot.Time)}
+	slices.Sort(want)
+	if !slices.Equal(names, want) {
+		t.Errorf("CheckRuns = %v, want %v: one run per node for the latest slot", names, want)
+	}
+	for _, run := range listRuns(t, c, "ns") {
+		if run.Spec.ScheduledTime == nil || !run.Spec.ScheduledTime.Equal(slot) || run.Spec.Trigger != v1alpha1.TriggerSchedule {
+			t.Errorf("CheckRun %s belongs to %+v, want the Schedule slot %v", run.Name, run.Spec.ScheduledTime, slot)
+		}
+	}
+	if next := got.Status.NextScheduleTime; next == nil || !next.Time.Equal(slot.Add(time.Minute)) {
+		t.Errorf("next schedule time = %v, want a minute after the slot %v", next, slot)
+	}
+
+	// The catch up is done: looking again before the next slot adds nothing.
+	reconcileOK(t, ctx, r, req("ns", "t"))
+	requireRuns(t, c, "ns", 2)
+}
+
+func TestNodeTestFirstRunTakesAMissedSlot(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+
+	t.Run("a wall-clock schedule keeps its slots", func(t *testing.T) {
+		// Created thirteen hours ago with a schedule that fires once a day,
+		// twelve hours ago and twelve hours from now: the slot that went by
+		// unnoticed serves as the first run.
+		at := now.Add(-12 * time.Hour)
+		spec := fmt.Sprintf("%d %d * * *", at.Minute(), at.Hour())
+		sched, err := engine.ParseSchedule(spec, now)
+		if err != nil {
+			t.Fatalf("parsing %q: %v", spec, err)
+		}
+		created := now.Add(-13 * time.Hour).Truncate(time.Second)
+		missed := sched.Next(created)
+		test := newTest("ns", "t", func(test *v1alpha1.NodeTest) {
+			test.Spec.Schedule = spec
+			test.CreationTimestamp = metav1.Time{Time: created}
+		})
+		c := newClient(t, node("w1", nil), echoPlugin("ns"), test)
+		r := newNodeTestReconciler(c)
+
+		expectReconcile(t, ctx, r, req("ns", "t"), ctrl.Result{RequeueAfter: time.Hour}, nil)
+		if names := requireRuns(t, c, "ns", 1); names[0] != engine.RunName("t", "w1", missed) {
+			t.Errorf("CheckRuns = %v, want the run of the missed slot %q", names, engine.RunName("t", "w1", missed))
+		}
+		got := fetch(t, ctx, c, client.ObjectKey{Namespace: "ns", Name: "t"}, &v1alpha1.NodeTest{})
+		if got.Status.LastScheduleTime == nil || !got.Status.LastScheduleTime.Time.Equal(missed) {
+			t.Errorf("last schedule time = %v, want the missed slot %v", got.Status.LastScheduleTime, missed)
+		}
+		if next := got.Status.NextScheduleTime; next == nil || !next.Time.Equal(engine.NextSlot(sched, missed)) {
+			t.Errorf("next schedule time = %v, want the slot a day later: the schedule stays aligned", next)
+		}
+	})
+
+	t.Run("an interval schedule has no phase", func(t *testing.T) {
+		// @every 1h means an hour after the last run. A test created 65
+		// minutes ago therefore does not catch up on some fixed slot: it runs
+		// now, and the run is named after that moment.
+		created := now.Add(-65 * time.Minute).Truncate(time.Second)
+		test := newTest("ns", "t", func(test *v1alpha1.NodeTest) {
+			test.CreationTimestamp = metav1.Time{Time: created}
+		})
+		c := newClient(t, node("w1", nil), echoPlugin("ns"), test)
+		r := newNodeTestReconciler(c)
+
+		expectReconcile(t, ctx, r, req("ns", "t"), ctrl.Result{RequeueAfter: time.Hour}, nil)
+		got := fetch(t, ctx, c, client.ObjectKey{Namespace: "ns", Name: "t"}, &v1alpha1.NodeTest{})
+		slot := got.Status.LastScheduleTime
+		if slot == nil || slot.Time.Before(now.Add(-2*time.Second)) || slot.After(time.Now()) {
+			t.Fatalf("last schedule time = %v, want the moment of the reconcile", slot)
+		}
+		if names := requireRuns(t, c, "ns", 1); names[0] != engine.RunName("t", "w1", slot.Time) {
+			t.Errorf("CheckRuns = %v, want the run named after %q", names, engine.RunName("t", "w1", slot.Time))
+		}
+		if next := got.Status.NextScheduleTime; next == nil || !next.Time.Equal(slot.Add(time.Hour)) {
+			t.Errorf("next schedule time = %v, want an hour after the run", next)
+		}
+	})
+}
+
+func TestNodeTestConditions(t *testing.T) {
+	ctx := context.Background()
+	present := func(*v1alpha1.Plugin) {}
+	declares := func(names ...string) func(*v1alpha1.Plugin) {
+		return func(plugin *v1alpha1.Plugin) {
+			for _, name := range names {
+				plugin.Spec.Outputs = append(plugin.Spec.Outputs, v1alpha1.PluginOutput{Name: name})
+			}
+		}
+	}
+	expects := func(names ...string) func(*v1alpha1.NodeTest) {
+		return func(test *v1alpha1.NodeTest) {
+			for _, name := range names {
+				test.Spec.Expect = append(test.Spec.Expect, v1alpha1.Expectation{Metric: name, Op: v1alpha1.CompareEq, Value: enginePtr(1.0)})
+			}
+		}
+	}
+	invalidSchedule := func(test *v1alpha1.NodeTest) { test.Spec.Schedule = "every five minutes" }
+	noNode := func(test *v1alpha1.NodeTest) { test.Spec.NodeSelector = map[string]string{"role": "gpu"} }
+
+	// An invalid schedule has no next slot to be woken for; a valid hourly
+	// one that just ran requeues an hour ahead.
+	none, hourly := ctrl.Result{}, ctrl.Result{RequeueAfter: time.Hour}
+	for _, tc := range []struct {
+		name          string
+		plugin        func(*v1alpha1.Plugin) // nil: the Plugin does not exist
+		test          func(*v1alpha1.NodeTest)
+		result        ctrl.Result
+		ready         metav1.ConditionStatus
+		readyReason   string
+		expectations  metav1.ConditionStatus
+		expectReason  string
+		expectMessage string // contained in the message of the Expectations condition
+	}{
+		{"everything is in place", present, nil, hourly,
+			metav1.ConditionTrue, ReasonReady, metav1.ConditionTrue, ReasonMetricsDeclared, ""},
+		{"an invalid schedule", present, invalidSchedule, none,
+			metav1.ConditionFalse, ReasonInvalidSchedule, metav1.ConditionTrue, ReasonMetricsDeclared, ""},
+		{"a missing Plugin", nil, nil, hourly,
+			metav1.ConditionFalse, ReasonPluginNotFound, metav1.ConditionTrue, ReasonMetricsDeclared, ""},
+		{"no node matches", present, noNode, hourly,
+			metav1.ConditionFalse, ReasonNoTargetNodes, metav1.ConditionTrue, ReasonMetricsDeclared, ""},
+		{"an expectation on an undeclared metric", declares("scores"), expects("scores", "answers"), hourly,
+			metav1.ConditionTrue, ReasonReady, metav1.ConditionFalse, ReasonUndeclaredMetric, "metrics not declared by Plugin echo: answers"},
+		{"an expectation on a declared metric", declares("answers"), expects("answers"), hourly,
+			metav1.ConditionTrue, ReasonReady, metav1.ConditionTrue, ReasonMetricsDeclared, ""},
+		{"a Plugin that declares nothing contradicts no expectation", present, expects("answers"), hourly,
+			metav1.ConditionTrue, ReasonReady, metav1.ConditionTrue, ReasonMetricsDeclared, ""},
+		{"a missing Plugin cannot vet expectations", nil, expects("answers"), hourly,
+			metav1.ConditionFalse, ReasonPluginNotFound, metav1.ConditionTrue, ReasonMetricsDeclared, ""},
+		{"an invalid schedule outranks a missing Plugin", nil, func(test *v1alpha1.NodeTest) { invalidSchedule(test); noNode(test) }, none,
+			metav1.ConditionFalse, ReasonInvalidSchedule, metav1.ConditionTrue, ReasonMetricsDeclared, ""},
+		{"a missing Plugin outranks missing nodes", nil, func(test *v1alpha1.NodeTest) { noNode(test); expects("answers")(test) }, hourly,
+			metav1.ConditionFalse, ReasonPluginNotFound, metav1.ConditionTrue, ReasonMetricsDeclared, ""},
+		{"every undeclared metric is named", declares("b"), expects("c", "a", "b"), hourly,
+			metav1.ConditionTrue, ReasonReady, metav1.ConditionFalse, ReasonUndeclaredMetric, "metrics not declared by Plugin echo: c, a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			objects := []client.Object{node("w1", nil)}
+			if tc.plugin != nil {
+				plugin := echoPlugin("ns")
+				tc.plugin(plugin)
+				objects = append(objects, plugin)
+			}
+			test := newTest("ns", "t", tc.test)
+			test.Generation = 4
+			objects = append(objects, test)
+			c := newClient(t, objects...)
+			r := newNodeTestReconciler(c)
+
+			expectReconcile(t, ctx, r, req("ns", "t"), tc.result, nil)
+
+			got := fetch(t, ctx, c, client.ObjectKey{Namespace: "ns", Name: "t"}, &v1alpha1.NodeTest{})
+			if got.Status.ObservedGeneration != 4 {
+				t.Errorf("status.observedGeneration = %d, want 4", got.Status.ObservedGeneration)
+			}
+			if len(got.Status.Conditions) != 2 {
+				t.Fatalf("%d conditions, want Ready and Expectations: %+v", len(got.Status.Conditions), got.Status.Conditions)
+			}
+			ready := findCondition(t, got.Status.Conditions, ConditionReady)
+			if ready.Status != tc.ready || ready.Reason != tc.readyReason || ready.ObservedGeneration != 4 || ready.Message == "" {
+				t.Errorf("Ready = %+v, want %s/%s observed at generation 4 with a message", ready, tc.ready, tc.readyReason)
+			}
+			expect := findCondition(t, got.Status.Conditions, ConditionExpectations)
+			if expect.Status != tc.expectations || expect.Reason != tc.expectReason || expect.ObservedGeneration != 4 || expect.Message == "" {
+				t.Errorf("Expectations = %+v, want %s/%s observed at generation 4 with a message", expect, tc.expectations, tc.expectReason)
+			}
+			if tc.expectMessage != "" && !strings.Contains(expect.Message, tc.expectMessage) {
+				t.Errorf("the Expectations message %q does not name the metrics: want it to contain %q", expect.Message, tc.expectMessage)
+			}
+			if tc.result.RequeueAfter == 0 && (got.Status.NextScheduleTime != nil || len(requireRuns(t, c, "ns", 0)) != 0) {
+				t.Errorf("next schedule time = %v with an invalid schedule, want none and no run", got.Status.NextScheduleTime)
+			}
+		})
+	}
+}
+
+func TestNodeTestConditionsFollowThePlugin(t *testing.T) {
+	ctx := context.Background()
+	hourly := ctrl.Result{RequeueAfter: time.Hour}
+	test := newTest("ns", "t", nil)
+	test.Generation = 2
+	c := newClient(t, node("w1", nil), test) // the Plugin does not exist yet
+	r := newNodeTestReconciler(c)
+	key := client.ObjectKey{Namespace: "ns", Name: "t"}
+
+	expectReconcile(t, ctx, r, req("ns", "t"), hourly, nil)
+	before := findCondition(t, fetch(t, ctx, c, key, &v1alpha1.NodeTest{}).Status.Conditions, ConditionReady)
+	if before.Status != metav1.ConditionFalse || before.Reason != ReasonPluginNotFound {
+		t.Fatalf("Ready = %+v while the Plugin is missing, want False/%s", before, ReasonPluginNotFound)
+	}
+
+	// The Plugin shows up: the same condition turns True instead of a second
+	// one appearing next to it.
+	if err := c.Create(ctx, echoPlugin("ns")); err != nil {
+		t.Fatalf("creating the Plugin: %v", err)
+	}
+	got := fetch(t, ctx, c, key, &v1alpha1.NodeTest{})
+	got.Generation = 3
+	if err := c.Update(ctx, got); err != nil {
+		t.Fatalf("bumping the generation: %v", err)
+	}
+	// The next slot is an hour after the first run, which was recorded to
+	// the second: the requeue lands at or just under the cap.
+	requireRequeueWithin(t, reconcileOK(t, ctx, r, req("ns", "t")), 55*time.Minute, time.Hour)
+
+	got = fetch(t, ctx, c, key, &v1alpha1.NodeTest{})
+	ready := findCondition(t, got.Status.Conditions, ConditionReady)
+	if ready.Status != metav1.ConditionTrue || ready.Reason != ReasonReady || ready.ObservedGeneration != 3 {
+		t.Errorf("Ready = %+v, want True/%s observed at generation 3", ready, ReasonReady)
+	}
+	if ready.LastTransitionTime.IsZero() {
+		t.Errorf("Ready = %+v, want the moment it turned True", ready)
+	}
+	requireRuns(t, c, "ns", 1)
+}
+
+func TestNodeTestEmitsTransitionEvents(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	failing := v1alpha1.NodeState{Name: "w1", Verdict: v1alpha1.VerdictFail, Failing: true, LastRun: "r1"}
+	for _, tc := range []struct {
+		name        string
+		mute        bool
+		before      v1alpha1.NodeState
+		older       v1alpha1.CheckRunPhase
+		last        v1alpha1.CheckRunPhase
+		wantFailing bool
+		wantEvent   string
+	}{
+		{"a node that starts failing", false,
+			v1alpha1.NodeState{Name: "w1", Verdict: v1alpha1.VerdictPass}, v1alpha1.CheckRunSucceeded, v1alpha1.CheckRunFailed, true,
+			"Warning NodeCheckFailed Node w1 fails: r2 (Failed)"},
+		{"a node that passes again recovered", false,
+			failing, v1alpha1.CheckRunFailed, v1alpha1.CheckRunSucceeded, false,
+			"Normal NodeRecovered Node w1 passes again: r2 (Succeeded)"},
+		{"a node that fails again is not reported twice", false,
+			failing, v1alpha1.CheckRunFailed, v1alpha1.CheckRunFailed, true, ""},
+		{"a run that errors keeps a node failing and is not reported", false,
+			failing, v1alpha1.CheckRunFailed, v1alpha1.CheckRunError, true, ""},
+		{"events are disabled", true,
+			failing, v1alpha1.CheckRunFailed, v1alpha1.CheckRunSucceeded, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			test := newTest("ns", "t", func(test *v1alpha1.NodeTest) {
+				test.Spec.DeferFirstRun = true
+				test.Spec.Actions.DisableEvents = tc.mute
+			})
+			test.Status.Nodes = []v1alpha1.NodeState{tc.before}
+			c := newClient(t, node("w1", nil), echoPlugin("ns"), test,
+				finishedRun("ns", "r1", "w1", now.Add(-2*time.Minute), tc.older),
+				finishedRun("ns", "r2", "w1", now.Add(-time.Minute), tc.last))
+			r := newNodeTestReconciler(c)
+			key := req("ns", "t")
+
+			requireRequeueWithin(t, reconcileOK(t, ctx, r, key), 55*time.Minute, time.Hour)
+			if tc.wantEvent == "" {
+				requireEvents(t, r.Recorder)
+			} else {
+				requireEvents(t, r.Recorder, tc.wantEvent)
+			}
+
+			got := fetch(t, ctx, c, client.ObjectKey{Namespace: "ns", Name: "t"}, &v1alpha1.NodeTest{})
+			if state := got.Status.Nodes[0]; state.Failing != tc.wantFailing || state.LastRun != "r2" {
+				t.Errorf("node state = %+v, want failing=%t once r2 is the last run", state, tc.wantFailing)
+			}
+
+			// The transition is reported once: looking again finds nothing new.
+			reconcileOK(t, ctx, r, key)
+			requireEvents(t, r.Recorder)
+		})
+	}
+}
+
+// engineFailed is a CheckRun the engine finished itself: a phase, a reason
+// and a message, and no plugin Result, because finish() never writes one.
+func engineFailed(name, nodeName string, at time.Time, phase v1alpha1.CheckRunPhase, reason, message string) *v1alpha1.CheckRun {
+	return &v1alpha1.CheckRun{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns"},
+		Spec:       v1alpha1.CheckRunSpec{Test: "t", Node: nodeName},
+		Status: v1alpha1.CheckRunStatus{
+			Phase:        phase,
+			Reason:       reason,
+			Message:      message,
+			StartedTime:  &metav1.Time{Time: at.Add(-time.Minute)},
+			FinishedTime: &metav1.Time{Time: at},
+		},
+	}
+}
+
+func TestNodeStatesHandlesRunsWithoutAResult(t *testing.T) {
+	now := time.Now()
+	settings := engine.SettingsOf(newTest("ns", "t", nil))
+
+	for _, phase := range []v1alpha1.CheckRunPhase{v1alpha1.CheckRunError, v1alpha1.CheckRunTimedOut} {
+		t.Run(string(phase), func(t *testing.T) {
+			run := engineFailed("r1", "w1", now, phase, "SomethingBroke", "it broke")
+
+			// Without the guard on Status.Result this dereferenced the nil
+			// Result and took the NodeTest controller down for every run the
+			// engine finished itself.
+			defer func() {
+				if p := recover(); p != nil {
+					t.Fatalf("nodeStates panicked on a %s run without a Result: %v", phase, p)
+				}
+			}()
+			states := nodeStates([]string{"w1"}, []v1alpha1.CheckRun{*run}, settings)
+
+			if len(states) != 1 {
+				t.Fatalf("%d node states, want 1", len(states))
+			}
+			state := states[0]
+			if state.Name != "w1" || state.Verdict != v1alpha1.VerdictError || state.LastRun != "r1" {
+				t.Errorf("state = %+v, want w1 with the verdict Error from r1", state)
+			}
+			// Without a plugin summary, the message of the run says what happened.
+			if state.Reason != "SomethingBroke" || state.Summary != "it broke" {
+				t.Errorf("reason/summary = %q/%q, want the reason and the message of the run", state.Reason, state.Summary)
+			}
+			if state.Metrics != nil {
+				t.Errorf("metrics = %v, want none: the plugin reported nothing", state.Metrics)
+			}
+		})
+	}
+
+	t.Run("the metrics of the last plugin result survive an error", func(t *testing.T) {
+		passed := finishedRun("ns", "r1", "w1", now.Add(-time.Minute), v1alpha1.CheckRunSucceeded)
+		passed.Status.Result.Metrics = map[string]float64{"answers": 42}
+		errored := engineFailed("r2", "w1", now, v1alpha1.CheckRunError, engine.ReasonPodLost, "the plugin Pod disappeared 3 times")
+
+		// The runs are replayed oldest first, whatever order they come in.
+		state := nodeStates([]string{"w1"}, []v1alpha1.CheckRun{*errored, *passed}, settings)[0]
+		if state.LastRun != "r2" || state.Verdict != v1alpha1.VerdictError || state.Failing {
+			t.Errorf("state = %+v, want the error of r2, which says nothing about the node", state)
+		}
+		if state.Summary != "the plugin Pod disappeared 3 times" || state.Metrics["answers"] != 42 {
+			t.Errorf("summary/metrics = %q/%v, want the message of r2 and the metrics r1 reported", state.Summary, state.Metrics)
+		}
+	})
+}
+
+func TestNodeTestDerivesStatesFromRunsTheEngineFailedItself(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Second)
+	test := newTest("ns", "t", func(test *v1alpha1.NodeTest) { test.Spec.DeferFirstRun = true })
+	c := newClient(t, node("w1", nil), echoPlugin("ns"), test,
+		finishedRun("ns", "r1", "w1", now.Add(-3*time.Minute), v1alpha1.CheckRunFailed),
+		engineFailed("r2", "w1", now.Add(-2*time.Minute), v1alpha1.CheckRunTimedOut, engine.ReasonDeadlineExceeded, "the plugin Pod did not finish within 1m0s"),
+		engineFailed("r3", "w1", now.Add(-time.Minute), v1alpha1.CheckRunError, engine.ReasonPodLost, "the plugin Pod disappeared 3 times"),
+	)
+	r := newNodeTestReconciler(c)
+	key := client.ObjectKey{Namespace: "ns", Name: "t"}
+
+	reconcileOK(t, ctx, r, req("ns", "t"))
+
+	got := fetch(t, ctx, c, key, &v1alpha1.NodeTest{})
+	if len(got.Status.Nodes) != 1 {
+		t.Fatalf("nodes = %+v, want w1", got.Status.Nodes)
+	}
+	state := got.Status.Nodes[0]
+	// The failed run made the node fail. The timeout and the error that
+	// followed say nothing about it: the streak and the verdict are theirs,
+	// the failing flag stays.
+	if state.Verdict != v1alpha1.VerdictError || !state.Failing || state.ConsecutiveFailures != 1 || state.ConsecutiveSuccesses != 0 {
+		t.Errorf("node state = %+v, want failing with the verdict Error", state)
+	}
+	if state.LastRun != "r3" || state.Reason != engine.ReasonPodLost || state.Summary != "the plugin Pod disappeared 3 times" {
+		t.Errorf("last run = %+v, want r3 with its reason and its message", state)
+	}
+	if summary := got.Status.Summary; summary.Error != 1 || summary.Failing != 1 || summary.Fail != 0 {
+		t.Errorf("summary = %+v, want one erroring node that is failing", summary)
+	}
+	// The failure was announced with the message of the run, and it is exported.
+	requireEvents(t, r.Recorder, "Warning NodeCheckFailed Node w1 fails: the plugin Pod disappeared 3 times (PodLost)")
+	requireGauge(t, "node_verdict", map[string]string{
+		"namespace": "ns", "test": "t", "node": "w1", "verdict": "Error", "failing": "true",
+	}, 1)
+}
+
+func TestNodeTestThatIsGoneDropsItsMetricSeries(t *testing.T) {
+	ctx := context.Background()
+	gone := &v1alpha1.NodeTest{
+		ObjectMeta: metav1.ObjectMeta{Name: "gone", Namespace: "gone-ns"},
+		Status:     v1alpha1.NodeTestStatus{Nodes: []v1alpha1.NodeState{{Name: "w1", Verdict: v1alpha1.VerdictPass}}},
+	}
+	engine.SetTestStates(gone, "echo")
+	series := map[string]string{"namespace": "gone-ns", "test": "gone"}
+	requireGauge(t, "node_verdict", series, 1)
+
+	// The object is gone, so there is nothing left to export.
+	r := newNodeTestReconciler(newClient(t))
+	expectReconcile(t, ctx, r, req("gone-ns", "gone"), ctrl.Result{}, nil)
+	if _, ok := exportedGauge(t, "node_verdict", series); ok {
+		t.Error("the node_verdict series of a deleted NodeTest is still exported")
+	}
+
+	// A NodeTest that is being deleted is left to its finalizers: nothing is
+	// scheduled for it.
+	dying := newTest("ns", "dying", nil)
+	dying.Finalizers = []string{"example.com/hold"}
+	dying.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+	c := newClient(t, node("w1", nil), echoPlugin("ns"), dying)
+	r = newNodeTestReconciler(c)
+	expectReconcile(t, ctx, r, req("ns", "dying"), ctrl.Result{}, nil)
+	requireRuns(t, c, "ns", 0)
+}
+
+func TestNodeTestReconcilerReturnsApiErrors(t *testing.T) {
+	ctx := context.Background()
+	// A call that failed concludes nothing: no run was created and no
+	// condition was written, in particular not PluginNotFound.
+	unchanged := func(t *testing.T, c client.Client) {
+		t.Helper()
+		requireRuns(t, c, "ns", 0)
+		got := fetch(t, ctx, c, client.ObjectKey{Namespace: "ns", Name: "t"}, &v1alpha1.NodeTest{})
+		if len(got.Status.Conditions) != 0 {
+			t.Errorf("conditions = %+v after a failed reconcile, want none", got.Status.Conditions)
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		kind client.ObjectList
+	}{
+		{"listing the nodes fails", &corev1.NodeList{}},
+		{"listing the runs fails", &v1alpha1.CheckRunList{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The checks read the cluster around the broken call.
+			base := newClient(t, node("w1", nil), echoPlugin("ns"), newTest("ns", "t", nil))
+			c := intercepting(base, interceptor.Funcs{
+				List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if fmt.Sprintf("%T", list) == fmt.Sprintf("%T", tc.kind) {
+						return errAPIDown
+					}
+					return cl.List(ctx, list, opts...)
+				},
+			})
+			r := newNodeTestReconciler(c)
+
+			expectReconcile(t, ctx, r, req("ns", "t"), ctrl.Result{}, errAPIDown)
+			unchanged(t, base)
+		})
+	}
+
+	t.Run("reading the Plugin fails", func(t *testing.T) {
+		base := newClient(t, node("w1", nil), echoPlugin("ns"), newTest("ns", "t", nil))
+		c := intercepting(base, interceptor.Funcs{
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*v1alpha1.Plugin); ok {
+					return errAPIDown
+				}
+				return cl.Get(ctx, key, obj, opts...)
+			},
+		})
+		r := newNodeTestReconciler(c)
+
+		expectReconcile(t, ctx, r, req("ns", "t"), ctrl.Result{}, errAPIDown)
+		unchanged(t, base)
+	})
+
+	t.Run("a scheme without the NodeTest kind cannot make the runs owned", func(t *testing.T) {
+		// Every run carries an owner reference to its NodeTest, which is
+		// what removes it with the test. Without the kind in the scheme the
+		// reference cannot be built, and then no run is created at all
+		// rather than one that would outlive its test.
+		unknown := runtime.NewScheme()
+		if err := clientgoscheme.AddToScheme(unknown); err != nil {
+			t.Fatalf("building a scheme: %v", err)
+		}
+		c := newClient(t, node("w1", nil), echoPlugin("ns"), newTest("ns", "t", nil))
+		r := &NodeTestReconciler{Client: c, Scheme: unknown, Recorder: record.NewFakeRecorder(16)}
+
+		if _, err := r.Reconcile(ctx, req("ns", "t")); err == nil {
+			t.Fatal("Reconcile() error = nil, want the owner reference to be refused")
+		}
+		requireRuns(t, c, "ns", 0)
+	})
+}
+
+func TestNodeTestTurnsAStatusConflictIntoARequeue(t *testing.T) {
+	ctx := context.Background()
+	// The daily slot of a test that last ran thirteen hours ago went by
+	// twelve hours ago and is due. A wall-clock slot fixes the name of its
+	// runs, which is what keeps the retry below harmless.
+	now := time.Now()
+	at := now.Add(-12 * time.Hour)
+	spec := fmt.Sprintf("%d %d * * *", at.Minute(), at.Hour())
+	sched, err := engine.ParseSchedule(spec, now)
+	if err != nil {
+		t.Fatalf("parsing %q: %v", spec, err)
+	}
+	last := now.Add(-13 * time.Hour).Truncate(time.Second)
+	slot := sched.Next(last)
+	test := newTest("ns", "t", func(test *v1alpha1.NodeTest) { test.Spec.Schedule = spec })
+	test.Status.LastScheduleTime = &metav1.Time{Time: last}
+	base := newClient(t, node("w1", nil), echoPlugin("ns"), test)
+	key := client.ObjectKey{Namespace: "ns", Name: "t"}
+	r := newNodeTestReconciler(conflictOn(base, "*v1alpha1.NodeTest"))
+
+	// The runs are created and the status write loses the race: the
+	// controller asks to be looked at again right away instead of backing
+	// off on an error.
+	expectReconcile(t, ctx, r, req("ns", "t"), ctrl.Result{RequeueAfter: time.Millisecond}, nil)
+	if names := requireRuns(t, base, "ns", 1); names[0] != engine.RunName("t", "w1", slot) {
+		t.Errorf("CheckRuns = %v, want the run of the due slot", names)
+	}
+	got := fetch(t, ctx, base, key, &v1alpha1.NodeTest{})
+	if got.Status.LastScheduleTime == nil || !got.Status.LastScheduleTime.Time.Equal(last) {
+		t.Errorf("last schedule time = %v after the lost write, want it untouched at %v", got.Status.LastScheduleTime, last)
+	}
+
+	// The retry finds the run of the slot in place, adds nothing and records the slot.
+	r.Client = base
+	expectReconcile(t, ctx, r, req("ns", "t"), ctrl.Result{RequeueAfter: time.Hour}, nil)
+	requireRuns(t, base, "ns", 1)
+	got = fetch(t, ctx, base, key, &v1alpha1.NodeTest{})
+	if got.Status.LastScheduleTime == nil || !got.Status.LastScheduleTime.Time.Equal(slot) {
+		t.Errorf("last schedule time = %v after the retry, want the slot %v", got.Status.LastScheduleTime, slot)
+	}
+}
+
+// ---- NodeTestReconciler: watches and helpers ----
+
+func TestRunToTestMapsARunToItsNodeTest(t *testing.T) {
+	run := &v1alpha1.CheckRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "r1", Namespace: "ns"},
+		Spec:       v1alpha1.CheckRunSpec{Test: "t", Node: "w1"},
+	}
+	if got := requestKeys(runToTest(context.Background(), run)); !slices.Equal(got, []string{"ns/t"}) {
+		t.Errorf("runToTest(%s) = %v, want ns/t", run.Name, got)
+	}
+	// Anything that is not a CheckRun enqueues nothing.
+	for _, other := range []client.Object{&v1alpha1.NodeTest{}, &corev1.Pod{}} {
+		if got := runToTest(context.Background(), other); got != nil {
+			t.Errorf("runToTest(%T) = %v, want nil", other, got)
+		}
+	}
+}
+
+func TestTestsUsingPluginMapsAPluginToItsNodeTests(t *testing.T) {
+	ctx := context.Background()
+	c := newClient(t,
+		newTest("ns", "a", nil),
+		newTest("ns", "b", nil),
+		newTest("ns", "c", func(test *v1alpha1.NodeTest) { test.Spec.Plugin = "other" }),
+		newTest("other", "d", nil),
+	)
+	r := &NodeTestReconciler{Client: c}
+	plugin := func(namespace, name string) *v1alpha1.Plugin {
+		return &v1alpha1.Plugin{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}}
+	}
+
+	// Only the tests of the namespace of the plugin that name it are woken:
+	// the plugin of another namespace merely shares the name.
+	if got := requestKeys(r.testsUsingPlugin(ctx, plugin("ns", "echo"))); !slices.Equal(got, []string{"ns/a", "ns/b"}) {
+		t.Errorf("testsUsingPlugin(echo) = %v, want ns/a and ns/b", got)
+	}
+	if got := requestKeys(r.testsUsingPlugin(ctx, plugin("ns", "other"))); !slices.Equal(got, []string{"ns/c"}) {
+		t.Errorf("testsUsingPlugin(other) = %v, want ns/c", got)
+	}
+	// A plugin that nobody uses wakes nobody.
+	if got := requestKeys(r.testsUsingPlugin(ctx, plugin("ns", "lonely"))); len(got) != 0 {
+		t.Errorf("testsUsingPlugin(lonely) = %v, want nothing", got)
+	}
+
+	// When the list cannot be read nothing is enqueued, rather than some of it.
+	failing := &NodeTestReconciler{Client: intercepting(c, interceptor.Funcs{
+		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+			return errAPIDown
+		},
+	})}
+	if got := failing.testsUsingPlugin(ctx, plugin("ns", "echo")); got != nil {
+		t.Errorf("testsUsingPlugin() = %v after a failed list, want nil", got)
+	}
+}
+
+func TestAllTestsMapsEveryNodeToEveryNodeTest(t *testing.T) {
+	ctx := context.Background()
+	c := newClient(t, newTest("ns", "a", nil), newTest("other", "d", nil))
+	r := &NodeTestReconciler{Client: c}
+
+	// Every NodeTest selects nodes, so every node change wakes every test.
+	if got := requestKeys(r.allTests(ctx, &corev1.Node{})); !slices.Equal(got, []string{"ns/a", "other/d"}) {
+		t.Errorf("allTests() = %v, want ns/a and other/d", got)
+	}
+	failing := &NodeTestReconciler{Client: intercepting(c, interceptor.Funcs{
+		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+			return errAPIDown
+		},
+	})}
+	if got := failing.allTests(ctx, &corev1.Node{}); got != nil {
+		t.Errorf("allTests() = %v after a failed list, want nil", got)
+	}
+}
+
+func TestNodeUpdatesOnly(t *testing.T) {
+	pred := nodeUpdatesOnly()
+	old := node("n1", map[string]string{"role": "worker"})
+	old.ResourceVersion = "1"
+	old.Spec.Taints = []corev1.Taint{{Key: "dedicated", Value: "gpu", Effect: corev1.TaintEffectNoSchedule}}
+	updated := func(mutate func(*corev1.Node)) *corev1.Node {
+		next := old.DeepCopy()
+		next.ResourceVersion = "2"
+		mutate(next)
+		return next
+	}
+
+	for _, tc := range []struct {
+		name string
+		next *corev1.Node
+		want bool
+	}{
+		{"only the heartbeat moved", updated(func(n *corev1.Node) {
+			n.Status.Conditions[0].LastHeartbeatTime = metav1.Now()
+		}), false},
+		{"only an annotation moved", updated(func(n *corev1.Node) {
+			n.Annotations = map[string]string{"kubelet.kubernetes.io/last-apiserver-pong": metav1.Now().Format(time.RFC3339)}
+		}), false},
+		{"a label was added", updated(func(n *corev1.Node) { n.Labels["team"] = "infra" }), true},
+		{"a label was removed", updated(func(n *corev1.Node) { delete(n.Labels, "role") }), true},
+		{"a label value changed", updated(func(n *corev1.Node) { n.Labels["role"] = "control-plane" }), true},
+		{"a taint was added", updated(func(n *corev1.Node) {
+			n.Spec.Taints = append(n.Spec.Taints, corev1.Taint{Key: "node.kubernetes.io/unreachable", Effect: corev1.TaintEffectNoExecute})
+		}), true},
+		{"a taint was removed", updated(func(n *corev1.Node) { n.Spec.Taints = nil }), true},
+		{"a taint value changed", updated(func(n *corev1.Node) { n.Spec.Taints[0].Value = "training" }), true},
+		{"a condition changed", updated(func(n *corev1.Node) { n.Status.Conditions[0].Status = corev1.ConditionFalse }), true},
+		{"the node was cordoned", updated(func(n *corev1.Node) { n.Spec.Unschedulable = true }), true},
+		{"nothing changed", updated(func(*corev1.Node) {}), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			update := event.TypedUpdateEvent[client.Object]{ObjectOld: old, ObjectNew: tc.next}
+			if got := pred.Update(update); got != tc.want {
+				t.Errorf("Update() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+
+	// No labels and empty labels describe the same node.
+	empty := node("n1", nil)
+	bare := empty.DeepCopy()
+	bare.Labels = nil
+	if pred.Update(event.TypedUpdateEvent[client.Object]{ObjectOld: empty, ObjectNew: bare}) {
+		t.Error("Update() = true for a node that lost its empty label map, want false")
+	}
+
+	// Only updates are filtered: creations, deletions and the rest pass.
+	if !pred.Create(event.TypedCreateEvent[client.Object]{Object: old}) ||
+		!pred.Delete(event.TypedDeleteEvent[client.Object]{Object: old}) ||
+		!pred.Generic(event.TypedGenericEvent[client.Object]{Object: old}) {
+		t.Error("create, delete and generic events must not be filtered")
+	}
+	// So do updates of anything that is not a pair of Nodes.
+	for _, pair := range [][2]client.Object{
+		{&corev1.ConfigMap{}, &corev1.ConfigMap{}},
+		{&corev1.ConfigMap{}, old},
+		{old, &corev1.ConfigMap{}},
+	} {
+		update := event.TypedUpdateEvent[client.Object]{ObjectOld: pair[0], ObjectNew: pair[1]}
+		if !pred.Update(update) {
+			t.Errorf("Update() = false for %T -> %T, want true", pair[0], pair[1])
+		}
+	}
+}
+
+func TestNodeStatesIgnoresRunsThatAreNotFinished(t *testing.T) {
+	now := time.Now()
+	runs := []v1alpha1.CheckRun{
+		*finishedRun("ns", "running", "w1", now, v1alpha1.CheckRunRunning),
+		{Status: v1alpha1.CheckRunStatus{Phase: v1alpha1.CheckRunSucceeded}}, // final, but no finish time
+		*finishedRun("ns", "elsewhere", "w9", now, v1alpha1.CheckRunFailed),
+		*finishedRun("ns", "done", "w1", now, v1alpha1.CheckRunSucceeded),
+	}
+
+	states := nodeStates([]string{"w1", "w2"}, runs, engine.SettingsOf(newTest("ns", "t", nil)))
+	if len(states) != 2 || states[0].Name != "w1" || states[1].Name != "w2" {
+		t.Fatalf("states = %+v, want w1 and w2 in the order of the targets", states)
+	}
+	// Only the finished run of the target counts, and a target without one
+	// has no verdict at all.
+	if states[0].Verdict != v1alpha1.VerdictPass || states[0].LastRun != "done" {
+		t.Errorf("w1 = %+v, want the verdict Pass from the run done", states[0])
+	}
+	if states[1].Verdict != "" || states[1].LastRun != "" {
+		t.Errorf("w2 = %+v, want a node that never ran anything", states[1])
+	}
+}
+
+func TestNodeTestHelpers(t *testing.T) {
+	t.Run("clamp keeps a duration within its bounds", func(t *testing.T) {
+		for _, tc := range []struct {
+			in   time.Duration
+			want time.Duration
+		}{
+			{-time.Second, time.Second}, {time.Second, time.Second}, {5 * time.Second, 5 * time.Second},
+			{2 * time.Hour, time.Hour}, {time.Hour, time.Hour},
+		} {
+			if got := clamp(tc.in, time.Second, time.Hour); got != tc.want {
+				t.Errorf("clamp(%s, 1s, 1h) = %s, want %s", tc.in, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("labelValue keeps only what fits a label", func(t *testing.T) {
+		for _, tc := range []struct {
+			in   string
+			want string
+		}{
+			{"w1.example.com_1", "w1.example.com_1"},
+			{strings.Repeat("a", 63), strings.Repeat("a", 63)},
+			{strings.Repeat("a", 64), ""},
+			{"node/with/slashes", ""},
+			{"node:port", ""},
+			{"nöd", ""},
+			{"", ""},
+		} {
+			if got := labelValue(tc.in); got != tc.want {
+				t.Errorf("labelValue(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("describe names the reason of a node state", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			state v1alpha1.NodeState
+			want  string
+		}{
+			{"summary and reason", v1alpha1.NodeState{Summary: "2 taints", Reason: engine.ReasonCheckFailed}, "2 taints (CheckFailed)"},
+			{"summary only", v1alpha1.NodeState{Summary: "2 taints"}, "2 taints"},
+			{"reason only", v1alpha1.NodeState{Reason: engine.ReasonMetricMissing}, "MetricMissing"},
+			{"nothing", v1alpha1.NodeState{}, "no verdict"},
+		} {
+			if got := describe(tc.state); got != tc.want {
+				t.Errorf("describe(%+v) = %q, want %q", tc.state, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("summaryOf falls back to the message of the run", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			run  *v1alpha1.CheckRun
+			want string
+		}{
+			{"the plugin summary", &v1alpha1.CheckRun{Status: v1alpha1.CheckRunStatus{Result: &v1alpha1.PluginResult{Summary: "all good"}, Message: "ignored"}}, "all good"},
+			{"the message when the plugin wrote no summary", &v1alpha1.CheckRun{Status: v1alpha1.CheckRunStatus{Result: &v1alpha1.PluginResult{}, Message: "the plugin exited with code 3"}}, "the plugin exited with code 3"},
+			{"the message when there is no result", &v1alpha1.CheckRun{Status: v1alpha1.CheckRunStatus{Message: "the plugin Pod disappeared 3 times"}}, "the plugin Pod disappeared 3 times"},
+			{"nothing", &v1alpha1.CheckRun{}, ""},
+		} {
+			if got := summaryOf(tc.run); got != tc.want {
+				t.Errorf("%s: summaryOf() = %q, want %q", tc.name, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("countActive counts the runs that hold capacity", func(t *testing.T) {
+		runs := []v1alpha1.CheckRun{
+			{},
+			{Status: v1alpha1.CheckRunStatus{Phase: v1alpha1.CheckRunPending}},
+			{Status: v1alpha1.CheckRunStatus{Phase: v1alpha1.CheckRunRunning}},
+			{Status: v1alpha1.CheckRunStatus{Phase: v1alpha1.CheckRunSucceeded}},
+			{Status: v1alpha1.CheckRunStatus{Phase: v1alpha1.CheckRunFailed}},
+			{Status: v1alpha1.CheckRunStatus{Phase: v1alpha1.CheckRunError}},
+			{Status: v1alpha1.CheckRunStatus{Phase: v1alpha1.CheckRunTimedOut}},
+		}
+		// A run without a status waits in the queue like a Pending one.
+		if got := countActive(runs); got != 3 {
+			t.Errorf("countActive() = %d, want 3", got)
+		}
+		// A run that is being deleted frees its slot at once.
+		now := metav1.Now()
+		runs[1].DeletionTimestamp = &now
+		if got := countActive(runs); got != 2 {
+			t.Errorf("countActive() = %d once a queued run is being deleted, want 2", got)
+		}
+	})
+
+	t.Run("indexStates keeps one state per node", func(t *testing.T) {
+		index := indexStates([]v1alpha1.NodeState{{Name: "w2", Failing: true}, {Name: "w1"}, {Name: "w2"}})
+		if len(index) != 2 || index["w1"].Name != "w1" || index["w2"].Failing {
+			t.Errorf("indexStates() = %+v, want w1 and the last state of w2", index)
+		}
+	})
+
+	t.Run("scheduleBase is the last slot, or else the creation", func(t *testing.T) {
+		created := time.Now().Add(-time.Hour).Truncate(time.Second)
+		test := &v1alpha1.NodeTest{ObjectMeta: metav1.ObjectMeta{CreationTimestamp: metav1.Time{Time: created}}}
+		if got := scheduleBase(test, &v1alpha1.NodeTestStatus{}); !got.Equal(created) {
+			t.Errorf("scheduleBase() = %v for a test that never ran, want its creation %v", got, created)
+		}
+		last := created.Add(30 * time.Minute)
+		status := &v1alpha1.NodeTestStatus{LastScheduleTime: &metav1.Time{Time: last}}
+		if got := scheduleBase(test, status); !got.Equal(last) {
+			t.Errorf("scheduleBase() = %v, want the last slot %v", got, last)
+		}
+	})
+}
+
+// ---- CheckRunReconciler: dispatch ----
+
+func TestCheckRunDispatchesTheHighestPriorityRunFirst(t *testing.T) {
+	ctx := context.Background()
+	// The low priority run is the older one: without priorities it would be
+	// first in the queue.
+	base := time.Now().Add(-time.Hour).Truncate(time.Second)
+	low := queued("ns", "low", "low", "w1", base)
+	high := queued("ns", "high", "high", "w2", base.Add(time.Minute))
+	c := newClient(t, node("w1", nil), node("w2", nil), echoPlugin("ns"),
+		newTest("ns", "low", func(test *v1alpha1.NodeTest) { test.Spec.Priority = enginePtr(int32(1)) }),
+		newTest("ns", "high", func(test *v1alpha1.NodeTest) { test.Spec.Priority = enginePtr(int32(10)) }),
+		low, high)
+	// A single slot: whichever run takes it keeps the other one waiting.
+	r := newRunReconciler(c, passLine, func(r *CheckRunReconciler) { r.MaxConcurrentRuns = 1 })
+	lowKey, highKey := client.ObjectKeyFromObject(low), client.ObjectKeyFromObject(high)
+	ticked := ctrl.Result{RequeueAfter: watchInterval}
+
+	// Reconciling the low priority run dispatches the other one instead.
+	expectReconcile(t, ctx, r, req("ns", "low"), ticked, nil)
+	admitted := requirePhase(t, ctx, c, highKey, v1alpha1.CheckRunRunning, "")
+	if admitted.Status.Priority == nil || *admitted.Status.Priority != 10 {
+		t.Errorf("status.priority = %v, want 10", admitted.Status.Priority)
+	}
+	if admitted.Status.StartedTime == nil || admitted.Status.QueueDuration == nil || admitted.Status.Plugin != "echo" || admitted.Status.Image != "busybox:1.36" {
+		t.Errorf("status = %+v, want the start, the queue time, the Plugin and its image recorded", admitted.Status)
+	}
+	waiting := requirePhase(t, ctx, c, lowKey, v1alpha1.CheckRunPending, "")
+	if waiting.Status.StartedTime != nil || waiting.Status.Priority != nil {
+		t.Errorf("status = %+v, want a run the dispatcher did not touch", waiting.Status)
+	}
+	// The admitted run gets its Pod on its own reconcile.
+	requirePods(t, ctx, c, "ns", 0)
+
+	// The low priority run looks again while the slot is taken.
+	expectReconcile(t, ctx, r, req("ns", "low"), ticked, nil)
+	requirePhase(t, ctx, c, lowKey, v1alpha1.CheckRunPending, "")
+
+	expectReconcile(t, ctx, r, req("ns", "high"), ticked, nil)
+	pod := requirePods(t, ctx, c, "ns", 1)[0]
+	if pod.Spec.NodeName != "w2" {
+		t.Errorf("the Pod runs on %q, want w2, the node of the high priority run", pod.Spec.NodeName)
+	}
+
+	// The high priority run finishes: the slot it frees goes to the queued
+	// run at once, without waiting for the next tick of that run.
+	done(&pod, corev1.PodSucceeded, 0)
+	// The phase of a Pod lives in its status subresource.
+	if err := c.Status().Update(ctx, &pod); err != nil {
+		t.Fatalf("finishing the Pod: %v", err)
+	}
+	expectReconcile(t, ctx, r, req("ns", "high"), ticked, nil)
+	requirePhase(t, ctx, c, highKey, v1alpha1.CheckRunSucceeded, "")
+	late := requirePhase(t, ctx, c, lowKey, v1alpha1.CheckRunRunning, "")
+	if late.Status.Priority == nil || *late.Status.Priority != 1 {
+		t.Errorf("status.priority = %v, want 1", late.Status.Priority)
+	}
+	// The finished Pod is gone and the newly admitted run has no Pod yet.
+	requirePods(t, ctx, c, "ns", 0)
+
+	expectReconcile(t, ctx, r, req("ns", "low"), ticked, nil)
+	if pod := requirePods(t, ctx, c, "ns", 1)[0]; pod.Spec.NodeName != "w1" {
+		t.Errorf("the Pod runs on %q, want w1, the node of the low priority run", pod.Spec.NodeName)
+	}
+}
+
+func TestCheckRunPerTestLimitIsIndependentOfTheGlobalBudget(t *testing.T) {
+	ctx := context.Background()
+	base := time.Now().Add(-time.Hour).Truncate(time.Second)
+	c := newClient(t, node("w1", nil), node("w2", nil), node("w3", nil), node("w4", nil), echoPlugin("ns"),
+		newTest("ns", "capped", func(test *v1alpha1.NodeTest) { test.Spec.MaxConcurrentRuns = enginePtr(int32(1)) }),
+		newTest("ns", "open", nil),
+		queued("ns", "c1", "capped", "w1", base),
+		queued("ns", "c2", "capped", "w2", base),
+		queued("ns", "o1", "open", "w3", base),
+		queued("ns", "o2", "open", "w4", base),
+	)
+	// Four slots in all and no limit per node: the global budget is never
+	// what holds a run back here.
+	r := newRunReconciler(c, passLine, func(r *CheckRunReconciler) {
+		r.MaxConcurrentRuns = 4
+		r.MaxConcurrentPerNode = 0
+	})
+	ticked := ctrl.Result{RequeueAfter: watchInterval}
+	phase := func(name string, want v1alpha1.CheckRunPhase) {
+		t.Helper()
+		requirePhase(t, ctx, c, client.ObjectKey{Namespace: "ns", Name: name}, want, "")
+	}
+
+	// The first reconcile dispatches for everyone: c1 takes the only slot of
+	// its test, c2 stays queued, and the unlimited test gets both its runs in.
+	expectReconcile(t, ctx, r, req("ns", "c1"), ticked, nil)
+	phase("c1", v1alpha1.CheckRunRunning)
+	phase("c2", v1alpha1.CheckRunPending)
+	phase("o1", v1alpha1.CheckRunRunning)
+	phase("o2", v1alpha1.CheckRunRunning)
+
+	// Three of the four slots are used. c2 is held back by its own test, not
+	// by the budget: looking again changes nothing.
+	expectReconcile(t, ctx, r, req("ns", "c2"), ticked, nil)
+	phase("c2", v1alpha1.CheckRunPending)
+
+	for _, name := range []string{"o1", "o2"} {
+		expectReconcile(t, ctx, r, req("ns", name), ticked, nil)
+	}
+	requirePods(t, ctx, c, "ns", 3)
+}
+
+// ---- CheckRunReconciler: runs that cannot run ----
+
+func TestCheckRunFailsWithoutItsPlugin(t *testing.T) {
+	ctx := context.Background()
+	ticked := ctrl.Result{RequeueAfter: watchInterval}
+	const active = `Plugin "echo" was deleted while the run was active`
+
+	t.Run("queued runs never start", func(t *testing.T) {
+		test := newTest("ns", "t", func(test *v1alpha1.NodeTest) { test.Spec.Plugin = "gone" })
+		c := newClient(t, node("w1", nil), node("w2", nil), test,
+			queued("ns", "r1", "t", "w1", time.Now()),
+			queued("ns", "r2", "t", "w2", time.Now()))
+		r := newRunReconciler(c, passLine, nil)
+
+		// The reconciled run is not admitted, hence the plain tick, and
+		// both runs fail without waiting for capacity.
+		expectReconcile(t, ctx, r, req("ns", "r1"), ticked, nil)
+		for _, name := range []string{"r1", "r2"} {
+			run := requirePhase(t, ctx, c, client.ObjectKey{Namespace: "ns", Name: name}, v1alpha1.CheckRunError, engine.ReasonPluginNotFound)
+			if !strings.Contains(run.Status.Message, `Plugin "gone" of NodeTest "t" does not exist`) {
+				t.Errorf("message = %q, want it to name the Plugin and the NodeTest", run.Status.Message)
+			}
+			if run.Status.StartedTime != nil || run.Status.FinishedTime == nil {
+				t.Errorf("status = %+v, want a run that never started and is finished", run.Status)
+			}
+		}
+		requireEvents(t, r.Recorder, "Warning PluginNotFound", "Warning PluginNotFound")
+		requirePods(t, ctx, c, "ns", 0)
+	})
+
+	t.Run("a running run is failed", func(t *testing.T) {
+		run := started("ns", "r1", "t", "w1", 10*time.Second, 1)
+		c := newClient(t, node("w1", nil), newTest("ns", "t", nil), run)
+		r := newRunReconciler(c, passLine, nil)
+
+		expectReconcile(t, ctx, r, req("ns", "r1"), ticked, nil)
+		got := requirePhase(t, ctx, c, client.ObjectKeyFromObject(run), v1alpha1.CheckRunError, engine.ReasonPluginNotFound)
+		if got.Status.Message != active {
+			t.Errorf("message = %q, want %q", got.Status.Message, active)
+		}
+		if got.Status.Duration == nil {
+			t.Errorf("status = %+v, want the time the run was active recorded", got.Status)
+		}
+		requireEvents(t, r.Recorder, "Warning PluginNotFound "+active)
+	})
+}
+
+func TestCheckRunRejectsParamsThatAreNotAnObject(t *testing.T) {
+	ctx := context.Background()
+	ticked := ctrl.Result{RequeueAfter: watchInterval}
+	for _, tc := range []struct {
+		name   string
+		params string
+		valid  bool
+	}{
+		{"an object", `{"disk":"/dev/sda1"}`, true},
+		{"an array", `[1,2,3]`, false},
+		{"a string", `"check the disk"`, false},
+		{"a number", `42`, false},
+		{"a boolean", `true`, false},
+		{"a number no float64 can hold", `{"n":1e999}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			test := newTest("ns", "t", func(test *v1alpha1.NodeTest) {
+				test.Spec.Params = &runtime.RawExtension{Raw: []byte(tc.params)}
+			})
+			run := queued("ns", "r1", "t", "w1", time.Now())
+			c := newClient(t, node("w1", nil), echoPlugin("ns"), test, run)
+			r := newRunReconciler(c, passLine, nil)
+			key := client.ObjectKeyFromObject(run)
+
+			expectReconcile(t, ctx, r, req("ns", "r1"), ticked, nil)
+			if !tc.valid {
+				// A plugin can only ever receive an object, so the run
+				// fails before it gets a Pod.
+				got := requirePhase(t, ctx, c, key, v1alpha1.CheckRunError, engine.ReasonInvalidParams)
+				if !strings.Contains(got.Status.Message, "params must be a JSON object") {
+					t.Errorf("message = %q, want it to say that params must be a JSON object", got.Status.Message)
+				}
+				requireEvents(t, r.Recorder, "Warning InvalidParams")
+				requirePods(t, ctx, c, "ns", 0)
+				return
+			}
+			requirePhase(t, ctx, c, key, v1alpha1.CheckRunRunning, "")
+			requireEvents(t, r.Recorder)
+			// The params reach the plugin inside its input.
+			pod := requirePods(t, ctx, c, "ns", 1)[0]
+			for _, env := range pod.Spec.Containers[0].Env {
+				if env.Name == sdk.EnvInput && strings.Contains(env.Value, `"disk":"/dev/sda1"`) {
+					return
+				}
+			}
+			t.Errorf("the plugin input has no trace of the params: %+v", pod.Spec.Containers[0].Env)
+		})
+	}
+}
+
+func TestCheckRunFailsOnAFatalWaitingReason(t *testing.T) {
+	ctx := context.Background()
+	ticked := ctrl.Result{RequeueAfter: watchInterval}
+	for _, reason := range []string{"ImagePullBackOff", "ErrImageNeverPull", "InvalidImageName", "CreateContainerConfigError", "CreateContainerError"} {
+		for _, keep := range []bool{false, true} {
+			name, wantPods := reason, 0
+			if keep {
+				name, wantPods = reason+" with KeepFailedPods", 1
+			}
+			t.Run(name, func(t *testing.T) {
+				run := started("ns", "r1", "t", "w1", time.Second, 1)
+				c := newClient(t, node("w1", nil), echoPlugin("ns"), newTest("ns", "t", nil), run,
+					pluginPod(run, waiting(reason, "the plugin cannot start")))
+				r := newRunReconciler(c, passLine, func(r *CheckRunReconciler) { r.KeepFailedPods = keep })
+
+				// A reason that never resolves by itself ends the run at
+				// once; the start timeout does not have to pass.
+				expectReconcile(t, ctx, r, req("ns", "r1"), ticked, nil)
+				got := requirePhase(t, ctx, c, client.ObjectKeyFromObject(run), v1alpha1.CheckRunError, reason)
+				if got.Status.Message != "container plugin: "+reason+": the plugin cannot start" {
+					t.Errorf("message = %q, want the waiting reason of the container", got.Status.Message)
+				}
+				requireEvents(t, r.Recorder, "Warning "+reason+" container plugin: "+reason+": the plugin cannot start")
+				// The Pod goes, or stays for debugging when asked to.
+				requirePods(t, ctx, c, "ns", wantPods)
+			})
+		}
+	}
+}
+
+func TestCheckRunExecutorDecides(t *testing.T) {
+	ctx := context.Background()
+	startTimeout := 5 * time.Second
+	ticked := ctrl.Result{RequeueAfter: watchInterval}
+	active, failed, timedOut := v1alpha1.CheckRunRunning, v1alpha1.CheckRunError, v1alpha1.CheckRunTimedOut
+	pending := func(pod *corev1.Pod) { pod.Status.Phase = corev1.PodPending }
+	up := func(pod *corev1.Pod) { pod.Status.Phase = corev1.PodRunning }
+	sidecar := func(pod *corev1.Pod) {
+		pod.Status.Phase = corev1.PodPending
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "sidecar", State: corev1.ContainerState{
+			Waiting: &corev1.ContainerStateWaiting{Reason: "PodInitializing"},
+		}}}
+	}
+	deleting := func(pod *corev1.Pod) {
+		pod.Finalizers = []string{"example.com/hold"}
+		pod.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+	}
+
+	for _, tc := range []struct {
+		name        string
+		attempts    int32
+		startedAgo  time.Duration
+		pod         func(*corev1.Pod) // nil: there is no Pod
+		wantPhase   v1alpha1.CheckRunPhase
+		wantReason  string
+		wantMessage []string // each contained in the message
+		wantPods    int
+	}{
+		{"a Pod that never starts is stuck", 1, 30 * time.Second, waiting("ContainerCreating", ""), failed, engine.ReasonPodStuck,
+			[]string{"did not start within 5s", "ContainerCreating"}, 0},
+		{"a stuck Pod without container statuses reports its phase", 1, 30 * time.Second, pending, failed, engine.ReasonPodStuck,
+			[]string{"Pod phase Pending"}, 0},
+		{"a sidecar that waits is not the plugin", 1, 30 * time.Second, sidecar, failed, engine.ReasonPodStuck,
+			[]string{"Pod phase Pending"}, 0},
+		{"a pending Pod within the start timeout is left alone", 1, time.Second, pending, active, "", nil, 1},
+		{"a running Pod within the timeout is left alone", 1, 10 * time.Second, up, active, "", nil, 1},
+		{"a Pod that outlives the timeout", 1, 2 * time.Minute, up, timedOut, engine.ReasonDeadlineExceeded,
+			[]string{"did not finish within 1m0s"}, 0},
+		{"a stuck Pod that also outlived the timeout is a timeout", 1, 2 * time.Minute, pending, timedOut, engine.ReasonDeadlineExceeded,
+			[]string{"did not finish within 1m0s"}, 0},
+		{"a fatal waiting reason outranks the timeout", 1, 2 * time.Minute, waiting("ImagePullBackOff", ""), failed, "ImagePullBackOff", nil, 0},
+		{"a Pod that is being deleted is not replaced yet", 1, 10 * time.Second, deleting, active, "", nil, 1},
+		{"the Pod is gone after the last attempt", 3, 10 * time.Second, nil, failed, engine.ReasonPodLost,
+			[]string{"disappeared 3 times"}, 0},
+		{"the Pod is gone and the deadline passed", 1, 2 * time.Minute, nil, timedOut, engine.ReasonDeadlineExceeded,
+			[]string{"is gone and 1m0s passed"}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := started("ns", "r1", "t", "w1", tc.startedAgo, tc.attempts)
+			objects := []client.Object{node("w1", nil), echoPlugin("ns"), newTest("ns", "t", nil), run}
+			if tc.pod != nil {
+				objects = append(objects, pluginPod(run, tc.pod))
+			}
+			c := newClient(t, objects...)
+			r := newRunReconciler(c, passLine, func(r *CheckRunReconciler) { r.PodStartTimeout = startTimeout })
+			key := client.ObjectKeyFromObject(run)
+
+			expectReconcile(t, ctx, r, req("ns", "r1"), ticked, nil)
+
+			got := requirePhase(t, ctx, c, key, tc.wantPhase, tc.wantReason)
+			for _, want := range tc.wantMessage {
+				if !strings.Contains(got.Status.Message, want) {
+					t.Errorf("message %q does not say %q", got.Status.Message, want)
+				}
+			}
+			requirePods(t, ctx, c, "ns", tc.wantPods)
+			// This look did not create a Pod.
+			if got.Status.Attempts != tc.attempts {
+				t.Errorf("status.attempts = %d, want %d", got.Status.Attempts, tc.attempts)
+			}
+			if tc.wantPhase.Final() {
+				if got.Status.FinishedTime == nil || got.Status.Duration == nil {
+					t.Errorf("status = %+v, want the finish time and the duration recorded", got.Status)
+				}
+			} else if got.Status.FinishedTime != nil {
+				t.Errorf("status = %+v, want a run that is still active", got.Status)
+			}
+		})
+	}
+}
+
+func TestCheckRunRecreatesALostPodUntilTheAttemptsRunOut(t *testing.T) {
+	ctx := context.Background()
+	ticked := ctrl.Result{RequeueAfter: watchInterval}
+	run := started("ns", "r1", "t", "w1", 10*time.Second, 1)
+	c := newClient(t, node("w1", nil), echoPlugin("ns"), newTest("ns", "t", nil), run)
+	r := newRunReconciler(c, passLine, nil)
+	runKey := client.ObjectKeyFromObject(run)
+	podKey := client.ObjectKey{Namespace: "ns", Name: engine.PodName(run.UID, "ns", "r1")}
+
+	// The Pod is gone: a new one takes its place and the attempt is counted.
+	expectReconcile(t, ctx, r, req("ns", "r1"), ticked, nil)
+	if got := requirePhase(t, ctx, c, runKey, v1alpha1.CheckRunRunning, ""); got.Status.Attempts != 2 {
+		t.Errorf("status.attempts = %d, want 2", got.Status.Attempts)
+	}
+	pod := fetch(t, ctx, c, podKey, &corev1.Pod{})
+	owners := pod.OwnerReferences
+	if pod.Spec.NodeName != "w1" || len(owners) != 1 || owners[0].Kind != "CheckRun" || owners[0].Controller == nil || !*owners[0].Controller {
+		t.Errorf("the new Pod runs on %q with the owners %+v, want it on w1 and controlled by the run", pod.Spec.NodeName, owners)
+	}
+
+	// It disappears a second time: the third Pod is created.
+	if err := c.Delete(ctx, pod); err != nil {
+		t.Fatalf("deleting the Pod: %v", err)
+	}
+	expectReconcile(t, ctx, r, req("ns", "r1"), ticked, nil)
+	if got := requirePhase(t, ctx, c, runKey, v1alpha1.CheckRunRunning, ""); got.Status.Attempts != 3 {
+		t.Errorf("status.attempts = %d, want 3", got.Status.Attempts)
+	}
+	requirePods(t, ctx, c, "ns", 1)
+
+	// The third loss is the last one: no Pod is created and the run fails
+	// with what happened.
+	pod = fetch(t, ctx, c, podKey, &corev1.Pod{})
+	if err := c.Delete(ctx, pod); err != nil {
+		t.Fatalf("deleting the Pod: %v", err)
+	}
+	expectReconcile(t, ctx, r, req("ns", "r1"), ticked, nil)
+	got := requirePhase(t, ctx, c, runKey, v1alpha1.CheckRunError, engine.ReasonPodLost)
+	if got.Status.Message != "the plugin Pod disappeared 3 times" || got.Status.Attempts != 3 {
+		t.Errorf("status = %+v, want three attempts and their outcome", got.Status)
+	}
+	requirePods(t, ctx, c, "ns", 0)
+	requireEvents(t, r.Recorder, "Warning PodLost the plugin Pod disappeared 3 times")
+
+	// A finished run is left alone, which needs no further looking.
+	expectReconcile(t, ctx, r, req("ns", "r1"), ctrl.Result{}, nil)
+	requirePhase(t, ctx, c, runKey, v1alpha1.CheckRunError, engine.ReasonPodLost)
+	requirePods(t, ctx, c, "ns", 0)
+}
+
+func TestCheckRunRetriesTheLogsUntilTheGracePeriodEnds(t *testing.T) {
+	ctx := context.Background()
+	ticked := ctrl.Result{RequeueAfter: watchInterval}
+	boom := errors.New("the kubelet is not answering")
+	succeeded := func(pod *corev1.Pod) { done(pod, corev1.PodSucceeded, 0) }
+	// content is what the stream delivers before it fails; empty means that
+	// the kubelet does not even open it.
+	for _, tc := range []struct {
+		name        string
+		startedAgo  time.Duration
+		content     string
+		over        bool // the grace period is over, so the run fails
+		wantMessage string
+	}{
+		{"the kubelet does not answer yet", 10 * time.Second, "", false, ""},
+		{"the stream breaks midway", 10 * time.Second, "partial output", false, ""},
+		{"after the grace period the run fails with the read error", 2 * time.Minute, "", true, boom.Error()},
+		{"after the grace period a broken stream fails the run too", 2 * time.Minute, "partial output", true, "reading Pod logs: " + boom.Error()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := started("ns", "r1", "t", "w1", tc.startedAgo, 1)
+			c := newClient(t, node("w1", nil), echoPlugin("ns"), newTest("ns", "t", nil), run, pluginPod(run, succeeded))
+			r := newRunReconciler(c, "", nil)
+			if tc.content == "" {
+				r.LogReader = func(context.Context, string, string, *corev1.PodLogOptions) (io.ReadCloser, error) {
+					return nil, boom
+				}
+			} else {
+				r.LogReader = logsThat(tc.content, boom)
+			}
+			key := client.ObjectKeyFromObject(run)
+
+			if tc.over {
+				expectReconcile(t, ctx, r, req("ns", "r1"), ticked, nil)
+				got := requirePhase(t, ctx, c, key, v1alpha1.CheckRunError, engine.ReasonLogsUnavailable)
+				if got.Status.Message != tc.wantMessage {
+					t.Errorf("message = %q, want %q", got.Status.Message, tc.wantMessage)
+				}
+				requireEvents(t, r.Recorder, "Warning LogsUnavailable "+tc.wantMessage)
+			} else {
+				// The kubelet may not have the logs ready yet: the error
+				// goes back to the queue and the run stays open.
+				expectReconcile(t, ctx, r, req("ns", "r1"), ctrl.Result{}, boom)
+				requirePhase(t, ctx, c, key, v1alpha1.CheckRunRunning, "")
+				requireEvents(t, r.Recorder)
+			}
+			// Either way the Pod stays where it is.
+			requirePods(t, ctx, c, "ns", 1)
+		})
+	}
+
+	t.Run("the reader gets the plugin container and the size limit", func(t *testing.T) {
+		run := started("ns", "r1", "t", "w1", 10*time.Second, 1)
+		pod := pluginPod(run, succeeded)
+		c := newClient(t, node("w1", nil), echoPlugin("ns"), newTest("ns", "t", nil), run, pod)
+		r := newRunReconciler(c, "", nil)
+		var got *corev1.PodLogOptions
+		var gotNamespace, gotName string
+		r.LogReader = func(_ context.Context, namespace, name string, opts *corev1.PodLogOptions) (io.ReadCloser, error) {
+			gotNamespace, gotName, got = namespace, name, opts
+			return io.NopCloser(strings.NewReader(passLine)), nil
+		}
+
+		expectReconcile(t, ctx, r, req("ns", "r1"), ticked, nil)
+		if gotNamespace != pod.Namespace || gotName != pod.Name {
+			t.Errorf("the logs of %s/%s were read, want %s/%s", gotNamespace, gotName, pod.Namespace, pod.Name)
+		}
+		if got == nil || got.Container != engine.ContainerName || got.LimitBytes == nil || *got.LimitBytes != maxLogBytes {
+			t.Errorf("log options = %+v, want the plugin container and at most %d bytes", got, maxLogBytes)
+		}
+		requirePhase(t, ctx, c, client.ObjectKeyFromObject(run), v1alpha1.CheckRunSucceeded, "")
+	})
+}
+
+func TestCheckRunKeepFailedPods(t *testing.T) {
+	ctx := context.Background()
+	ticked := ctrl.Result{RequeueAfter: watchInterval}
+	for _, tc := range []struct {
+		name       string
+		exitCode   int32
+		phase      corev1.PodPhase
+		output     string
+		keep       bool
+		wantPhase  v1alpha1.CheckRunPhase
+		wantReason string
+		wantPods   int
+	}{
+		{"a crashed plugin", 3, corev1.PodFailed, "boom\n", false, v1alpha1.CheckRunError, engine.ReasonPluginExited, 0},
+		{"a crashed plugin that is kept", 3, corev1.PodFailed, "boom\n", true, v1alpha1.CheckRunError, engine.ReasonPluginExited, 1},
+		{"a passed plugin is never kept", 0, corev1.PodSucceeded, passLine, true, v1alpha1.CheckRunSucceeded, "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := started("ns", "r1", "t", "w1", 10*time.Second, 1)
+			pod := pluginPod(run, func(pod *corev1.Pod) { done(pod, tc.phase, tc.exitCode) })
+			c := newClient(t, node("w1", nil), echoPlugin("ns"), newTest("ns", "t", nil), run, pod)
+			r := newRunReconciler(c, tc.output, func(r *CheckRunReconciler) { r.KeepFailedPods = tc.keep })
+			key := client.ObjectKeyFromObject(run)
+
+			expectReconcile(t, ctx, r, req("ns", "r1"), ticked, nil)
+			got := requirePhase(t, ctx, c, key, tc.wantPhase, tc.wantReason)
+			if got.Status.ExitCode == nil || *got.Status.ExitCode != tc.exitCode {
+				t.Errorf("status.exitCode = %v, want %d", got.Status.ExitCode, tc.exitCode)
+			}
+			if tc.wantPods == 1 {
+				kept := requirePods(t, ctx, c, "ns", 1)[0]
+				if kept.Status.Phase != tc.phase {
+					t.Errorf("the kept Pod is in the phase %q, want it left as it was: %q", kept.Status.Phase, tc.phase)
+				}
+				// It stays: later looks leave a finished run alone.
+				expectReconcile(t, ctx, r, req("ns", "r1"), ctrl.Result{}, nil)
+				requirePods(t, ctx, c, "ns", 1)
+				return
+			}
+			requirePods(t, ctx, c, "ns", tc.wantPods)
+		})
+	}
+}
+
+func TestCheckRunLeavesARunThatIsBeingDeletedAlone(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	dying := queued("ns", "dying", "t", "w1", now)
+	dying.Finalizers = []string{"example.com/hold"}
+	dying.DeletionTimestamp = &metav1.Time{Time: now}
+	other := queued("ns", "other", "t", "w2", now)
+	c := newClient(t, node("w1", nil), node("w2", nil), echoPlugin("ns"), newTest("ns", "t", nil), dying, other)
+	r := newRunReconciler(c, passLine, nil)
+	dyingKey := client.ObjectKey{Namespace: "ns", Name: "dying"}
+
+	// Reconciling another run walks the whole queue and must not dispatch
+	// the run that is going away.
+	expectReconcile(t, ctx, r, req("ns", "other"), ctrl.Result{RequeueAfter: watchInterval}, nil)
+	requirePhase(t, ctx, c, dyingKey, v1alpha1.CheckRunPending, "")
+	requirePods(t, ctx, c, "ns", 1)
+
+	expectReconcile(t, ctx, r, req("ns", "dying"), ctrl.Result{}, nil)
+	requirePhase(t, ctx, c, dyingKey, v1alpha1.CheckRunPending, "")
+	requirePods(t, ctx, c, "ns", 1)
+}
+
+// ---- CheckRunReconciler: failures of the API ----
+
+func TestCheckRunDoesNotReplaceThePodOnATransientError(t *testing.T) {
+	ctx := context.Background()
+	run := started("ns", "r1", "t", "w1", 10*time.Second, 1)
+	key := client.ObjectKeyFromObject(run)
+
+	t.Run("reading the Pod fails", func(t *testing.T) {
+		c := newClient(t, node("w1", nil), echoPlugin("ns"), newTest("ns", "t", nil), run,
+			pluginPod(run, func(pod *corev1.Pod) { pod.Status.Phase = corev1.PodPending }))
+		r := newRunReconciler(c, passLine, nil)
+		r.Client = intercepting(c, interceptor.Funcs{
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*corev1.Pod); ok {
+					return errAPIDown
+				}
+				return cl.Get(ctx, key, obj, opts...)
+			},
+		})
+
+		// A Pod that cannot be read is not a Pod that is gone: a second one
+		// would double the load on the node.
+		expectReconcile(t, ctx, r, req("ns", "r1"), ctrl.Result{}, errAPIDown)
+		requirePods(t, ctx, c, "ns", 1)
+		if got := requirePhase(t, ctx, c, key, v1alpha1.CheckRunRunning, ""); got.Status.Attempts != 1 {
+			t.Errorf("status.attempts = %d, want 1", got.Status.Attempts)
+		}
+	})
+
+	t.Run("another reconciler created the Pod first", func(t *testing.T) {
+		c := newClient(t, node("w1", nil), echoPlugin("ns"), newTest("ns", "t", nil), run)
+		r := newRunReconciler(c, passLine, nil)
+		r.Client = intercepting(c, interceptor.Funcs{
+			Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				pod, ok := obj.(*corev1.Pod)
+				if !ok {
+					return cl.Create(ctx, obj, opts...)
+				}
+				// The other replica got there first with the very same Pod.
+				if err := cl.Create(ctx, pod.DeepCopy(), opts...); err != nil {
+					return err
+				}
+				return apierrors.NewAlreadyExists(schema.GroupResource{Resource: "pods"}, pod.Name)
+			},
+		})
+
+		expectReconcile(t, ctx, r, req("ns", "r1"), ctrl.Result{RequeueAfter: watchInterval}, nil)
+		requirePods(t, ctx, c, "ns", 1)
+		if got := requirePhase(t, ctx, c, key, v1alpha1.CheckRunRunning, ""); got.Status.Attempts != 2 {
+			t.Errorf("status.attempts = %d, want 2: the Pod of this attempt exists", got.Status.Attempts)
+		}
+	})
+
+	t.Run("creating the Pod fails", func(t *testing.T) {
+		c := newClient(t, node("w1", nil), echoPlugin("ns"), newTest("ns", "t", nil), run)
+		r := newRunReconciler(c, passLine, nil)
+		r.Client = intercepting(c, interceptor.Funcs{
+			Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if _, ok := obj.(*corev1.Pod); ok {
+					return errAPIDown
+				}
+				return cl.Create(ctx, obj, opts...)
+			},
+		})
+
+		expectReconcile(t, ctx, r, req("ns", "r1"), ctrl.Result{}, errAPIDown)
+		requirePods(t, ctx, c, "ns", 0)
+		if got := requirePhase(t, ctx, c, key, v1alpha1.CheckRunRunning, ""); got.Status.Attempts != 1 {
+			t.Errorf("status.attempts = %d, want 1: no Pod exists for an attempt that was not made", got.Status.Attempts)
+		}
+	})
+}
+
+// The informer cache lags behind the status writes. A run that was just
+// admitted may still be listed as Pending, and until the cache has caught up
+// it has to keep counting against the limits, or parallel reconciles admit
+// more runs than the limits allow.
+func TestCheckRunDispatchCountsARunTheCacheHasNotCaughtUpWith(t *testing.T) {
+	ctx := context.Background()
+	base := time.Now().Add(-time.Hour).Truncate(time.Second)
+	a := queued("ns", "a", "t", "w1", base)
+	b := queued("ns", "b", "t", "w2", base.Add(time.Minute))
+	underlying := newClient(t, node("w1", nil), node("w2", nil), echoPlugin("ns"), newTest("ns", "t", nil), a, b)
+	// While lagging is set, both lists answer as they did before a was
+	// admitted: a is queued and nothing is running.
+	lagging := false
+	c := intercepting(underlying, interceptor.Funcs{
+		List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if err := cl.List(ctx, list, opts...); err != nil {
+				return err
+			}
+			runs, ok := list.(*v1alpha1.CheckRunList)
+			if !ok || !lagging {
+				return nil
+			}
+			var options client.ListOptions
+			options.ApplyOptions(opts)
+			switch {
+			case options.FieldSelector != nil && options.FieldSelector.Matches(fields.Set{CheckRunPhaseIndex: string(v1alpha1.CheckRunPending)}):
+				runs.Items = append(runs.Items, *a.DeepCopy())
+			case options.FieldSelector != nil && options.FieldSelector.Matches(fields.Set{CheckRunPhaseIndex: string(v1alpha1.CheckRunRunning)}):
+				kept := runs.Items[:0]
+				for _, run := range runs.Items {
+					if run.Name != "a" {
+						kept = append(kept, run)
+					}
+				}
+				runs.Items = kept
+			}
+			return nil
+		},
+	})
+	r := newRunReconciler(c, passLine, func(r *CheckRunReconciler) { r.MaxConcurrentRuns = 1 })
+	aKey, bKey := client.ObjectKeyFromObject(a), client.ObjectKeyFromObject(b)
+	ticked := ctrl.Result{RequeueAfter: watchInterval}
+
+	// a takes the only slot.
+	expectReconcile(t, ctx, r, req("ns", "a"), ticked, nil)
+	requirePhase(t, ctx, underlying, aKey, v1alpha1.CheckRunRunning, "")
+
+	// b looks while the cache still shows a as queued: a keeps its slot.
+	lagging = true
+	expectReconcile(t, ctx, r, req("ns", "b"), ticked, nil)
+	requirePhase(t, ctx, underlying, bKey, v1alpha1.CheckRunPending, "")
+
+	// The cache caught up: nothing changes, a is merely seen as Running now.
+	lagging = false
+	expectReconcile(t, ctx, r, req("ns", "b"), ticked, nil)
+	requirePhase(t, ctx, underlying, bKey, v1alpha1.CheckRunPending, "")
+	requirePods(t, ctx, underlying, "ns", 1)
+}
+
+// A Pod the API server will never accept, because a policy forbids it or the
+// request is malformed, is not worth retrying: the run fails at once with
+// what the API server said.
+func TestCheckRunFailsWhenTheApiServerRejectsThePod(t *testing.T) {
+	ctx := context.Background()
+	for _, rejected := range []error{
+		apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "nhe-uid-r1", errors.New("violates the PodSecurity standard")),
+		apierrors.NewInvalid(schema.GroupKind{Kind: "Pod"}, "nhe-uid-r1", field.ErrorList{field.Forbidden(field.NewPath("spec", "nodeName"), "not allowed")}),
+		apierrors.NewBadRequest("the request is malformed"),
+	} {
+		t.Run(string(apierrors.ReasonForError(rejected)), func(t *testing.T) {
+			run := started("ns", "r1", "t", "w1", 10*time.Second, 1)
+			c := newClient(t, node("w1", nil), echoPlugin("ns"), newTest("ns", "t", nil), run)
+			r := newRunReconciler(c, passLine, nil)
+			r.Client = intercepting(c, interceptor.Funcs{
+				Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
+					return rejected
+				},
+			})
+			key := client.ObjectKeyFromObject(run)
+
+			expectReconcile(t, ctx, r, req("ns", "r1"), ctrl.Result{RequeueAfter: watchInterval}, nil)
+			got := requirePhase(t, ctx, c, key, v1alpha1.CheckRunError, engine.ReasonPodRejected)
+			if !strings.HasPrefix(got.Status.Message, "the API server rejected the plugin Pod: ") || !strings.Contains(got.Status.Message, rejected.Error()) {
+				t.Errorf("message = %q, want the API server quoted", got.Status.Message)
+			}
+			requireEvents(t, r.Recorder, "Warning PodRejected the API server rejected the plugin Pod: ")
+			requirePods(t, ctx, c, "ns", 0)
+			if got.Status.Attempts != 1 {
+				t.Errorf("status.attempts = %d, want 1: the Pod was never created", got.Status.Attempts)
+			}
+		})
+	}
+}
+
+func TestCheckRunDispatchReturnsApiErrors(t *testing.T) {
+	ctx := context.Background()
+	failsOn := func(kind any) interceptor.Funcs {
+		return interceptor.Funcs{
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if fmt.Sprintf("%T", obj) == fmt.Sprintf("%T", kind) {
+					return errAPIDown
+				}
+				return cl.Get(ctx, key, obj, opts...)
+			},
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		funcs interceptor.Funcs
+	}{
+		{"listing the runs fails", interceptor.Funcs{
+			List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+				return errAPIDown
+			},
+		}},
+		{"reading the NodeTest of a queued run fails", failsOn(&v1alpha1.NodeTest{})},
+		{"reading the Plugin of a queued run fails", failsOn(&v1alpha1.Plugin{})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := newClient(t, node("w1", nil), node("w2", nil), echoPlugin("ns"), newTest("ns", "t", nil),
+				queued("ns", "r1", "t", "w1", time.Now()),
+				queued("ns", "r2", "t", "w2", time.Now()))
+			r := newRunReconciler(intercepting(base, tc.funcs), passLine, nil)
+
+			// The dispatch is abandoned as a whole: nothing is half admitted.
+			expectReconcile(t, ctx, r, req("ns", "r1"), ctrl.Result{}, errAPIDown)
+			for _, name := range []string{"r1", "r2"} {
+				requirePhase(t, ctx, base, client.ObjectKey{Namespace: "ns", Name: name}, v1alpha1.CheckRunPending, "")
+			}
+			requirePods(t, ctx, base, "ns", 0)
+		})
+	}
+}
+
+func TestCheckRunRetriesADispatchConflictOnTheNextTick(t *testing.T) {
+	ctx := context.Background()
+	run := queued("ns", "r1", "t", "w1", time.Now())
+	base := newClient(t, node("w1", nil), echoPlugin("ns"), newTest("ns", "t", nil), run)
+	r := newRunReconciler(conflictOn(base, "*v1alpha1.CheckRun"), passLine, nil)
+	key := client.ObjectKeyFromObject(run)
+	ticked := ctrl.Result{RequeueAfter: watchInterval}
+
+	// Another writer changed the run between the listing and the write that
+	// starts it. That is nobody's failure: the run stays queued and is
+	// looked at again on the next tick, without an error and without backing off.
+	expectReconcile(t, ctx, r, req("ns", "r1"), ticked, nil)
+	requirePhase(t, ctx, base, key, v1alpha1.CheckRunPending, "")
+	requirePods(t, ctx, base, "ns", 0)
+	requireEvents(t, r.Recorder)
+
+	// The next tick gets through.
+	r.Client = base
+	expectReconcile(t, ctx, r, req("ns", "r1"), ticked, nil)
+	requirePhase(t, ctx, base, key, v1alpha1.CheckRunRunning, "")
+	requirePods(t, ctx, base, "ns", 1)
+}
+
+func TestRequeueOnConflict(t *testing.T) {
+	runs := schema.GroupResource{Group: "nodehealth.io", Resource: "checkruns"}
+	conflict := apierrors.NewConflict(runs, "r1", errors.New("the object has been modified"))
+	soon := ctrl.Result{RequeueAfter: time.Second}
+	for _, tc := range []struct {
+		name     string
+		result   ctrl.Result
+		err      error
+		conflict bool
+	}{
+		{"a conflict", soon, conflict, true},
+		{"a wrapped conflict", ctrl.Result{}, fmt.Errorf("updating the status: %w", conflict), true},
+		{"a not found error", soon, apierrors.NewNotFound(runs, "r1"), false},
+		{"an internal error", soon, apierrors.NewInternalError(errors.New("boom")), false},
+		{"a plain error", soon, errors.New("boom"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := requeueOnConflict(tc.result, tc.err)
+			if tc.conflict {
+				if result != (ctrl.Result{RequeueAfter: time.Millisecond}) || err != nil {
+					t.Errorf("requeueOnConflict() = %+v, %v, want an immediate requeue and no error", result, err)
+				}
+				return
+			}
+			// Anything else is passed on untouched, the requeue period included.
+			if result != tc.result || !errors.Is(err, tc.err) {
+				t.Errorf("requeueOnConflict() = %+v, %v, want %+v, %v", result, err, tc.result, tc.err)
+			}
+		})
+	}
+
+	// So is a success.
+	if result, err := requeueOnConflict(soon, nil); result != soon || err != nil {
+		t.Errorf("requeueOnConflict() = %+v, %v for a success, want %+v, nil", result, err, soon)
+	}
+}
+
+// The Event of a run that did not pass is a Warning with the reason of the
+// run and its message. The text a plugin reports is bounded when its result
+// is parsed, so it always fits an Event. A message the engine does not
+// bound, such as the message of a failed Pod, is cut to 1000 characters for
+// the Event, because the API server caps it; the run itself keeps it whole.
+func TestCheckRunCutsTheEventMessageOfALongOutcome(t *testing.T) {
+	ctx := context.Background()
+
+	// The summary of the plugin: at the bound and beyond it.
+	for _, tc := range []struct {
+		name string
+		size int
+	}{{"at the bound", engine.MaxSummaryBytes}, {"beyond the bound", 2500}} {
+		t.Run(tc.name, func(t *testing.T) {
+			line := `{"status":"Fail","summary":"` + strings.Repeat("x", tc.size) + `"}`
+			run := started("ns", "a", "t", "w1", time.Minute, 1)
+			pod := pluginPod(run, func(pod *corev1.Pod) { done(pod, corev1.PodSucceeded, 0) })
+			c := newClient(t, node("w1", nil), echoPlugin("ns"), newTest("ns", "t", nil), run, pod)
+			r := newRunReconciler(c, line, nil)
+
+			reconcileOK(t, ctx, r, req("ns", "a"))
+			got := requirePhase(t, ctx, c, client.ObjectKeyFromObject(run), v1alpha1.CheckRunFailed, engine.ReasonCheckFailed)
+			want := engine.Truncate(strings.Repeat("x", tc.size), engine.MaxSummaryBytes)
+			if got.Status.Message != want {
+				t.Fatalf("the message of the run has %d characters, want the %d of a summary cut at %d bytes",
+					len(got.Status.Message), len(want), engine.MaxSummaryBytes)
+			}
+			events := recorded(t, r.Recorder)
+			if want := "Warning " + engine.ReasonCheckFailed + " " + want; len(events) != 1 || events[0] != want {
+				t.Errorf("events = %q, want the single event with the whole message", events)
+			}
+		})
+	}
+
+	// The message of a failed Pod is not bounded by the engine.
+	podMessage := "Evicted: " + strings.Repeat("x", 2500)
+	run := started("ns", "b", "t", "w1", time.Minute, 1)
+	pod := pluginPod(run, func(pod *corev1.Pod) {
+		pod.Status.Phase = corev1.PodFailed
+		pod.Status.Reason, pod.Status.Message = "Evicted", strings.Repeat("x", 2500)
+	})
+	c := newClient(t, node("w1", nil), echoPlugin("ns"), newTest("ns", "t", nil), run, pod)
+	r := newRunReconciler(c, "", nil)
+
+	reconcileOK(t, ctx, r, req("ns", "b"))
+	got := requirePhase(t, ctx, c, client.ObjectKeyFromObject(run), v1alpha1.CheckRunError, engine.ReasonPodFailed)
+	if got.Status.Message != podMessage {
+		t.Fatalf("the message of the run has %d characters, want the whole Pod message of %d", len(got.Status.Message), len(podMessage))
+	}
+	want := "Warning " + engine.ReasonPodFailed + " " + podMessage[:1000] + "..."
+	events := recorded(t, r.Recorder)
+	if len(events) != 1 {
+		t.Fatalf("events = %q, want the single event of the failed run", events)
+	}
+	if events[0] != want {
+		t.Errorf("the event has %d characters and ends with %q, want %d characters ending with %q",
+			len(events[0]), endOf(events[0]), len(want), endOf(want))
+	}
+}
+
+// endOf returns the last characters of s for a message.
+func endOf(s string) string {
+	if len(s) > 12 {
+		return s[len(s)-12:]
+	}
+	return s
+}
+
+// A NodeTest or Plugin that is deleted while one of its runs is active ends
+// the run as an Error instead of leaving it Running.
+func TestCheckRunFailsWhenItsTestOrPluginIsDeletedWhileRunning(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name    string
+		gone    client.Object
+		reason  string
+		message string
+	}{
+		{
+			name:    "NodeTest",
+			gone:    &v1alpha1.NodeTest{ObjectMeta: metav1.ObjectMeta{Name: "t", Namespace: "ns"}},
+			reason:  engine.ReasonTestNotFound,
+			message: `NodeTest "t" was deleted while the run was active`,
+		},
+		{
+			name:    "Plugin",
+			gone:    &v1alpha1.Plugin{ObjectMeta: metav1.ObjectMeta{Name: "echo", Namespace: "ns"}},
+			reason:  engine.ReasonPluginNotFound,
+			message: `Plugin "echo" was deleted while the run was active`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := started("ns", "a", "t", "w1", time.Minute, 1)
+			c := newClient(t, node("w1", nil), echoPlugin("ns"), newTest("ns", "t", nil), run, pluginPod(run, nil))
+			r := newRunReconciler(c, passLine, nil)
+
+			if err := c.Delete(ctx, tc.gone); err != nil {
+				t.Fatalf("deleting the %s: %v", tc.name, err)
+			}
+			reconcileOK(t, ctx, r, req("ns", "a"))
+			got := requirePhase(t, ctx, c, client.ObjectKeyFromObject(run), v1alpha1.CheckRunError, tc.reason)
+			if !strings.Contains(got.Status.Message, tc.message) {
+				t.Errorf("message = %q, want it to contain %q", got.Status.Message, tc.message)
+			}
+		})
+	}
+}
+
+// ---- NodeHealthReconciler ----
+
+// failingOn is the state of a node that fails a test.
+func failingOn(node string) v1alpha1.NodeState {
+	return v1alpha1.NodeState{Name: node, Verdict: v1alpha1.VerdictFail, Failing: true, Summary: "disk full"}
+}
+
+// passingOn is the state of a node that passed a test at.
+func passingOn(node string, at time.Time) v1alpha1.NodeState {
+	return v1alpha1.NodeState{Name: node, Verdict: v1alpha1.VerdictPass, LastRunTime: &metav1.Time{Time: at}}
+}
+
+// targeting is a NodeTest whose status records the given node states.
+func targeting(namespace, name string, mutate func(*v1alpha1.NodeTest), states ...v1alpha1.NodeState) *v1alpha1.NodeTest {
+	test := newTest(namespace, name, mutate)
+	test.Status.Nodes = states
+	return test
+}
+
+// requireHealth fails unless the NodeHealth of the node has the health with
+// the reason, and returns it.
+func requireHealth(t *testing.T, ctx context.Context, c client.Client, node string, health v1alpha1.Health, reason string) *v1alpha1.NodeHealth {
+	t.Helper()
+	key := client.ObjectKey{Name: node}
+	got := fetch(t, ctx, c, key, &v1alpha1.NodeHealth{})
+	if got.Status.Health != health || got.Status.Reason != reason {
+		t.Fatalf("NodeHealth %s is %s/%s (%s), want %s/%s", node, got.Status.Health, got.Status.Reason, got.Status.Message, health, reason)
+	}
+	return got
+}
+
+// requireTaints fails unless the node carries exactly the given taints.
+func requireTaints(t *testing.T, ctx context.Context, c client.Client, node string, want ...corev1.Taint) {
+	t.Helper()
+	n := fetch(t, ctx, c, client.ObjectKey{Name: node}, &corev1.Node{})
+	keys := make([]string, 0, len(want))
+	for _, taint := range want {
+		keys = append(keys, fmt.Sprintf("%s=%s:%s", taint.Key, taint.Value, taint.Effect))
+	}
+	slices.Sort(keys)
+	if got := taintKeys(n); !slices.Equal(got, keys) {
+		t.Errorf("the taints of node %s = %v, want %v", node, got, keys)
+	}
+}
+
+// checks renders the checks of a NodeHealth for comparison.
+func checks(health *v1alpha1.NodeHealth) []string {
+	keys := make([]string, 0, len(health.Status.Checks))
+	for _, check := range health.Status.Checks {
+		keys = append(keys, fmt.Sprintf("%s/%s=%s failing=%t", check.Namespace, check.Name, check.Verdict, check.Failing))
+	}
+	return keys
+}
+
+func TestNodeHealthTaintFollowsTheFailure(t *testing.T) {
+	ctx := context.Background()
+	n := node("n1", map[string]string{"team": "infra", "nodehealth.io/stale": "old"})
+	n.Spec.Taints = []corev1.Taint{
+		{Key: "dedicated", Value: "gpu", Effect: corev1.TaintEffectNoSchedule},
+		{Key: "nodehealth.io/stale", Value: "old", Effect: corev1.TaintEffectNoExecute},
+		{Key: "nodehealth.io/stale-more", Value: "old", Effect: corev1.TaintEffectPreferNoSchedule},
+	}
+	// The actions set no value and no effect: the defaults are the name of
+	// the test and NoSchedule.
+	test := targeting("ns", "t", func(test *v1alpha1.NodeTest) {
+		test.Spec.Actions.Taint = &v1alpha1.TaintAction{Key: "nodehealth.io/unhealthy"}
+		test.Spec.Actions.Label = &v1alpha1.LabelAction{Key: "nodehealth.io/state"}
+	}, failingOn("n1"))
+	c, w := trackWrites(newClient(t, n, test))
+	r := newNodeHealthReconciler(c)
+	key := req("", "n1")
+	nodeKey := client.ObjectKey{Name: "n1"}
+	foreign := corev1.Taint{Key: "dedicated", Value: "gpu", Effect: corev1.TaintEffectNoSchedule}
+	ours := corev1.Taint{Key: "nodehealth.io/unhealthy", Value: "ns.t", Effect: corev1.TaintEffectNoSchedule}
+
+	expectReconcile(t, ctx, r, key, ctrl.Result{}, nil)
+
+	// The taint goes on with its defaults. What belongs to others stays, and
+	// what the engine itself left behind earlier goes.
+	requireTaints(t, ctx, c, "n1", foreign, ours)
+	if labels := fetch(t, ctx, c, nodeKey, &corev1.Node{}).Labels; !maps.Equal(labels, map[string]string{
+		"team": "infra", "nodehealth.io/state": engine.DefaultLabelValue,
+	}) {
+		t.Errorf("the labels of node n1 = %v, want the foreign one kept, the stale one gone and the action applied", labels)
+	}
+	health := requireHealth(t, ctx, c, "n1", v1alpha1.HealthUnhealthy, engine.ReasonFailingTests)
+	if health.Status.Failing != 1 || len(health.Status.Checks) != 1 || !health.Status.Checks[0].Failing {
+		t.Errorf("status = %+v, want one check and it failing", health.Status)
+	}
+	if owners := health.OwnerReferences; len(owners) != 1 || owners[0].Kind != "Node" || owners[0].Name != "n1" {
+		t.Errorf("owner references = %+v, want the node, so that the object goes with it", owners)
+	}
+	if labels := health.Labels; labels[v1alpha1.LabelManaged] != "true" || labels[v1alpha1.LabelNode] != "n1" {
+		t.Errorf("labels = %v, want the object marked as managed and tied to its node", labels)
+	}
+	// The kubelet view was taken before the patch that added the taint.
+	if health.Status.Kubelet.Taints != 3 || !health.Status.Kubelet.Ready {
+		t.Errorf("kubelet = %+v, want a ready node with the three taints it had before the patch", health.Status.Kubelet)
+	}
+	requireEvents(t, r.Recorder)
+
+	// Nothing moved, so the node is not patched again. The kubelet view
+	// catches up with the patch.
+	expectReconcile(t, ctx, r, key, ctrl.Result{}, nil)
+	requireTaints(t, ctx, c, "n1", foreign, ours)
+	if w.patch != 1 {
+		t.Errorf("%d node patches for two reconciles of the same failure, want 1", w.patch)
+	}
+	if health := requireHealth(t, ctx, c, "n1", v1alpha1.HealthUnhealthy, engine.ReasonFailingTests); health.Status.Kubelet.Taints != 2 {
+		t.Errorf("kubelet = %+v, want the two taints the node carries now", health.Status.Kubelet)
+	}
+
+	// The node recovers: the taint and the label of the engine go, the rest stays.
+	setStates(t, ctx, c, client.ObjectKey{Namespace: "ns", Name: "t"}, passingOn("n1", time.Now()))
+	expectReconcile(t, ctx, r, key, ctrl.Result{}, nil)
+	requireTaints(t, ctx, c, "n1", foreign)
+	if labels := fetch(t, ctx, c, nodeKey, &corev1.Node{}).Labels; !maps.Equal(labels, map[string]string{"team": "infra"}) {
+		t.Errorf("the labels of node n1 = %v, want only the foreign one left", labels)
+	}
+	requireHealth(t, ctx, c, "n1", v1alpha1.HealthHealthy, engine.ReasonAllPassing)
+	if w.patch != 2 {
+		t.Errorf("%d node patches in all, want 2: one to apply the actions and one to remove them", w.patch)
+	}
+	requireEvents(t, r.Recorder, "Normal NodeHealthy AllTestsPassing: all 1 evaluated tests passing")
+}
+
+func TestNodeHealthCollapsesTaintsDeclaredBySeveralTests(t *testing.T) {
+	ctx := context.Background()
+	taint := func(key string, mutate func(*v1alpha1.TaintAction)) *v1alpha1.TaintAction {
+		action := &v1alpha1.TaintAction{Key: key}
+		if mutate != nil {
+			mutate(action)
+		}
+		return action
+	}
+	withTaint := func(test *v1alpha1.NodeTest, action *v1alpha1.TaintAction) {
+		test.Spec.Actions.Taint = action
+	}
+	// a and b share a key and an effect with a value of their own, c uses
+	// the same key with another effect, and d and e, in two namespaces,
+	// share a key, an effect and a value.
+	a := targeting("ns", "a", func(test *v1alpha1.NodeTest) {
+		withTaint(test, taint("nodehealth.io/unhealthy", nil))
+		test.Spec.Actions.Label = &v1alpha1.LabelAction{Key: "nodehealth.io/down"}
+	}, failingOn("n1"))
+	b := targeting("ns", "b", func(test *v1alpha1.NodeTest) {
+		withTaint(test, taint("nodehealth.io/unhealthy", func(taint *v1alpha1.TaintAction) { taint.Value = "ns.b" }))
+		test.Spec.Actions.Label = &v1alpha1.LabelAction{Key: "nodehealth.io/down"}
+	}, failingOn("n1"))
+	c := targeting("ns", "c", func(test *v1alpha1.NodeTest) {
+		withTaint(test, taint("nodehealth.io/unhealthy", func(taint *v1alpha1.TaintAction) { taint.Effect = "NoExecute" }))
+	}, failingOn("n1"))
+	d := targeting("ns", "d", func(test *v1alpha1.NodeTest) {
+		withTaint(test, taint("nodehealth.io/other", func(taint *v1alpha1.TaintAction) { taint.Value = "shared" }))
+	}, failingOn("n1"))
+	e := targeting("other", "e", func(test *v1alpha1.NodeTest) {
+		withTaint(test, taint("nodehealth.io/other", func(taint *v1alpha1.TaintAction) { taint.Value = "shared" }))
+	}, failingOn("n1"))
+	cl, w := trackWrites(newClient(t, node("n1", nil), a, b, c, d, e))
+	r := newNodeHealthReconciler(cl)
+	key := req("", "n1")
+	shared := corev1.Taint{Key: "nodehealth.io/other", Value: "shared", Effect: corev1.TaintEffectNoSchedule}
+	evicting := corev1.Taint{Key: "nodehealth.io/unhealthy", Value: "ns.c", Effect: corev1.TaintEffectNoExecute}
+
+	// Five tests fail on the node and declare four taints between them, of
+	// which three differ in key or effect: that is what the node carries.
+	expectReconcile(t, ctx, r, key, ctrl.Result{}, nil)
+	n := fetch(t, ctx, cl, client.ObjectKey{Name: "n1"}, &corev1.Node{})
+	var scheduling *corev1.Taint
+	for i := range n.Spec.Taints {
+		if entry := &n.Spec.Taints[i]; entry.Key == "nodehealth.io/unhealthy" && entry.Effect == corev1.TaintEffectNoSchedule {
+			scheduling = entry
+		}
+	}
+	if scheduling == nil || (scheduling.Value != "ns.a" && scheduling.Value != "ns.b") {
+		t.Fatalf("the taint a and b share = %+v, want a single one carrying the value of whichever was added first", scheduling)
+	}
+	requireTaints(t, ctx, cl, "n1", shared, evicting, *scheduling)
+	if health := requireHealth(t, ctx, cl, "n1", v1alpha1.HealthUnhealthy, engine.ReasonFailingTests); health.Status.Failing != 5 || health.Status.Tests != 5 {
+		t.Errorf("status = %+v, want five failing tests", health.Status)
+	}
+	if labels := n.Labels; labels["nodehealth.io/down"] != engine.DefaultLabelValue || len(labels) != 1 {
+		t.Errorf("the labels of node n1 = %v, want the single label a and b share", labels)
+	}
+
+	// a and b recover: the taint they own goes. c still fails, so the same
+	// key stays with the other effect, and d and e keep theirs.
+	for _, test := range []*v1alpha1.NodeTest{a, b} {
+		setStates(t, ctx, cl, client.ObjectKeyFromObject(test), passingOn("n1", time.Now()))
+	}
+	expectReconcile(t, ctx, r, key, ctrl.Result{}, nil)
+	requireTaints(t, ctx, cl, "n1", shared, evicting)
+
+	// The rest recovers: nothing of the engine is left on the node.
+	for _, test := range []*v1alpha1.NodeTest{c, d, e} {
+		setStates(t, ctx, cl, client.ObjectKeyFromObject(test), passingOn("n1", time.Now()))
+	}
+	expectReconcile(t, ctx, r, key, ctrl.Result{}, nil)
+	requireTaints(t, ctx, cl, "n1")
+	if health := requireHealth(t, ctx, cl, "n1", v1alpha1.HealthHealthy, engine.ReasonAllPassing); health.Status.Passing != 5 {
+		t.Errorf("status = %+v, want five passing tests", health.Status)
+	}
+	if w.patch != 3 {
+		t.Errorf("%d node patches in all, want 3: apply, drop the taint of a and b, drop the rest", w.patch)
+	}
+}
+
+func TestNodeHealthAnnouncesHealthChanges(t *testing.T) {
+	ctx := context.Background()
+	at := time.Now().Add(-time.Minute)
+	a := targeting("ns", "a", nil, passingOn("n1", at))
+	b := targeting("ns", "b", nil, passingOn("n1", at))
+	c, w := trackWrites(newClient(t, node("n1", nil), a, b))
+	r := newNodeHealthReconciler(c)
+	key := req("", "n1")
+	bKey := client.ObjectKey{Namespace: "ns", Name: "b"}
+
+	// Healthy from the start: the object is created and nothing is announced.
+	expectReconcile(t, ctx, r, key, ctrl.Result{}, nil)
+	requireHealth(t, ctx, c, "n1", v1alpha1.HealthHealthy, engine.ReasonAllPassing)
+	requireEvents(t, r.Recorder)
+
+	// b starts failing: the node is degraded, which is a warning.
+	setStates(t, ctx, c, bKey, failingOn("n1"))
+	expectReconcile(t, ctx, r, key, ctrl.Result{}, nil)
+	requireHealth(t, ctx, c, "n1", v1alpha1.HealthDegraded, engine.ReasonFailingTests)
+	requireEvents(t, r.Recorder, "Warning NodeDegraded FailingTests: 1 passing, 1 failing, 0 erroring of 2 tests")
+
+	// Nothing changed: no event and no status write.
+	before := w.status
+	expectReconcile(t, ctx, r, key, ctrl.Result{}, nil)
+	requireEvents(t, r.Recorder)
+	if w.status != before {
+		t.Errorf("%d status writes for an unchanged node, want %d", w.status, before)
+	}
+
+	// b passes again: back to healthy, which is good news.
+	setStates(t, ctx, c, bKey, passingOn("n1", at))
+	expectReconcile(t, ctx, r, key, ctrl.Result{}, nil)
+	requireHealth(t, ctx, c, "n1", v1alpha1.HealthHealthy, engine.ReasonAllPassing)
+	requireEvents(t, r.Recorder, "Normal NodeHealthy AllTestsPassing: all 2 evaluated tests passing")
+}
+
+func TestNodeHealthAnnounceReportsEveryChangeOfHealth(t *testing.T) {
+	health := func(to v1alpha1.Health) *v1alpha1.NodeHealth {
+		return &v1alpha1.NodeHealth{Status: v1alpha1.NodeHealthStatus{Health: to, Reason: "SomeReason", Message: "what happened"}}
+	}
+	const explained = " SomeReason: what happened"
+	for _, tc := range []struct {
+		name      string
+		from, to  v1alpha1.Health
+		wantEvent string
+	}{
+		{"healthy to degraded", v1alpha1.HealthHealthy, v1alpha1.HealthDegraded, "Warning NodeDegraded" + explained},
+		{"degraded to healthy", v1alpha1.HealthDegraded, v1alpha1.HealthHealthy, "Normal NodeHealthy" + explained},
+		{"healthy to unhealthy", v1alpha1.HealthHealthy, v1alpha1.HealthUnhealthy, "Warning NodeUnhealthy" + explained},
+		{"unhealthy to degraded", v1alpha1.HealthUnhealthy, v1alpha1.HealthDegraded, "Warning NodeDegraded" + explained},
+		{"degraded to unhealthy", v1alpha1.HealthDegraded, v1alpha1.HealthUnhealthy, "Warning NodeUnhealthy" + explained},
+		{"unknown to healthy", v1alpha1.HealthUnknown, v1alpha1.HealthHealthy, "Normal NodeHealthy" + explained},
+		{"healthy to unknown", v1alpha1.HealthHealthy, v1alpha1.HealthUnknown, "Warning NodeUnknown" + explained},
+		{"the same health", v1alpha1.HealthDegraded, v1alpha1.HealthDegraded, ""},
+		{"the first observation", "", v1alpha1.HealthHealthy, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newNodeHealthReconciler(newClient(t))
+			r.announce(health(tc.to), tc.from)
+			if tc.wantEvent == "" {
+				requireEvents(t, r.Recorder)
+			} else {
+				requireEvents(t, r.Recorder, tc.wantEvent)
+			}
+		})
+	}
+
+	// Without a recorder nothing is announced and nothing breaks.
+	(&NodeHealthReconciler{}).announce(health(v1alpha1.HealthDegraded), v1alpha1.HealthHealthy)
+}
+
+func TestNodeHealthAggregatesTheTestsOfANode(t *testing.T) {
+	ctx := context.Background()
+	at := time.Now().Add(-time.Minute).Truncate(time.Second)
+	z := targeting("ns-b", "z", nil,
+		v1alpha1.NodeState{Name: "n1", Verdict: v1alpha1.VerdictPass, LastRunTime: &metav1.Time{Time: at.Add(-time.Minute)}},
+		v1alpha1.NodeState{Name: "n2", Verdict: v1alpha1.VerdictPass})
+	y := targeting("ns-a", "y", nil, v1alpha1.NodeState{
+		Name: "n1", Verdict: v1alpha1.VerdictError, Reason: engine.ReasonPodLost, LastRunTime: &metav1.Time{Time: at},
+	})
+	x := targeting("ns-a", "x", nil, failingOn("n2"))
+	c := newClient(t, node("n1", nil), node("n2", nil), x, y, z)
+	r := newNodeHealthReconciler(c)
+
+	expectReconcile(t, ctx, r, req("", "n1"), ctrl.Result{}, nil)
+	health := requireHealth(t, ctx, c, "n1", v1alpha1.HealthDegraded, engine.ReasonTestErrors)
+	// Only the tests that target the node are listed, by namespace and name.
+	if got := checks(health); !slices.Equal(got, []string{"ns-a/y=Error failing=false", "ns-b/z=Pass failing=false"}) {
+		t.Errorf("checks = %v, want only the tests of the node, ordered by namespace and name", got)
+	}
+	if health.Status.Tests != 2 || health.Status.Passing != 1 || health.Status.Errored != 1 || health.Status.Failing != 0 {
+		t.Errorf("counts = %+v, want 2 tests: 1 passing and 1 erroring", health.Status)
+	}
+	if health.Status.LastEvaluatedTime == nil || !health.Status.LastEvaluatedTime.Time.Equal(at) {
+		t.Errorf("last evaluated = %v, want the newest run of the node at %v", health.Status.LastEvaluatedTime, at)
+	}
+	if health.Status.Message != "1 passing, 0 failing, 1 erroring of 2 tests" {
+		t.Errorf("message = %q", health.Status.Message)
+	}
+	// An error says nothing on its own, but next to a pass it degrades the node.
+	requireGauge(t, "node_health", map[string]string{"node": "n1", "health": "Degraded"}, 1)
+
+	expectReconcile(t, ctx, r, req("", "n2"), ctrl.Result{}, nil)
+	health = requireHealth(t, ctx, c, "n2", v1alpha1.HealthDegraded, engine.ReasonFailingTests)
+	if got := checks(health); !slices.Equal(got, []string{"ns-a/x=Fail failing=true", "ns-b/z=Pass failing=false"}) {
+		t.Errorf("checks = %v, want only the tests of the node, ordered by namespace and name", got)
+	}
+	if health.Status.Tests != 2 || health.Status.Passing != 1 || health.Status.Failing != 1 || health.Status.Errored != 0 {
+		t.Errorf("counts = %+v, want 2 tests: 1 passing and 1 failing", health.Status)
+	}
+}
+
+func TestNodeHealthReportsANodeWhoseKubeletIsNotReady(t *testing.T) {
+	ctx := context.Background()
+	// The test on the node passes: the kubelet is what is wrong.
+	c := newClient(t, node("n1", nil), targeting("ns", "t", nil, passingOn("n1", time.Now())))
+	r := newNodeHealthReconciler(c)
+	key := req("", "n1")
+	setConditions := func(ready, pressure corev1.ConditionStatus) {
+		t.Helper()
+		n := fetch(t, ctx, c, client.ObjectKey{Name: "n1"}, &corev1.Node{})
+		for i := range n.Status.Conditions {
+			switch n.Status.Conditions[i].Type {
+			case corev1.NodeReady:
+				n.Status.Conditions[i].Status = ready
+			case corev1.NodeMemoryPressure:
+				n.Status.Conditions[i].Status = pressure
+			}
+		}
+		// The conditions of a node live in its status subresource.
+		if err := c.Status().Update(ctx, n); err != nil {
+			t.Fatalf("updating the conditions of the node: %v", err)
+		}
+	}
+
+	// Not ready is unhealthy whatever the tests say: it outranks them.
+	setConditions(corev1.ConditionFalse, corev1.ConditionTrue)
+	expectReconcile(t, ctx, r, key, ctrl.Result{}, nil)
+	health := requireHealth(t, ctx, c, "n1", v1alpha1.HealthUnhealthy, engine.ReasonNodeNotReady)
+	if health.Status.Kubelet.Ready || health.Status.Passing != 1 || len(health.Status.Checks) != 1 || health.Status.Checks[0].Verdict != v1alpha1.VerdictPass {
+		t.Errorf("status = %+v, want a node that is not ready although its test passes", health.Status)
+	}
+	// Every condition that is not healthy is spelled out; MemoryPressure
+	// is the healthy one when it is False.
+	if got := health.Status.Kubelet.Conditions; !slices.Equal(got, []string{"Ready=False", "MemoryPressure=True"}) {
+		t.Errorf("kubelet conditions = %v, want the two that are not healthy", got)
+	}
+	if health.Status.Message != "the kubelet reports Ready=False" {
+		t.Errorf("message = %q", health.Status.Message)
+	}
+	requireGauge(t, "node_health", map[string]string{"node": "n1", "health": "Unhealthy"}, 1)
+
+	// The kubelet is back: the node is healthy again, and that is good news.
+	setConditions(corev1.ConditionTrue, corev1.ConditionFalse)
+	expectReconcile(t, ctx, r, key, ctrl.Result{}, nil)
+	health = requireHealth(t, ctx, c, "n1", v1alpha1.HealthHealthy, engine.ReasonAllPassing)
+	if !health.Status.Kubelet.Ready || len(health.Status.Kubelet.Conditions) != 0 {
+		t.Errorf("kubelet = %+v, want a ready node without a condition to report", health.Status.Kubelet)
+	}
+	requireEvents(t, r.Recorder, "Normal NodeHealthy AllTestsPassing: all 1 evaluated tests passing")
+}
+
+func TestNodeHealthDropsTheSeriesOfANodeThatIsGone(t *testing.T) {
+	ctx := context.Background()
+	series := map[string]string{"node": "vanished"}
+
+	// Without a NodeHealth object there is nothing to remove, and that is fine.
+	engine.SetNodeHealth("vanished", v1alpha1.HealthHealthy)
+	requireGauge(t, "node_health", series, 1)
+	r := newNodeHealthReconciler(newClient(t))
+	expectReconcile(t, ctx, r, req("", "vanished"), ctrl.Result{}, nil)
+	if _, ok := exportedGauge(t, "node_health", series); ok {
+		t.Error("the node_health series of a deleted node is still exported")
+	}
+
+	// One that the garbage collector has not removed yet goes here.
+	engine.SetNodeHealth("vanished", v1alpha1.HealthUnhealthy)
+	c := newClient(t, &v1alpha1.NodeHealth{ObjectMeta: metav1.ObjectMeta{Name: "vanished"}})
+	r = newNodeHealthReconciler(c)
+	expectReconcile(t, ctx, r, req("", "vanished"), ctrl.Result{}, nil)
+	if err := c.Get(ctx, client.ObjectKey{Name: "vanished"}, &v1alpha1.NodeHealth{}); !apierrors.IsNotFound(err) {
+		t.Errorf("getting the NodeHealth of a deleted node: %v, want it gone", err)
+	}
+	if _, ok := exportedGauge(t, "node_health", series); ok {
+		t.Error("the node_health series of a deleted node is still exported")
+	}
+}
+
+func TestNodeHealthReconcilerReturnsApiErrors(t *testing.T) {
+	ctx := context.Background()
+	failing := targeting("ns", "t", func(test *v1alpha1.NodeTest) {
+		test.Spec.Actions.Taint = &v1alpha1.TaintAction{Key: "nodehealth.io/unhealthy"}
+	}, failingOn("n1"))
+	failsOn := func(kind any) interceptor.Funcs {
+		return interceptor.Funcs{
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if fmt.Sprintf("%T", obj) == fmt.Sprintf("%T", kind) {
+					return errAPIDown
+				}
+				return cl.Get(ctx, key, obj, opts...)
+			},
+		}
+	}
+
+	t.Run("listing the NodeTests fails", func(t *testing.T) {
+		c := intercepting(newClient(t, node("n1", nil), failing), interceptor.Funcs{
+			List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+				return errAPIDown
+			},
+		})
+		r := newNodeHealthReconciler(c)
+		expectReconcile(t, ctx, r, req("", "n1"), ctrl.Result{}, errAPIDown)
+	})
+
+	t.Run("reading the node fails", func(t *testing.T) {
+		c := intercepting(newClient(t, node("n1", nil), failing), failsOn(&corev1.Node{}))
+		r := newNodeHealthReconciler(c)
+		// A node that cannot be read is not a node that is gone: its
+		// health is not dropped.
+		engine.SetNodeHealth("n1", v1alpha1.HealthHealthy)
+		expectReconcile(t, ctx, r, req("", "n1"), ctrl.Result{}, errAPIDown)
+		requireGauge(t, "node_health", map[string]string{"node": "n1"}, 1)
+	})
+
+	t.Run("patching the node fails", func(t *testing.T) {
+		c := intercepting(newClient(t, node("n1", nil), failing), interceptor.Funcs{
+			Patch: func(context.Context, client.WithWatch, client.Object, client.Patch, ...client.PatchOption) error {
+				return errAPIDown
+			},
+		})
+		r := newNodeHealthReconciler(c)
+		expectReconcile(t, ctx, r, req("", "n1"), ctrl.Result{}, errAPIDown)
+		// The taint was not applied, and no NodeHealth was written either.
+		requireTaints(t, ctx, c, "n1")
+		if err := c.Get(ctx, client.ObjectKey{Name: "n1"}, &v1alpha1.NodeHealth{}); !apierrors.IsNotFound(err) {
+			t.Errorf("getting the NodeHealth after a failed patch: %v, want none", err)
+		}
+	})
+
+	t.Run("reading the NodeHealth fails", func(t *testing.T) {
+		existing := &v1alpha1.NodeHealth{ObjectMeta: metav1.ObjectMeta{Name: "n1"}, Status: v1alpha1.NodeHealthStatus{Health: v1alpha1.HealthHealthy}}
+		c := intercepting(newClient(t, node("n1", nil), failing, existing), failsOn(&v1alpha1.NodeHealth{}))
+		r := newNodeHealthReconciler(c)
+		expectReconcile(t, ctx, r, req("", "n1"), ctrl.Result{}, errAPIDown)
+	})
+
+	t.Run("updating the status fails", func(t *testing.T) {
+		existing := &v1alpha1.NodeHealth{ObjectMeta: metav1.ObjectMeta{Name: "n1"}, Status: v1alpha1.NodeHealthStatus{Health: v1alpha1.HealthHealthy}}
+		c := intercepting(newClient(t, node("n1", nil), failing, existing), interceptor.Funcs{
+			SubResourceUpdate: func(context.Context, client.Client, string, client.Object, ...client.SubResourceUpdateOption) error {
+				return errAPIDown
+			},
+		})
+		r := newNodeHealthReconciler(c)
+		expectReconcile(t, ctx, r, req("", "n1"), ctrl.Result{}, errAPIDown)
+	})
+
+	t.Run("a status conflict is requeued", func(t *testing.T) {
+		existing := &v1alpha1.NodeHealth{ObjectMeta: metav1.ObjectMeta{Name: "n1"}, Status: v1alpha1.NodeHealthStatus{Health: v1alpha1.HealthHealthy}}
+		c := conflictOn(newClient(t, node("n1", nil), failing, existing), "*v1alpha1.NodeHealth")
+		r := newNodeHealthReconciler(c)
+
+		// The status write loses the race and is asked for again; the
+		// taint of the failure was applied before it.
+		expectReconcile(t, ctx, r, req("", "n1"), ctrl.Result{RequeueAfter: time.Millisecond}, nil)
+		requireTaints(t, ctx, c, "n1", corev1.Taint{Key: "nodehealth.io/unhealthy", Value: "ns.t", Effect: corev1.TaintEffectNoSchedule})
+	})
+}
+
+// An action the engine refuses to apply, here a value that is not a label
+// value, does not block the NodeHealth: the test counts as failing, the
+// action is left off the node and the refusal is reported when the
+// NodeHealth is created.
+func TestNodeHealthReportsAnActionItRefusesToApply(t *testing.T) {
+	ctx := context.Background()
+	tooLong := strings.Repeat("x", 64)
+	test := targeting("ns", "t", func(test *v1alpha1.NodeTest) {
+		test.Spec.Actions.Label = &v1alpha1.LabelAction{Key: "nodehealth.io/broken", Value: tooLong}
+	}, failingOn("n1"))
+	c := newClient(t, node("n1", nil), test)
+	r := newNodeHealthReconciler(c)
+
+	expectReconcile(t, ctx, r, req("", "n1"), ctrl.Result{}, nil)
+	if health := fetch(t, ctx, c, client.ObjectKey{Name: "n1"}, &v1alpha1.NodeHealth{}); health.Status.Failing != 1 || health.Status.Tests != 1 {
+		t.Errorf("status = %+v, want the test to count as failing", health.Status)
+	}
+	requireEvents(t, r.Recorder, `label nodehealth.io/broken has invalid value "`+tooLong+`"`)
+	if n := fetch(t, ctx, c, client.ObjectKey{Name: "n1"}, &corev1.Node{}); len(n.Labels) != 0 {
+		t.Errorf("the labels of node n1 = %v, want none: the refused action is not applied", n.Labels)
+	}
+}
+
+// ---- NodeHealthReconciler: watch and lookup ----
+
+func TestTestToNodesMapsANodeTestToItsTargets(t *testing.T) {
+	test := &v1alpha1.NodeTest{Status: v1alpha1.NodeTestStatus{Nodes: []v1alpha1.NodeState{{Name: "n2"}, {Name: "n1"}}}}
+	if got := requestKeys(testToNodes(context.Background(), test)); !slices.Equal(got, []string{"/n2", "/n1"}) {
+		t.Errorf("testToNodes() = %v, want n2 and n1", got)
+	}
+	// A test without targets wakes nobody.
+	if got := testToNodes(context.Background(), &v1alpha1.NodeTest{}); got == nil || len(got) != 0 {
+		t.Errorf("testToNodes() = %v for a test without targets, want no request", got)
+	}
+	// Neither does anything that is not a NodeTest.
+	for _, other := range []client.Object{&v1alpha1.CheckRun{}, &corev1.Node{}} {
+		if got := testToNodes(context.Background(), other); got != nil {
+			t.Errorf("testToNodes(%T) = %v, want nil", other, got)
+		}
+	}
+}
+
+func TestStateOnNode(t *testing.T) {
+	test := &v1alpha1.NodeTest{Status: v1alpha1.NodeTestStatus{Nodes: []v1alpha1.NodeState{
+		{Name: "n1", Verdict: v1alpha1.VerdictPass},
+		{Name: "n2", Failing: true},
+	}}}
+	if state, ok := stateOnNode(test, "n2"); !ok || state.Name != "n2" || !state.Failing {
+		t.Errorf("stateOnNode(n2) = %+v, %t, want the failing state of n2", state, ok)
+	}
+	// A test that does not target the node says nothing about it.
+	if state, ok := stateOnNode(test, "n9"); ok || state.Name != "" || state.Verdict != "" || state.Failing {
+		t.Errorf("stateOnNode(n9) = %+v, %t, want no state", state, ok)
+	}
+}
+
+// ---- wiring ----
+
+func TestSetupWithManagerWiresEveryController(t *testing.T) {
+	// Controller names are unique per process in controller-runtime, so a
+	// repeated run of this test within one process has to skip that check.
+	skipNames := true
+	// A manager is built but never started, so nothing talks to the API
+	// server at this address: setting a controller up only registers it.
+	mgr, err := ctrl.NewManager(&rest.Config{Host: "http://127.0.0.1:1"}, ctrl.Options{
+		Scheme:                 testScheme(),
+		Metrics:                metricsserver.Options{BindAddress: "0"},
+		HealthProbeBindAddress: "0",
+		Controller:             config.Controller{SkipNameValidation: &skipNames},
+	})
+	if err != nil {
+		t.Fatalf("building a manager: %v", err)
+	}
+
+	runs := &CheckRunReconciler{
+		Recorder:             record.NewFakeRecorder(16),
+		MaxConcurrentRuns:    7,
+		MaxConcurrentPerNode: 3,
+	}
+	if err := runs.SetupWithManager(mgr, 2); err != nil {
+		t.Fatalf("setting up the CheckRun controller: %v", err)
+	}
+	// Without a LogReader of its own the controller reads the logs through
+	// the Kubernetes API, and it publishes the limits it was given.
+	if runs.LogReader == nil {
+		t.Error("LogReader = nil after SetupWithManager, want the Kubernetes API")
+	}
+	requireGauge(t, "dispatch_capacity", map[string]string{"limit": "global"}, 7)
+	requireGauge(t, "dispatch_capacity", map[string]string{"limit": "per_node"}, 3)
+
+	for _, controller := range []struct {
+		name  string
+		setup func() error
+	}{
+		{"plugin", func() error { return (&PluginReconciler{Recorder: record.NewFakeRecorder(16)}).SetupWithManager(mgr) }},
+		{"nodetest", func() error {
+			return (&NodeTestReconciler{Recorder: record.NewFakeRecorder(16)}).SetupWithManager(mgr, 4)
+		}},
+		{"nodehealth", func() error {
+			return (&NodeHealthReconciler{Recorder: record.NewFakeRecorder(16)}).SetupWithManager(mgr, 4)
+		}},
+	} {
+		if err := controller.setup(); err != nil {
+			t.Errorf("setting up the %s controller: %v", controller.name, err)
+		}
+	}
+}

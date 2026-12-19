@@ -1,0 +1,189 @@
+# Schedules: time zones, intervals, deadlines, history and node targeting.
+#
+# spec.schedule takes three forms, each optionally prefixed with
+# "CRON_TZ=<IANA time zone>". Without the prefix the schedule follows the
+# time zone of the manager, which is UTC in the shipped image.
+#
+#   30 9 * * 1-5          five fields: minute, hour, day of month, month,
+#                         day of week
+#   @hourly, @daily, ...  descriptors: @yearly, @monthly, @weekly, @daily,
+#                         @midnight, @hourly
+#   @every 2m             two minutes after the previous slot, not tied to
+#                         the wall clock
+#
+# A new NodeTest runs right away unless deferFirstRun is set; the first run
+# then waits for the first slot. Fields that shape what happens around the
+# slots:
+#
+#   startingDeadlineSeconds  How long after its slot a run may still start.
+#                            The default, 0, never skips: the most recent
+#                            missed slot is run once when the engine is back.
+#                            With a deadline, a slot that is older is dropped.
+#   historyLimit             Finished CheckRuns kept per node (default 10).
+#   nodeSelector, excludeNodes, includeControlPlane   Which nodes are targeted.
+#
+# The Plugins are busybox shell snippets that read the node's /proc through a
+# hostPath volume. Apply with:
+#
+#   kubectl apply -f examples/multi-schedule-timezones.yaml
+#
+# When a test is due next:
+#
+#   kubectl get nodetest reboot-report -n node-health -o jsonpath='{.status.nextScheduleTime}{"\n"}'
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: node-health
+---
+apiVersion: nodehealth.io/v1alpha1
+kind: Plugin
+metadata:
+  name: uptime
+  namespace: node-health
+spec:
+  displayName: Uptime
+  description: Reports how long the node has been up, read from the node's /proc.
+  pod:
+    image: busybox:1.36
+    command: ["sh", "-c"]
+    args:
+      - |
+        set -eu
+        UPTIME=$(cut -d' ' -f1 /host/proc/uptime)
+        echo "{\"status\":\"Pass\",\"summary\":\"${NHE_NODE}: up for ${UPTIME} s\",\"metrics\":{\"uptime_seconds\":${UPTIME}}}"
+    volumes:
+      - name: proc
+        hostPath:
+          path: /proc
+    volumeMounts:
+      - name: proc
+        mountPath: /host/proc
+        readOnly: true
+  outputs:
+    - name: uptime_seconds
+      unit: seconds
+      description: Seconds since the node booted.
+---
+apiVersion: nodehealth.io/v1alpha1
+kind: Plugin
+metadata:
+  name: memory
+  namespace: node-health
+spec:
+  displayName: Memory
+  description: Reports the memory the node has available, read from the node's /proc.
+  pod:
+    image: busybox:1.36
+    command: ["sh", "-c"]
+    args:
+      - |
+        set -eu
+        AVAILABLE=$(awk '/^MemAvailable:/ { print $2 }' /host/proc/meminfo)
+        [ -n "${AVAILABLE}" ] || { echo "could not read MemAvailable from /host/proc/meminfo" >&2; exit 1; }
+        echo "{\"status\":\"Pass\",\"summary\":\"${NHE_NODE}: $(( AVAILABLE / 1024 )) MiB of memory available\",\"metrics\":{\"mem_available_mb\":$(( AVAILABLE / 1024 ))}}"
+    volumes:
+      - name: proc
+        hostPath:
+          path: /proc
+    volumeMounts:
+      - name: proc
+        mountPath: /host/proc
+        readOnly: true
+  outputs:
+    - name: mem_available_mb
+      unit: MiB
+      description: Memory available to the workloads of the node (MemAvailable).
+---
+# 1. A cron expression in a given time zone, with a deadline for missed slots.
+apiVersion: nodehealth.io/v1alpha1
+kind: NodeTest
+metadata:
+  name: reboot-report
+  namespace: node-health
+spec:
+  plugin: uptime
+  # Weekdays at 09:30 in Moscow, whatever the time zone of the cluster is.
+  schedule: "CRON_TZ=Europe/Moscow 30 9 * * 1-5"
+  # Wait for the first slot instead of running when the NodeTest is created.
+  deferFirstRun: true
+  # A slot that could not start within 30 minutes is dropped rather than run
+  # late: a morning report at noon is of no use.
+  startingDeadlineSeconds: 1800
+  # Keep the last five runs per node, one working week of reports.
+  historyLimit: 5
+  timeoutSeconds: 30
+  expect:
+    # Flags nodes that booted within the last 24 hours.
+    - metric: uptime_seconds
+      op: Gt
+      value: 86400
+---
+# 2. The same report for a team in another time zone, without a deadline.
+apiVersion: nodehealth.io/v1alpha1
+kind: NodeTest
+metadata:
+  name: reboot-report-singapore
+  namespace: node-health
+spec:
+  plugin: uptime
+  schedule: "CRON_TZ=Asia/Singapore 30 9 * * 1-5"
+  deferFirstRun: true
+  # Zero is the default: a slot missed while the engine was down or the test
+  # was suspended is run once, however late, when the engine is back.
+  startingDeadlineSeconds: 0
+  historyLimit: 10
+  expect:
+    - metric: uptime_seconds
+      op: Gt
+      value: 86400
+---
+# 3. An interval schedule: two minutes after the previous slot.
+#
+#    A starting deadline is only meaningful for schedules tied to the wall
+#    clock. With @every it must be at least the interval, or no slot is due
+#    ever again.
+apiVersion: nodehealth.io/v1alpha1
+kind: NodeTest
+metadata:
+  name: memory-floor
+  namespace: node-health
+spec:
+  plugin: memory
+  schedule: "@every 2m"
+  # Skip a slot while the previous run is still active, so that runs do not
+  # pile up on a node.
+  concurrencyPolicy: Forbid
+  timeoutSeconds: 20
+  expect:
+    - metric: mem_available_mb
+      op: Ge
+      value: 2048
+  # suspend: true   pauses the schedule; active runs are left alone
+---
+# 4. A descriptor and node targeting: a label selects the nodes, node names
+#    are excluded, and the control plane is left out.
+apiVersion: nodehealth.io/v1alpha1
+kind: NodeTest
+metadata:
+  name: memory-gpu-workers
+  namespace: node-health
+spec:
+  plugin: memory
+  # Runs on the nodes that carry this label. Use labels of your own: the
+  # engine owns the nodehealth.io/ prefix on nodes.
+  nodeSelector:
+    nvidia.com/gpu.present: "true"
+  # Never runs on these nodes, even when the selector matches: this one is
+  # being repaired and short of memory on purpose.
+  excludeNodes:
+    - gpu-worker-09
+  # Not on control-plane nodes either, even when they carry the label.
+  includeControlPlane: false
+  # Top of every hour, UTC.
+  schedule: "@hourly"
+  expect:
+    # A bigger margin on nodes that run large models.
+    - metric: mem_available_mb
+      op: Ge
+      value: 8192

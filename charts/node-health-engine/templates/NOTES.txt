@@ -1,0 +1,16 @@
+node-health-engine has been deployed!
+
+1. Verify the controller manager is running:
+
+   kubectl -n {{ .Release.Namespace }} get pods -l "control-plane=controller-manager,app.kubernetes.io/name={{ include "node-health-engine.name" . }}"
+
+2. Inspect cluster resources using short names:
+
+   kubectl get nhplug -A     # Plugins
+   kubectl get nhtest -A     # NodeTests
+   kubectl get nhrun -A      # CheckRuns
+   kubectl get nhnode        # NodeHealth (cluster-wide summary)
+
+3. Deploy the sample taints plugin & RBAC (after loading nodehealth-engine/plugin-taints:dev):
+
+   kubectl apply -k config/samples
