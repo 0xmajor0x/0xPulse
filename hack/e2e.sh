@@ -83,6 +83,15 @@ make deploy IMG="$IMG"
 # Re-trigger a rollout so mutable tags like :dev pick up the freshly loaded image.
 kubectl -n "$SYSTEM_NAMESPACE" rollout restart deploy/node-health-engine-controller-manager >/dev/null
 
+# helm lint cannot tell a Kubernetes field from a typo: the rendered chart is
+# validated by the API server, with strict field validation.
+if command -v helm >/dev/null 2>&1; then
+  echo "==> Validating the rendered Helm chart against the API server"
+  helm template node-health-engine charts/node-health-engine | kubectl apply --dry-run=server -f - >/dev/null
+else
+  echo "==> helm not found: the rendered chart is not validated"
+fi
+
 echo "==> Waiting for controller manager rollout in $SYSTEM_NAMESPACE"
 kubectl -n "$SYSTEM_NAMESPACE" rollout status deploy/node-health-engine-controller-manager --timeout=120s
 

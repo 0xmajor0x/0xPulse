@@ -44,6 +44,13 @@ jobs:
           version: v0.33.0
           install_only: true
 
+      # hack/e2e.sh renders the Helm chart and validates it against the kind
+      # API server, which helm lint cannot do.
+      - name: Setup Helm
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v3.22.2
+
       # Builds the manager and taints plugin images, creates the kind
       # cluster, loads the images, deploys the engine and runs the
       # integration tests of test/integration (hack/e2e.sh). On failure the
