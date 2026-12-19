@@ -243,12 +243,23 @@ readinessProbe:
 nodeSelector: {}
 
 # -- Tolerations of the manager Pod. The default lets the manager stay on a
-# node carrying a NoExecute taint it set itself (key prefix nodehealth.io/):
+# node carrying a NoExecute taint it set itself (keys under nodehealth.io/,
+# which Kubernetes cannot match by prefix, hence the entry without a key):
 # otherwise its own action would evict it, and on a cluster without another
-# node it could never remove the taint again.
+# node it could never remove the taint again. The first two entries keep the
+# default behaviour towards a node that goes NotReady (evicted after 300 s);
+# the taint manager applies the first toleration that matches a taint, so
+# their order matters.
 tolerations:
-  - key: nodehealth.io/
+  - key: node.kubernetes.io/not-ready
     operator: Exists
+    effect: NoExecute
+    tolerationSeconds: 300
+  - key: node.kubernetes.io/unreachable
+    operator: Exists
+    effect: NoExecute
+    tolerationSeconds: 300
+  - operator: Exists
     effect: NoExecute
 
 # -- Affinity of the manager Pod.

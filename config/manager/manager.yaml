@@ -50,12 +50,22 @@ spec:
       #             operator: In
       #             values:
       #               - linux
-      # The engine must keep running on a node it tainted itself. Without
-      # this toleration its own NoExecute action evicts it, and on a cluster
-      # without another node it could never remove the taint again.
+      # The engine must keep running on a node it tainted itself. Without the
+      # last toleration its own NoExecute action evicts it, and on a cluster
+      # without another node it could never remove the taint again. The first
+      # two keep the default behaviour towards a node that goes NotReady
+      # (evicted after 300 s): the taint manager applies the first toleration
+      # that matches a taint, so their order matters.
       tolerations:
-        - key: nodehealth.io/
+        - key: node.kubernetes.io/not-ready
           operator: Exists
+          effect: NoExecute
+          tolerationSeconds: 300
+        - key: node.kubernetes.io/unreachable
+          operator: Exists
+          effect: NoExecute
+          tolerationSeconds: 300
+        - operator: Exists
           effect: NoExecute
       securityContext:
         # Projects are configured by default to adhere to the "restricted" Pod Security Standards.
