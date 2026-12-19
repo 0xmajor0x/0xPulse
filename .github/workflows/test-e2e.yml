@@ -1,7 +1,10 @@
 name: E2E Tests
 
 on:
+  # A push to a branch that has a pull request would start every workflow
+  # twice, once for the push and once for the pull request.
   push:
+    branches: [main]
   pull_request:
 
 permissions: {}
@@ -22,6 +25,11 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
+        env:
+          # The repository uses SHA-256 object ids. actions/checkout runs
+          # `git init` without an object format, and a SHA-1 workspace cannot
+          # fetch it; git reads this variable when it initializes a repository.
+          GIT_DEFAULT_HASH: sha256
 
       - name: Setup Go
         uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
