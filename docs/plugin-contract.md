@@ -90,16 +90,16 @@ An example `NHE_INPUT` (expanded for readability; in the variable it is one line
 }
 ```
 
-The SDK ignores unknown `Input` fields; a plugin that depends on the details of the contract should check `apiVersion` on its own.
+The SDK ignores unknown `Input` fields but refuses an `apiVersion` other than `sdk.APIVersion`: a plugin built for this contract fails loudly (exit 2) on an input written for another one.
 
 ## 4. The Result schema
 
 | Field | Type | Required | Constraints | Where it ends up |
 |---|---|---|---|---|
 | `status` | `"Pass"` or `"Fail"` | yes | Case matters; other values are not accepted | `CheckRun.status.result.status`; sets the verdict together with `expect` |
-| `summary` | string | no | One line, for humans | `result.summary`: the `Summary` column of `kubectl get nhrun`, `NodeTest.status.nodes[].summary`, `NodeHealth.status.checks[].summary`, Events text |
+| `summary` | string | no | One line, for humans; cut to 512 bytes | `result.summary`: the `Summary` column of `kubectl get nhrun`, `NodeTest.status.nodes[].summary`, `NodeHealth.status.checks[].summary`, Events text |
 | `metrics` | object: name -> number | no | No more than 128 keys; a name is at most 128 characters long; values are JSON numbers (not strings) | `result.metrics`: take part in `expect`, exported as `node_health_engine_plugin_metric` |
-| `details` | array | no | One entry per finding | `result.details` |
+| `details` | array | no | One entry per finding; the first 32 are kept, every text field is cut at 256 bytes | `result.details` |
 | `details[].name` | string | yes by the contract (the engine does not check that it is present) | Identifier of the finding: taint key, path, device name | `result.details[].name` |
 | `details[].value` | string | no | Observed value | `result.details[].value` |
 | `details[].severity` | string | no | SDK convention: `info` (or empty), `warning`, `error` | `result.details[].severity` |
@@ -204,6 +204,7 @@ The label value is set only when it is valid as a label value (at most 63 charac
 
 - `out` is a pointer to a struct with json tags; missing parameters leave the default values, so initialize the struct with the defaults before the call.
 - Keys are compared **exactly and case-sensitively**: an unknown key is an error wherever it occurs: at the top level, in a nested object, in an array of objects. A typo (`maxtaints` instead of `maxTaints`) leads to an `Error` run, not to a silent default.
+- The keys of maps are data: inside a `map[string]T` any key is accepted. Only structs, and slices and arrays of them, are checked.
 - If there are no parameters (`params` is absent or empty), `DecodeParams` does nothing.
 - Numbers pass through `float64`: integers above 2^53 lose precision.
 
@@ -383,7 +384,7 @@ When the manager runs with `--keep-failed-pods`, the Pod of an unsuccessful run 
 | Exit code 0 with `Fail` | `Failed` / `CheckFailed`, not `Error` |
 | An unknown key in `params` | `Error`, with an explanation in `status.log` |
 | The check fits into `timeoutSeconds` with a margin for the image pull | no `TimedOut` |
-| No more than 128 metrics, names shorter than 128 characters | no `InvalidOutput` |
+| No more than 128 metrics, names at most 128 characters long | no `InvalidOutput` |
 | `Plugin.spec.outputs` lists the metrics that have an `expect` | condition `Expectations` = `True` |
 | The Pod passes the Pod Security Admission of the namespace of the test | no `PodRejected` |
 

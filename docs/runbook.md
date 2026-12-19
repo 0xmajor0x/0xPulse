@@ -179,7 +179,7 @@ dispatch - no Pod is created at all in this case.
 | Reason | Health | What it means | Diagnosis and action |
 |--------|--------|--------------|------------------------|
 | `NodeNotReady` | Unhealthy | The kubelet reported `Ready=False` | `kubectl describe node <n>` (conditions), `kubectl get events --field-selector involvedObject.name=<n>`; fix kubelet/CNI/pressure |
-| `FailingTests` | Unhealthy (no Pass at all) or Degraded (there is a Pass) | At least 1 test is failing (its `failureThreshold`) is reached) | List of the culprits: `kubectl get nhnode <n> -o jsonpath='{range .status.checks[?(@.failing)]}{.namespace}/{.name}{"\n"}{end}'` -> the last `nhrun` of this test on the node -> the table in §2.1 |
+| `FailingTests` | Unhealthy (no Pass at all) or Degraded (there is a Pass) | At least 1 test is failing (its `failureThreshold` is reached) | List of the culprits: `kubectl get nhnode <n> -o jsonpath='{range .status.checks[?(@.failing)]}{.namespace}/{.name}{"\n"}{end}'` -> the last `nhrun` of this test on the node -> the table in §2.1 |
 | `TestErrors` | Unknown (errors without a single Pass) or Degraded (there is a Pass) | The latest test runs ended `Error/TimedOut` - about the checks, not about the node | Unsuccessful `nhrun` by the table §1.3/§2.1. Health `Unknown` because the errors say nothing about the state of the node |
 | `NotEvaluated` | Unknown | Tests target the node, but none has finished yet | Check `status.nextScheduleTime` of the tests, the queue depth (§3.1), `deferFirstRun` |
 | `NoTests` | Unknown | There is no NodeTest targeting the node | Check `spec.nodeSelector` of the tests (whether the label matches), `spec.excludeNodes`, `includeControlPlane: false` for CP nodes |
@@ -301,97 +301,97 @@ All metrics are exported on the HTTPS endpoint `:8443/metrics` of the manager
 authn/authz). A quick check by hand:
 
 ```sh
-# once: the manager's ServiceAccount must be bound to the permission for /metrics (ClusterRole from config/rbac)
+# Once: the manager's ServiceAccount must be bound to the permission for /metrics (ClusterRole from config/rbac)
 kubectl create clusterrolebinding nhe-metrics-reader --clusterrole=node-health-engine-metrics-reader --serviceaccount=node-health-engine-system:node-health-engine-controller-manager
 kubectl -n node-health-engine-system port-forward svc/node-health-engine-controller-manager-metrics-service 8443
 TOKEN=$(kubectl -n node-health-engine-system create token node-health-engine-controller-manager)
 curl -sk -H "Authorization: Bearer $TOKEN" https://localhost:8443/metrics | grep node_health_engine
 ```
 
-### 4.1 Восемь метрик `node_health_engine_*`
+### 4.1 The eight engine metrics
 
-| Метрика | Тип | Labels | Смысл |
+| Metric | Type | Labels | Meaning |
 |---------|-----|--------|-------|
-| `node_health_engine_check_runs_total` | Counter | `namespace, test, node, trigger, phase` | Запуски, достигшие финальной фазы (`Succeeded/Failed/Error/TimedOut`) |
-| `node_health_engine_check_run_duration_seconds` | Histogram | `namespace, test, node` | От диспетчеризации до финальной фазы |
-| `node_health_engine_check_run_queue_seconds` | Histogram | `namespace, test` | Ожидание в очереди до диспетчеризации |
-| `node_health_engine_check_runs_active` | Gauge | `phase` | Сколько запусков сейчас `Pending`/`Running` |
-| `node_health_engine_node_verdict` | Gauge (=1) | `namespace, test, node, verdict, failing` | По ряду на каждую пару (тест, нода); `verdict` = `Pass/Fail/Error/None` |
-| `node_health_engine_plugin_metric` | Gauge | `namespace, test, node, plugin, metric` | Значения метрик плагинов (устаревшие ряды чистятся при удалении NodeTest) |
-| `node_health_engine_node_health` | Gauge (=1) | `node, health` | По ряду на ноду с её `Healthy/Degraded/Unhealthy/Unknown` |
-| `node_health_engine_dispatch_capacity` | Gauge | `limit=global\|per_node` | Действующие лимиты очереди; `0` = без лимита |
+| `node_health_engine_check_runs_total` | Counter | `namespace, test, node, trigger, phase` | Runs that reached a final phase (`Succeeded/Failed/Error/TimedOut`) |
+| `node_health_engine_check_run_duration_seconds` | Histogram | `namespace, test, node` | From dispatch to the final phase |
+| `node_health_engine_check_run_queue_seconds` | Histogram | `namespace, test` | Waiting in the queue before dispatch |
+| `node_health_engine_check_runs_active` | Gauge | `phase` | How many runs are `Pending`/`Running` now |
+| `node_health_engine_node_verdict` | Gauge (=1) | `namespace, test, node, verdict, failing` | One series per (test, node) pair; `verdict` = `Pass/Fail/Error/None` |
+| `node_health_engine_plugin_metric` | Gauge | `namespace, test, node, plugin, metric` | Values of plugin metrics (stale series are cleaned up when a NodeTest is deleted) |
+| `node_health_engine_node_health` | Gauge (=1) | `node, health` | One series per node with its `Healthy/Degraded/Unhealthy/Unknown` |
+| `node_health_engine_dispatch_capacity` | Gauge | `limit=global\|per_node` | Effective queue limits; `0` = no limit |
 
-### 4.2 Готовые запросы для дашборда Grafana
+### 4.2 Ready-made queries for a Grafana dashboard
 
-**Ноды и taints**
+**Nodes and taints**
 
 ```promql
-# Ноды по состояниям здоровья
+# Nodes by health state
 count by (health) (node_health_engine_node_health)
 
-# Больные ноды прямо сейчас (список)
+# Unhealthy nodes right now (list)
 group by (node, health) (node_health_engine_node_health{health=~"Unhealthy|Degraded"})
 
-# Failing-ноды по тесту (достигнут failureThreshold)
+# Failing nodes by test (failureThreshold reached)
 count by (namespace, test) (node_health_engine_node_verdict{failing="true"})
 
-# Число taints на ноде, как его отчитал плагин taints
+# Number of taints on a node, as reported by the taints plugin
 node_health_engine_plugin_metric{plugin="taints", metric="taints"}
 
-# Разброс вердиктов одного теста по всем его нодам
+# Verdict distribution of one test across all its nodes
 count by (verdict) (node_health_engine_node_verdict{test="taints"})
 ```
 
-**Очередь**
+**Queue**
 
 ```promql
-# Глубина очереди и число запущенных
+# Queue depth and the number of started runs
 node_health_engine_check_runs_active{phase="Pending"}
 node_health_engine_check_runs_active{phase="Running"}
 
-# p95 ожидания в очереди по тесту за 5 минут
+# p95 queue wait per test over 5 minutes
 histogram_quantile(0.95, sum by (le, test) (rate(node_health_engine_check_run_queue_seconds_bucket[5m])))
 
-# p95 ожидания по всему кластеру
+# p95 wait across the whole cluster
 histogram_quantile(0.95, sum by (le) (rate(node_health_engine_check_run_queue_seconds_bucket[5m])))
 
-# Действующие лимиты диспетчера (сверить с Deployment args)
+# Effective dispatcher limits (compare with the Deployment args)
 node_health_engine_dispatch_capacity
 ```
 
-**Длительность и ошибки**
+**Duration and errors**
 
 ```promql
-# p95 длительности запуска по тесту за 5 минут
+# p95 run duration per test over 5 minutes
 histogram_quantile(0.95, sum by (le, test) (rate(node_health_engine_check_run_duration_seconds_bucket[5m])))
 
-# Частота ошибок (Error+TimedOut) по тесту
+# Error rate (Error+TimedOut) per test
 sum by (test) (rate(node_health_engine_check_runs_total{phase=~"Error|TimedOut"}[5m]))
 
-# Доля неуспешных запусков по тесту
+# Share of unsuccessful runs per test
 sum by (test) (rate(node_health_engine_check_runs_total{phase!="Succeeded"}[5m]))
   / sum by (test) (rate(node_health_engine_check_runs_total[5m]))
 
-# Частота честных Fail (CheckFailed/ExpectationViolated) — состояние нод, не движка
+# Rate of genuine Fail (CheckFailed/ExpectationViolated) - the state of the nodes, not of the engine
 sum by (test) (rate(node_health_engine_check_runs_total{phase="Failed"}[5m]))
 ```
 
-**Готовые алерты**
+**Ready-made alerts**
 
-Правила лежат в `config/prometheus/alerts.yaml` (`PrometheusRule`): `NodeHealthUnhealthy`,
+The rules live in `config/prometheus/alerts.yaml` (`PrometheusRule`): `NodeHealthUnhealthy`,
 `NodeHealthDegraded`, `NodeCheckRunHighErrorRate`, `NodeCheckQueueBacklog`,
-`NodeCheckRunSlow` (два правила: длительность запуска и ожидание в очереди) и
-`NodeHealthEngineMetricsAbsent`. Как поставить:
+`NodeCheckRunSlow` (two rules: run duration and queue wait) and
+`NodeHealthEngineMetricsAbsent`. How to install:
 
-- **Kustomize:** файл входит в компонент `config/prometheus` — раскомментируйте блоки
-  `PROMETHEUS` в `config/default/kustomization.yaml` (туда же попадает ServiceMonitor)
-  и соберите как обычно. Метку для `ruleSelector` вашего Prometheus добавьте
-  kustomize-патчем к `PrometheusRule`. Вручную: `kubectl apply -f config/prometheus/alerts.yaml`.
-- **Helm:** `--set metrics.prometheusRule.enabled=true`; метки правил —
+- **Kustomize:** the file is part of the `config/prometheus` component - uncomment the blocks
+  `PROMETHEUS` in `config/default/kustomization.yaml` (the ServiceMonitor lands there as well)
+  and build as usual. Add the label for the `ruleSelector` of your Prometheus with a
+  kustomize patch to the `PrometheusRule`. By hand: `kubectl apply -f config/prometheus/alerts.yaml`.
+- **Helm:** `--set metrics.prometheusRule.enabled=true`; the rule labels are
   `metrics.prometheusRule.labels`.
 
-Prometheus подхватывает только те `PrometheusRule`, у которых namespace и labels проходят
-его `ruleNamespaceSelector` и `ruleSelector` (для kube-prometheus-stack это обычно
+Prometheus picks up only those `PrometheusRule`s whose namespace and labels pass its
+`ruleNamespaceSelector` and `ruleSelector` (for kube-prometheus-stack this is usually
 `release: kube-prometheus-stack`):
 
 ```sh
@@ -403,87 +403,87 @@ helm upgrade --install node-health-engine ./charts/node-health-engine \
   --set-json 'metrics.prometheusRule.labels={"release":"kube-prometheus-stack"}'
 ```
 
-Проверка: `kubectl get prometheusrule -n node-health-engine-system` и в интерфейсе
-Prometheus — Status → Rules, группы `node-health-engine.*`.
+Check: `kubectl get prometheusrule -n node-health-engine-system` and in the Prometheus
+UI - Status -> Rules, the `node-health-engine.*` groups.
 
 ---
 
-## 5. Аварийное снятие taint/label действий движка
+## 5. Emergency removal of the engine's taint and label actions
 
-### 5.1 Как движок управляет префиксом `nodehealth.io/`
+### 5.1 How the engine manages the nodehealth.io/ prefix
 
-Когда нода начинает failing по тесту, чей `spec.actions` объявляет taint/label,
-движок ставит их на ноду; при восстановлении (`successThreshold`) — снимает.
-Правила:
+When a node starts failing a test whose `spec.actions` declares a taint/label,
+the engine puts it on the node; on recovery (`successThreshold`) - removes it.
+The rules:
 
-- Движок владеет **только ключами с префиксом `nodehealth.io/`** (ключи taint и
-  label обязаны матчить `^nodehealth\.io/...`). Чужие taints/labels (например
-  `node.kubernetes.io/unreachable` или ваши собственные) он никогда не трогает.
-- При каждом пересчёте NodeHealth движок формирует план: все `nodehealth.io/*`
-  taints/labels на ноде **полностью заменяются** планом текущих failing-тестов,
-  всё остальное сохраняется как есть. Поэтому разовое ручное
-  `kubectl taint node ...-` не помогает: ключ будет восстановлен на ближайшем
-  reconcile, пока тест failing и объявляет taint.
-- Taint: `value` по умолчанию `<namespace>.<NodeTest>` (укорачивается до 63
-  символов), `effect` по умолчанию `NoSchedule`. Label: `value` по умолчанию
-  `failing`. Одинаковые taints разных тестов схлопываются в один.
-- Планирование запусков и действия — независимые вещи: suspend останавливает
-  только расписание, **taint от уже failing-теста остаётся на ноде**.
+- The engine owns **only the keys with the `nodehealth.io/` prefix** (taint and
+  label keys must match `^nodehealth\.io/...`). It never touches foreign taints/labels (for example
+  `node.kubernetes.io/unreachable` or your own).
+- On every NodeHealth recompute the engine builds a plan: all `nodehealth.io/*`
+  taints/labels on the node are **replaced completely** by the plan of the current failing tests,
+  everything else is kept as is. That is why a one-off manual
+  `kubectl taint node ...-` does not help: the key is restored on the next
+  reconcile while the test is failing and declares a taint.
+- Taint: `value` defaults to `<namespace>.<NodeTest>` (shortened to 63
+  characters), `effect` defaults to `NoSchedule`. Label: `value` defaults to
+  `failing`. Identical taints of different tests collapse into one.
+- Scheduling runs and actions are independent things: suspend stops
+  only the schedule, **the taint of an already failing test stays on the node**.
 
-### 5.2 Посмотреть, что движок поставил
+### 5.2 See what the engine has put on the nodes
 
 ```sh
-# Все движковые taints/labels на нодах (jq)
+# All engine taints/labels on the nodes (jq)
 kubectl get nodes -o json | jq -r '.items[] | .metadata.name as $n |
   (.spec.taints[]? | select(.key|startswith("nodehealth.io/")) | "\($n) TAINT \(.key)=\(.value):\(.effect)"),
   (.metadata.labels | to_entries[] | select(.key|startswith("nodehealth.io/")) | "\($n) LABEL \(.key)=\(.value)")'
 
-# Кто просит: failing-тесты конкретной ноды
+# Who asks for them: the failing tests of a specific node
 kubectl get nhnode <node> -o jsonpath='{range .status.checks[?(@.failing)]}{.namespace}/{.name}{"\n"}{end}'
 ```
 
-### 5.3 Аварийное отключение действий
+### 5.3 Disable the actions in an emergency
 
-**Снять taint/label, продолжив проверки** — удалите действия из `spec.actions`:
-движок сам уберёт всё `nodehealth.io/*` с нод на ближайшем reconcile
-(рекомендуемый способ):
+**Remove the taint/label and keep the checks running** - delete the actions from `spec.actions`:
+the engine itself removes all `nodehealth.io/*` from the nodes on the next reconcile
+(the recommended way):
 
 ```sh
 kubectl patch nhtest <name> -n <ns> --type=merge -p '{"spec":{"actions":null}}'
 ```
 
-Если failing у нескольких тестов — повторить для каждого виновника из §5.2.
-Reconcile срабатывает на изменение NodeTest сразу; убедиться, что нода чиста:
+If several tests are failing - repeat for every culprit from §5.2.
+The reconcile fires on a NodeTest change immediately; make sure the node is clean:
 
 ```sh
 kubectl get node <node> -o jsonpath='{.spec.taints}' | jq
-kubectl get node <node> --show-labels | tr ',' '\n' | grep nodehealth.io || echo "чисто"
+kubectl get node <node> --show-labels | tr ',' '\n' | grep nodehealth.io || echo "clean"
 ```
 
-**Остановить планирование, действия не трогать** — suspend (§3.3): новые запуски
-прекращаются, но taint/label от текущего failing-состояния остаются, пока тест
-suspend (или пока нода не восстановится после снятия паузы).
+**Stop scheduling, leave the actions alone** - suspend (§3.3): new runs
+stop, but the taint/label of the current failing state remain while the test is
+suspended (or until the node recovers after the pause is lifted).
 
-**Полный стоп с очисткой** — остановить движок и снять taints руками:
+**Full stop with cleanup** - stop the engine and remove the taints by hand:
 
 ```sh
 kubectl -n node-health-engine-system scale deployment/node-health-engine-controller-manager --replicas=0
-# теперь движок ничего не перезапишет; снять только движковые taints:
+# now the engine will not overwrite anything; remove only the engine's taints:
 kubectl get nodes -o json | jq -r '.items[] | .metadata.name as $n |
   .spec.taints[]? | select(.key|startswith("nodehealth.io/")) |
   "kubectl taint node \($n) \(.key)=\(.value):\(.effect)-"' | bash
-# и labels при необходимости:
+# and the labels if needed:
 kubectl get nodes -o json | jq -r '.items[] | .metadata.name as $n |
   (.metadata.labels | keys[] | select(startswith("nodehealth.io/")) | "kubectl label node \($n) \(.)-")' | bash
 ```
 
-После масштабирования обратно (`--replicas=1`) пересчитать план: если
-failing-тесты со `actions` остались, движок вернёт taints. Правильная
-последовательность при инциденте: снять `spec.actions` (§5.3) → дождаться
-reconcile → убедиться, что ноды чисты → разбираться с причиной failing.
+After scaling back (`--replicas=1`) the plan is recomputed: if failing
+tests with `actions` remain, the engine brings the taints back. The right
+sequence during an incident: remove `spec.actions` (§5.3) -> wait for the
+reconcile -> make sure the nodes are clean -> deal with the cause of the failing.
 
-**Восстановление после инцидента** — вернуть действия с мягким порогом, чтобы
-flaky-запуск не тэйнтил ноду:
+**Recovery after an incident** - bring the actions back with a soft threshold so that a
+flaky run does not taint the node:
 
 ```yaml
 spec:
@@ -493,6 +493,6 @@ spec:
     taint:
       key: nodehealth.io/unhealthy
       effect: NoSchedule
-  failureThreshold: 3   # 3 падения подряд, прежде чем подействует taint
+  failureThreshold: 3   # 3 failures in a row before the taint takes effect
   successThreshold: 2
 ```

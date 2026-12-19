@@ -40,37 +40,37 @@ Documentation: [Architecture](docs/architecture.md) | [Plugin contract](docs/plu
 2. **`NodeTest`** binds the plugin to nodes (`nodeSelector`, `excludeNodes`, `includeControlPlane`) and sets the schedule, the `params` parameters, the expectations on metrics `expect`, thresholds and actions.
 3. In every cron slot the engine creates one **`CheckRun`** per target node. The `CheckRun` joins the queue and waits for a free slot, and the plugin Pod appears on the node.
 4. The plugin receives its input through the environment variable `NHE_INPUT`, prints a JSON result to stdout and exits. The engine evaluates the run (`Succeeded` / `Failed` / `Error` / `TimedOut`) and records the verdict in the node's history.
-5. By the streak of consecutive failures and successes the node becomes `failing` or recovers; the engine adds or removes the label/taint you defined and aggregates everything into **`NodeHealth`**.
+5. Depending on the streak of consecutive failures and successes, the node becomes `failing` or recovers; the engine adds or removes the label/taint you defined and aggregates everything into **`NodeHealth`**.
 
 The state of a node is not process memory but a function of the retained history of `CheckRun`s, so it survives an engine restart. Details are in [docs/architecture.md](docs/architecture.md).
 
-## Как это работает
+## How it works
 
 ```text
-+----------------------------+   +-----------------------------+
-| Plugin  (nhplug)           |   | NodeTest  (nhtest)          |
-|                            |   |                             |
-| как запускать:             |   | что, где и когда:           |
-| образ, ресурсы,            |   | плагин + ноды + cron        |
-| команда, RBAC Pod'a        |   | + expect + пороги + actions |
-+----------------------------+   +-----------------------------+
-               |                                |
-               +--------------------------------+
++----------------------------+   +---------------------------------+
+| Plugin  (nhplug)           |   | NodeTest  (nhtest)              |
+|                            |   |                                 |
+| how to run:                |   | what, where and when:           |
+| image, resources,          |   | plugin + nodes + cron           |
+| command, Pod RBAC          |   | + expect + thresholds + actions |
++----------------------------+   +---------------------------------+
+               |                                  |
+               +----------------------------------+
                                 |
                                 v
 +--------------------------------------------------------------+
 | NodeTestReconciler                   controller "nodetest"   |
 |                                                              |
-| - целевые ноды: nodeSelector, excludeNodes,                  |
+| - target nodes: nodeSelector, excludeNodes,                  |
 |   includeControlPlane                                        |
-| - cron: слот, catch-up после простоя, suspend,               |
+| - cron: slot, catch-up after downtime, suspend,              |
 |   concurrencyPolicy                                          |
-| - аннотация nodehealth.io/trigger -> запуск                  |
-|   на всех целевых нодах                                      |
-| - статус нод из истории CheckRun + GC (historyLimit)         |
+| - annotation nodehealth.io/trigger -> run                    |
+|   on all target nodes                                        |
+| - node status from the CheckRun history + GC (historyLimit)  |
 +--------------------------------------------------------------+
                                 |
-                                | 1 CheckRun на ноду за слот
+                                | 1 CheckRun per node per slot
                                 v
 +--------------------------------------------------------------+
 | CheckRun  (nhrun)                     phase = Pending        |
@@ -80,24 +80,24 @@ The state of a node is not process memory but a function of the retained history
 +--------------------------------------------------------------+
 | CheckRunReconciler                   controller "checkrun"   |
 |                                                              |
-| Очередь + диспетчер:                                         |
-| - порядок: priority (выше = раньше), затем FIFO              |
-| - лимиты: --max-concurrent-runs,                             |
+| Queue + dispatcher:                                          |
+| - order: priority (higher = earlier), then FIFO              |
+| - limits: --max-concurrent-runs,                             |
 |   --max-concurrent-per-node, maxConcurrentRuns               |
-| - Pending -> Running; далее исполнитель следит за Pod'ом     |
+| - Pending -> Running; then the executor watches the Pod      |
 +--------------------------------------------------------------+
                                 |
-                                | создаёт Pod nhe-<uid> на целевой ноде
+                                | creates Pod nhe-<uid> on the target node
                                 v
 +--------------------------------------------------------------+
-| Целевая нода: Pod плагина, контейнер "plugin"                |
+| Target node: plugin Pod, container "plugin"                  |
 |                                                              |
 | NHE_INPUT={"apiVersion":..., "node":..., "run":..., ...}     |
-|   -> stdout: одна JSON-строка {"status":"Pass|Fail", ...}    |
+|   -> stdout: one JSON line {"status":"Pass|Fail", ...}       |
 |   -> exit code 0                                             |
 +--------------------------------------------------------------+
                                 |
-                                | логи Pod'а -> Judge(): exit code, Result, expect
+                                | Pod logs -> Judge(): exit code, Result, expect
                                 v
 +--------------------------------------------------------------+
 | CheckRun.status:  Succeeded | Failed | Error | TimedOut      |
@@ -105,10 +105,10 @@ The state of a node is not process memory but a function of the retained history
 | reason, message, result, expectations, exitCode, log         |
 +--------------------------------------------------------------+
                                 |
-                                | повтор завершённых запусков ноды (старые -> новые)
+                                | replay of the node's finished runs (old -> new)
                                 v
 +--------------------------------------------------------------+
-| NodeTest.status.nodes[]    verdict, failing, серии, summary  |
+| NodeTest.status.nodes[]   verdict, failing, streaks, summary |
 | NodeTest.status.summary    total / pass / fail / error       |
 |                            / unknown / failing               |
 +--------------------------------------------------------------+
@@ -117,56 +117,56 @@ The state of a node is not process memory but a function of the retained history
 +--------------------------------------------------------------+
 | NodeHealthReconciler                 controller "nodehealth" |
 |                                                              |
-| все NodeTest, нацеленные на ноду, + kubelet ->               |
+| all NodeTests targeting the node, + kubelet ->               |
 | Healthy | Degraded | Unhealthy | Unknown                     |
 +--------------------------------------------------------------+
                |                                |
                +--------------------------------+
                v                                v
 | NodeHealth  (nhnode)       |   | Node: labels / taints       |
-| cluster, по одной          |   | только под префиксом        |
-| на ноду, имя = имя ноды    |   | nodehealth.io/              |
+| cluster, one per node,     |   | only under the prefix       |
+| name = node name           |   | nodehealth.io/              |
 +----------------------------+   +-----------------------------+
 ```
 
-## Ключевые возможности
+## Key features
 
-- **Четыре CRD** — `Plugin` / `nhplug`, `NodeTest` / `nhtest`, `CheckRun` / `nhrun`, `NodeHealth` / `nhnode`: shortNames, категория `nodehealth`, `additionalPrinterColumns`, OpenAPI-валидация (enum, диапазоны, паттерны) и CEL-правила (`CheckRun.spec` неизменяем; элементы `excludeNodes` не пустые).
-- **Динамическая регистрация и горячее обновление плагинов.** `Plugin` — обычный CR: создать, поменять образ или команду — и уже следующий диспетчеризованный `CheckRun` пойдёт по-новому, без рестарта контроллера. Смена образа сопровождается Event'ом `PluginUpdated`.
-- **Полиглотный контракт.** Плагину нужен только контейнер: вход — `NHE_INPUT`, выход — одна JSON-строка в stdout, `exit 0`. Go SDK в `pkg/sdk` снимает бойлерплейт; shell-пример на `busybox` — в `config/samples/plugin-uptime.yaml`.
-- **Приоритетная очередь.** `Pending → Running` под тремя лимитами: глобальный `--max-concurrent-runs` (по умолчанию 20), per-node `--max-concurrent-per-node` (по умолчанию 2), per-test `maxConcurrentRuns` (по умолчанию без лимита). `priority` (-100..100): выше — раньше; при равных — FIFO по времени создания.
-- **Cron-планировщик** на `robfig/cron/v3`: 5 полей, дескрипторы (`@hourly`, `@every 1m`), префикс `CRON_TZ=...`. Бисекционный catch-up: после простоя выполняется один запуск на самый свежий пропущенный слот. `startingDeadlineSeconds`, `concurrencyPolicy` (`Forbid` / `Replace` / `Allow`), `suspend`, ручной запуск через `CheckRun` и аннотацию `nodehealth.io/trigger`.
-- **Ожидания и гистерезис.** `expect` сравнивает метрики результата с порогами (`Eq` / `Ne` / `Gt` / `Ge` / `Lt` / `Le`); `failureThreshold` / `successThreshold` задают, сколько сбоев или успехов подряд нужно, чтобы нода считалась `failing` или восстановилась; `historyLimit` ограничивает хранимую историю.
-- **Автоматические действия.** `actions.taint` и `actions.label` (ключи строго под `nodehealth.io/`) ставятся, когда нода стала `failing`, и снимаются при восстановлении; переходы сопровождаются Events.
-- **Агрегация `NodeHealth`.** По одному кластерному объекту на ноду: `Healthy` / `Degraded` / `Unhealthy` / `Unknown`, причина, счётчики по тестам, состояние kubelet (`ready`, `unschedulable`, число taint'ов, нестандартные conditions).
-- **Наблюдаемость.** 8 метрик `node_health_engine_*`, ServiceMonitor, pprof, структурированные логи.
+- **Four CRDs** - `Plugin` / `nhplug`, `NodeTest` / `nhtest`, `CheckRun` / `nhrun`, `NodeHealth` / `nhnode`: shortNames, the `nodehealth` category, `additionalPrinterColumns`, OpenAPI validation (enum, ranges, patterns) and CEL rules (`CheckRun.spec` is immutable; `excludeNodes` items are not empty).
+- **Dynamic registration and hot update of plugins.** `Plugin` is an ordinary CR: create it, change the image or the command, and the very next dispatched `CheckRun` already runs the new way, without a controller restart. An image change is accompanied by the `PluginUpdated` event.
+- **Polyglot contract.** A plugin needs only a container: the input is `NHE_INPUT`, the output is one JSON line on stdout, `exit 0`. The Go SDK in `pkg/sdk` removes the boilerplate; a shell example on `busybox` is in `config/samples/plugin-uptime.yaml`.
+- **Priority queue.** `Pending → Running` under three limits: the global `--max-concurrent-runs` (default 20), per-node `--max-concurrent-per-node` (default 2), per-test `maxConcurrentRuns` (unlimited by default). `priority` (-100..100): higher goes first; on a tie, FIFO by creation time.
+- **Cron scheduler** on `robfig/cron/v3`: 5 fields, descriptors (`@hourly`, `@every 1m`), the `CRON_TZ=...` prefix. Catch-up by bisection: after downtime one run is made for the most recent missed slot. `startingDeadlineSeconds`, `concurrencyPolicy` (`Forbid` / `Replace` / `Allow`), `suspend`, a manual run through a `CheckRun` and the `nodehealth.io/trigger` annotation.
+- **Expectations and hysteresis.** `expect` compares the result metrics with thresholds (`Eq` / `Ne` / `Gt` / `Ge` / `Lt` / `Le`); `failureThreshold` / `successThreshold` set how many failures or successes in a row it takes for the node to count as `failing` or to recover; `historyLimit` bounds the retained history.
+- **Automatic actions.** `actions.taint` and `actions.label` (keys strictly under `nodehealth.io/`) are added when the node becomes `failing` and removed on recovery; the transitions are accompanied by events.
+- **`NodeHealth` aggregation.** One cluster-scoped object per node: `Healthy` / `Degraded` / `Unhealthy` / `Unknown`, the reason, per-test counters, the kubelet state (`ready`, `unschedulable`, the number of taints, non-standard conditions).
+- **Observability.** 8 `node_health_engine_*` metrics, ServiceMonitor, pprof, structured logs.
 
-## Быстрый старт
+## Quick start
 
-### Требования
+### Requirements
 
 - Docker, [kind](https://kind.sigs.k8s.io/), `kubectl`.
-- Go 1.26+ (версия языка в `go.mod` — `1.26.0`).
-- Kubernetes 1.25+: CRD используют CEL-валидацию (`x-kubernetes-validations`).
-- Helm 3 — только для варианта C (chart имеет `apiVersion: v2`).
+- Go 1.26+ (the language version in `go.mod` is `1.26.0`).
+- Kubernetes 1.25+: the CRDs use CEL validation (`x-kubernetes-validations`).
+- Helm 3 - only for option C (the chart has `apiVersion: v2`).
 
-Дальше предполагается kind-кластер `nhe` (1 control-plane и 2 worker'а из `hack/kind/cluster.yaml`; ноды `nhe-control-plane`, `nhe-worker`, `nhe-worker2`). Варианты B и C с небольшими правками подходят и для любого другого кластера — см. [Другой кластер](#другой-кластер-не-kind).
+What follows assumes the kind cluster `nhe` (1 control-plane and 2 workers from `hack/kind/cluster.yaml`; the nodes `nhe-control-plane`, `nhe-worker`, `nhe-worker2`). With minor adjustments options B and C also work for any other cluster - see [Another cluster](#another-cluster-not-kind).
 
-### Вариант A — всё одним `make e2e`
+### Option A: everything with make e2e
 
 ```sh
 make e2e
 ```
 
-Это `kind-up` → `kind-load` → `test-integration`:
+This is `kind-up` → `kind-load` → `test-integration`:
 
-1. `kind-up` создаёт kind-кластер `nhe`, если его ещё нет.
-2. `kind-load` собирает `bin/manager` и `bin/plugin-taints`, образы `nodehealth-engine/manager:dev` и `nodehealth-engine/plugin-taints:dev` и загружает их в ноды kind (`hack/kind-load.sh`).
-3. `hack/e2e.sh` пересобирает образы, добавляет `busybox:1.36`, выполняет `make install` и `make deploy`, перезапускает Deployment (чтобы mutable-тег `:dev` подтянул свежий образ), ждёт rollout в `node-health-engine-system` и запускает интеграционные тесты: `go test -tags=integration -v -count=1 -timeout=10m ./test/integration/...` в namespace `nhe-it`.
+1. `kind-up` creates the kind cluster `nhe` if it does not exist yet.
+2. `kind-load` builds `bin/manager` and `bin/plugin-taints`, the images `nodehealth-engine/manager:dev` and `nodehealth-engine/plugin-taints:dev`, and loads them into the kind nodes (`hack/kind-load.sh`).
+3. `hack/e2e.sh` rebuilds the images, adds `busybox:1.36`, runs `make install` and `make deploy`, restarts the Deployment (so that the mutable `:dev` tag picks up the fresh image), waits for the rollout in `node-health-engine-system` and starts the integration tests: `go test -tags=integration -v -count=1 -timeout=10m ./test/integration/...` in the namespace `nhe-it`.
 
-Имена образов и кластера переопределяются переменными `IMG`, `PLUGIN_TAINTS_IMG`, `BUSYBOX_IMG`, `KIND_CLUSTER`; `SKIP_BUILD=true` отключает сборку и деплой в `hack/e2e.sh` (только тесты против уже развёрнутого движка). При падении тестов `hack/e2e.sh` печатает диагностику: логи менеджера, Pod'ы, `NodeTest`'ы, `CheckRun`'ы, `NodeHealth` и Events.
+The image and cluster names are overridden with the variables `IMG`, `PLUGIN_TAINTS_IMG`, `BUSYBOX_IMG`, `KIND_CLUSTER`; `SKIP_BUILD=true` turns off the build and the deploy in `hack/e2e.sh` (tests only, against the engine that is already deployed). When the tests fail, `hack/e2e.sh` prints diagnostics: manager logs, Pods, `NodeTest`s, `CheckRun`s, `NodeHealth` objects and events.
 
-После `make e2e` движок развёрнут, а сэмплы — нет (тесты создают и удаляют свои объекты в `nhe-it`). Подключите сэмплы и смотрите результат:
+After `make e2e` the engine is deployed but the samples are not (the tests create and delete their own objects in `nhe-it`). Apply the samples and look at the result:
 
 ```sh
 kubectl apply -k config/samples
@@ -174,7 +174,7 @@ kubectl get nhtest -n node-health
 kubectl get nhnode
 ```
 
-### Вариант B — Kustomize
+### Option B: Kustomize
 
 ```sh
 make kind-up kind-load deploy
@@ -182,68 +182,70 @@ kubectl -n node-health-engine-system rollout status deploy/node-health-engine-co
 kubectl apply -k config/samples
 ```
 
-`make deploy` применяет `config/default`: CRD, RBAC, ServiceAccount, Deployment `node-health-engine-controller-manager` в namespace `node-health-engine-system`, Service для метрик. Образ по умолчанию — `nodehealth-engine/manager:dev` (`IMG` в `Makefile`), очередь — `--max-concurrent-runs=20 --max-concurrent-per-node=2`, leader election включена (`--leader-elect`).
+`make deploy` applies `config/default`: CRDs, RBAC, ServiceAccount, the Deployment `node-health-engine-controller-manager` in the namespace `node-health-engine-system`, a Service for the metrics. The default image is `nodehealth-engine/manager:dev` (`IMG` in `Makefile`), the queue is `--max-concurrent-runs=20 --max-concurrent-per-node=2`, leader election is on (`--leader-elect`).
 
-`config/samples` создаёт в namespace `node-health` два `Plugin` (`taints` на Go и `uptime` на `busybox:1.36`), RBAC для `taints` и по `NodeTest` на каждый.
+`config/samples` creates two `Plugin`s in the namespace `node-health` (`taints` in Go and `uptime` on `busybox:1.36`), RBAC for `taints`, and one `NodeTest` for each.
 
-### Вариант C — Helm
+### Option C: Helm
 
 ```sh
-make kind-up kind-load                     # chart не собирает образы: загрузите их в kind заранее
-kubectl create namespace node-health       # namespace сэмплов (Plugin и NodeTest)
+make kind-up kind-load                     # the chart does not build images: load them into kind beforehand
+kubectl create namespace node-health       # namespace of the samples (Plugin and NodeTest)
 helm install node-health-engine ./charts/node-health-engine \
   --namespace node-health-engine-system --create-namespace
 kubectl -n node-health-engine-system rollout status deploy/node-health-engine
 kubectl apply -k config/samples
 ```
 
-Chart ставит CRD из `charts/node-health-engine/crds/`, RBAC, Deployment и Service для метрик; опционально — `ServiceMonitor`, `PrometheusRule` с алертами (`metrics.prometheusRule.enabled`) и RBAC для плагина `taints`. Имя релиза `node-health-engine` совпадает с именем chart'а, поэтому ресурсы называются `node-health-engine`, `node-health-engine-metrics-service`, `node-health-engine-metrics-reader` и т.д. При другом имени релиза к нему добавляется `-node-health-engine` (пример: `nhe` → `nhe-node-health-engine`).
+The chart installs the CRDs from `charts/node-health-engine/crds/`, RBAC, the Deployment and a Service for the metrics; optionally a `ServiceMonitor`, a `PrometheusRule` with alerts (`metrics.prometheusRule.enabled`) and RBAC for the `taints` plugin. The release name `node-health-engine` is the same as the chart name, so the resources are called `node-health-engine`, `node-health-engine-metrics-service`, `node-health-engine-metrics-reader` and so on. With a different release name, `-node-health-engine` is appended to it (example: `nhe` → `nhe-node-health-engine`).
 
-Полезные значения (`helm install ... --set key=value`):
+Useful values (`helm install ... --set key=value`):
 
-| Ключ | По умолчанию | Что задаёт |
+| Key | Default | What it sets |
 |---|---|---|
-| `image.repository`, `image.tag` | `nodehealth-engine/manager`, `dev` | Образ менеджера |
-| `replicaCount` | `1` | Реплики; больше одной имеет смысл только с `leaderElection.enabled` (он включён по умолчанию) |
+| `image.repository`, `image.tag` | `nodehealth-engine/manager`, `dev` | Manager image |
+| `replicaCount` | `1` | Replicas; more than one makes sense only with `leaderElection.enabled` (it is on by default) |
 | `queue.maxConcurrentRuns` | `20` | `--max-concurrent-runs` |
 | `queue.maxConcurrentPerNode` | `2` | `--max-concurrent-per-node` |
 | `queue.podStartTimeout` | `30s` | `--pod-start-timeout` (Go duration: `30s`, `2m`) |
 | `queue.keepFailedPods` | `false` | `--keep-failed-pods` |
 | `concurrency.nodetest`, `concurrency.checkrun`, `concurrency.nodehealth` | `4`, `8`, `4` | `--nodetest-concurrency`, `--checkrun-concurrency`, `--nodehealth-concurrency` |
-| `metrics.enabled`, `metrics.secure`, `metrics.port` | `true`, `true`, `8443` | Эндпоинт метрик: HTTPS с authn/authz или открытый HTTP |
-| `metrics.serviceMonitor.enabled` | `false` | `ServiceMonitor` для Prometheus Operator (нужен CRD `monitoring.coreos.com`) |
-| `metrics.serviceMonitor.labels` | `{}` | Метки, по которым Prometheus выбирает `ServiceMonitor` |
-| `pprof.enabled`, `pprof.port` | `false`, `6060` | pprof на каждой реплике |
-| `taintsPlugin.enabled` | `false` | ServiceAccount `plugin-taints`, ClusterRole с `get` на `nodes` и binding (namespace из `taintsPlugin.namespace`, по умолчанию `node-health`) |
-| `extraArgs` | `[]` | Дополнительные флаги менеджера; флаг, заданный дважды, берётся из последнего вхождения |
+| `metrics.enabled`, `metrics.secure`, `metrics.port` | `true`, `true`, `8443` | Metrics endpoint: HTTPS with authn/authz or plain HTTP |
+| `metrics.serviceMonitor.enabled` | `false` | `ServiceMonitor` for Prometheus Operator (needs the `monitoring.coreos.com` CRD) |
+| `metrics.serviceMonitor.labels` | `{}` | Labels by which Prometheus selects the `ServiceMonitor` |
+| `metrics.prometheusRule.enabled`, `metrics.prometheusRule.labels` | `false`, `{}` | `PrometheusRule` with the alerting rules of the engine (needs the `monitoring.coreos.com` CRD), and the labels by which Prometheus selects rules |
+| `tolerations` | 3 entries | The manager stays on a node that goes NotReady for the usual 300 s, and tolerates every other `NoExecute` taint, so that its own taint actions cannot evict it |
+| `pprof.enabled`, `pprof.port` | `false`, `6060` | pprof on every replica |
+| `taintsPlugin.enabled` | `false` | ServiceAccount `plugin-taints`, a ClusterRole with `get` on `nodes` and a binding (the namespace comes from `taintsPlugin.namespace`, `node-health` by default) |
+| `extraArgs` | `[]` | Extra manager flags; a flag set twice takes its value from the last occurrence |
 
-Полный список — в `charts/node-health-engine/values.yaml`.
+The full list is in `charts/node-health-engine/values.yaml`.
 
-### Смотрим результат
+### Looking at the result
 
 ```sh
 kubectl get nhplug -n node-health                              # Display, Image, Tests, Ready
 kubectl get nhtest -n node-health                              # Schedule, Plugin, Nodes, Pass, Fail, Error, Active, Ready
 kubectl get nhrun -n node-health --sort-by=.metadata.creationTimestamp
-kubectl get nhrun -n node-health <имя> -o yaml                 # result, expectations, reason, log
+kubectl get nhrun -n node-health <name> -o yaml                # result, expectations, reason, log
 kubectl get nhnode                                             # Health, Ready, Pass, Fail, Error, Tests
 kubectl get nhnode -o wide                                     # + Taints, Reason
 ```
 
-Чего ждать от сэмплов:
+What to expect from the samples:
 
-- `taints` (`*/5 * * * *`) — на worker'ах kind нет taint'ов, taint control-plane исключён через `params.ignoreKeys`, так что `taints = 0` и запуск `Succeeded`.
-- `uptime` (`@every 1m`) ждёт `uptime_seconds > 3600`: в только что созданном кластере запуск будет `Failed` с причиной `ExpectationViolated`, пока нода не проработает час.
+- `taints` (`*/5 * * * *`) - the kind workers have no taints and the control-plane taint is excluded through `params.ignoreKeys`, so `taints = 0` and the run is `Succeeded`.
+- `uptime` (`@every 1m`) waits for `uptime_seconds > 3600`: in a freshly created cluster the run is `Failed` with the reason `ExpectationViolated` until the node has been up for an hour.
 
-### Мини-сценарий — сбой, label, восстановление
+### Mini-scenario: failure, label, recovery
 
-Сэмпл `taints` имеет `failureThreshold: 2` и ставит label `nodehealth.io/unhealthy=taints`. Ручные `CheckRun` попадают в историю ноды наравне с плановыми, поэтому сценарий не нужно подгонять под расписание:
+The `taints` sample has `failureThreshold: 2` and adds the label `nodehealth.io/unhealthy=taints`. Manual `CheckRun`s go into the node history on equal terms with scheduled runs, so the scenario does not need to be fitted to the schedule:
 
 ```sh
-# 1. «Чужой» taint на worker'е
+# 1. A "foreign" taint on the worker
 kubectl taint node nhe-worker example.com/demo=yes:NoSchedule
 
-# 2. Два ручных запуска теста taints на этой ноде: два Failed подряд — нода становится failing
+# 2. Two manual runs of the taints test on this node: two Failed in a row - the node becomes failing
 kubectl apply -n node-health -f - <<'EOF'
 apiVersion: nodehealth.io/v1alpha1
 kind: CheckRun
@@ -267,7 +269,7 @@ kubectl get node nhe-worker --show-labels | tr ',' '\n' | grep nodehealth.io
 #   nodehealth.io/unhealthy=taints
 kubectl get nhnode nhe-worker
 
-# 3. Убираем taint и запускаем ещё раз: один Succeeded снимает label (successThreshold: 1)
+# 3. Remove the taint and run again: one Succeeded removes the label (successThreshold: 1)
 kubectl taint node nhe-worker example.com/demo:NoSchedule-
 kubectl apply -n node-health -f - <<'EOF'
 apiVersion: nodehealth.io/v1alpha1
@@ -282,23 +284,23 @@ kubectl wait --for=jsonpath='{.status.phase}'=Succeeded nhrun/demo-ok-1 -n node-
 kubectl get nhnode nhe-worker
 ```
 
-Имена ручных запусков уникальны, а `spec` неизменяем: чтобы повторить, создайте новый `CheckRun` с другим именем.
+Manual run names are unique and `spec` is immutable: to repeat, create a new `CheckRun` with a different name.
 
-### Готовые примеры
+### Ready-made examples
 
-В `examples/` лежат самодостаточные манифесты (каждый сам создаёт namespace `node-health`): `kubectl apply -f examples/<файл>.yaml`.
+`examples/` contains self-contained manifests (each creates the namespace `node-health` on its own): `kubectl apply -f examples/<file>.yaml`.
 
-| Файл | Что показывает |
+| File | What it shows |
 |---|---|
-| `examples/manual-probe.yaml` | Ручной `CheckRun` на одну ноду и аннотация-триггер на все целевые ноды |
-| `examples/taint-recovery-actions.yaml` | Пороги 3/2, `actions.taint` + `actions.label` с откатом при восстановлении; собственный taint исключён через `ignoreKeys` |
-| `examples/priority-queue.yaml` | `priority`, `maxConcurrentRuns`, `concurrencyPolicy: Forbid` и `Replace` |
-| `examples/shell-custom-plugin.yaml` | Плагин на shell в `busybox` со своим `securityContext` и ресурсами; один плагин — две политики проверки |
-| `examples/multi-schedule-timezones.yaml` | `CRON_TZ=`, `@every`, `@hourly`, `startingDeadlineSeconds`, `historyLimit`, выбор нод |
+| `examples/manual-probe.yaml` | A manual `CheckRun` on one node and the trigger annotation on all target nodes |
+| `examples/taint-recovery-actions.yaml` | Thresholds 3/2, `actions.taint` + `actions.label` rolled back on recovery; the test's own taint is excluded through `ignoreKeys` |
+| `examples/priority-queue.yaml` | `priority`, `maxConcurrentRuns`, `concurrencyPolicy: Forbid` and `Replace` |
+| `examples/shell-custom-plugin.yaml` | A shell plugin in `busybox` with its own `securityContext` and resources; one plugin, two check policies |
+| `examples/multi-schedule-timezones.yaml` | `CRON_TZ=`, `@every`, `@hourly`, `startingDeadlineSeconds`, `historyLimit`, node selection |
 
-Примеры частично пересекаются именами с `config/samples` (например, `Plugin`/`NodeTest` `taints` и `Plugin` `uptime` в том же namespace): применяйте либо сэмплы, либо примеры, либо переименуйте объекты.
+The examples partly overlap in names with `config/samples` (for example, the `Plugin`/`NodeTest` `taints` and the `Plugin` `uptime` in the same namespace): apply either the samples or the examples, or rename the objects.
 
-### Другой кластер (не kind)
+### Another cluster (not kind)
 
 ```sh
 make docker-build docker-push IMG=<registry>/node-health-engine:<tag>
@@ -306,9 +308,9 @@ make docker-build-plugins && docker push nodehealth-engine/plugin-taints:dev
 make deploy IMG=<registry>/node-health-engine:<tag>
 ```
 
-В `config/samples/plugin-taints.yaml` укажите свой образ плагина (или `PLUGIN_TAINTS_IMG` при сборке), затем `kubectl apply -k config/samples`. Для установки одним файлом: `make build-installer IMG=...` складывает CRD и Deployment в `dist/install.yaml`.
+In `config/samples/plugin-taints.yaml` set your own plugin image (or `PLUGIN_TAINTS_IMG` at build time), then `kubectl apply -k config/samples`. For a single-file installation: `make build-installer IMG=...` puts the CRDs and the Deployment into `dist/install.yaml`.
 
-### Удаление
+### Uninstall
 
 ```sh
 kubectl delete -k config/samples
@@ -316,41 +318,41 @@ kubectl delete -k config/samples
 helm uninstall node-health-engine --namespace node-health-engine-system
 # Kustomize:
 make undeploy && make uninstall
-make kind-down        # удалить kind-кластер целиком
+make kind-down        # delete the kind cluster entirely
 ```
 
-Helm не удаляет CRD — при необходимости: `kubectl delete crd plugins.nodehealth.io nodetests.nodehealth.io checkruns.nodehealth.io nodehealths.nodehealth.io`.
+Helm does not delete the CRDs - if needed: `kubectl delete crd plugins.nodehealth.io nodetests.nodehealth.io checkruns.nodehealth.io nodehealths.nodehealth.io`.
 
-**Важно:** пока движок запущен, он сам снимает свои `nodehealth.io/*` label'ы и taint'ы, как только нода перестаёт быть `failing` или удаляется `NodeTest`, объявивший действие. Без движка они останутся на нодах. Поэтому перед удалением оператора удалите `NodeTest`'ы с `spec.actions` (или очистите `spec.actions`) и убедитесь, что на нодах не осталось `nodehealth.io/*`.
+**Important:** while the engine is running, it removes its own `nodehealth.io/*` labels and taints itself as soon as the node stops being `failing` or the `NodeTest` that declared the action is deleted. Without the engine they stay on the nodes. Therefore, before uninstalling the operator, delete the `NodeTest`s with `spec.actions` (or clear `spec.actions`) and make sure no `nodehealth.io/*` is left on the nodes.
 
-## Справочник CRD
+## CRD reference
 
-Группа `nodehealth.io`, версия `v1alpha1`. У всех четырёх есть subresource `status`; поле `spec` у `CheckRun` неизменяемо (CEL).
+Group `nodehealth.io`, version `v1alpha1`. All four have the `status` subresource; the `spec` field of `CheckRun` is immutable (CEL).
 
 ### Plugin
 
-Namespaced, shortName `nhplug`. Колонки: `Display`, `Image`, `Tests`, `Ready`, `Age`.
+Namespaced, shortName `nhplug`. Columns: `Display`, `Image`, `Tests`, `Ready`, `Age`.
 
-| Поле | Тип / лимиты | По умолчанию | Описание |
+| Field | Type / limits | Default | Description |
 |---|---|---|---|
-| `spec.displayName` | string, ≤128 | — | Короткое имя. |
-| `spec.description` | string, ≤4096 | — | Что проверяет плагин. |
-| `spec.pod.image` | string, 1–512, **обязательное** | — | OCI-образ плагина. |
-| `spec.pod.command` | []string, ≤32 | entrypoint образа | Переопределяет entrypoint. |
-| `spec.pod.args` | []string, ≤64 | args образа | Переопределяет аргументы. |
-| `spec.pod.env` | []EnvVar, ≤64 | — | Дополнительные переменные окружения. Переменные `NHE_*` движок добавляет после них, так что переопределить их отсюда нельзя. |
-| `spec.pod.resources` | ResourceRequirements | requests `10m`/`16Mi`, limits `1`/`256Mi` | Дефолты подставляются, только если `requests` или `limits` не заданы. |
-| `spec.pod.securityContext` | SecurityContext | `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`, `seccompProfile: RuntimeDefault` | Применяется целиком, только если поле пустое. |
-| `spec.pod.serviceAccountName` | string, 1–253 | default ServiceAccount namespace | ServiceAccount, от имени которого работает Pod. |
-| `spec.pod.automountServiceAccountToken` | *bool | `true`, если задан `serviceAccountName`, иначе `false` | Монтировать ли токен в Pod. |
-| `spec.pod.tolerations` | []Toleration, ≤32 | `operator: Exists` (все taint'ы) | Если пусто, движок добавляет толерацию на всё — проверки добираются и до tainted-нод. |
-| `spec.pod.hostNetwork` | bool | `false` | Сеть узла. |
-| `spec.pod.priorityClassName` | string, 1–253 | — | PriorityClass Pod'а. |
-| `spec.pod.volumes`, `spec.pod.volumeMounts` | ≤32 каждый | — | Например hostPath для `/proc`. |
-| `spec.pod.imagePullSecrets` | ≤16 | — | Секреты для pull образа. |
-| `spec.outputs[]` | ≤128 | — | Декларация результатов: `name` (1–128, обязательное), `kind` (`metric` \| `detail`, по умолчанию `metric`), `unit` (≤32), `description` (≤1024). |
+| `spec.displayName` | string, ≤128 | - | Short name. |
+| `spec.description` | string, ≤4096 | - | What the plugin checks. |
+| `spec.pod.image` | string, 1-512, **required** | - | OCI image of the plugin. |
+| `spec.pod.command` | []string, ≤32 | image entrypoint | Overrides the entrypoint. |
+| `spec.pod.args` | []string, ≤64 | image args | Overrides the arguments. |
+| `spec.pod.env` | []EnvVar, ≤64 | - | Extra environment variables. The engine adds the `NHE_*` variables after them, so they cannot be overridden from here. |
+| `spec.pod.resources` | ResourceRequirements | requests `10m`/`16Mi`, limits `1`/`256Mi` | The defaults are applied only when `requests` or `limits` are not set. |
+| `spec.pod.securityContext` | SecurityContext | `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`, `seccompProfile: RuntimeDefault` | Applied as a whole, only when the field is empty. |
+| `spec.pod.serviceAccountName` | string, 1-253 | default ServiceAccount of the namespace | ServiceAccount the Pod runs as. |
+| `spec.pod.automountServiceAccountToken` | *bool | `true` if `serviceAccountName` is set, otherwise `false` | Whether to mount the token into the Pod. |
+| `spec.pod.tolerations` | []Toleration, ≤32 | `operator: Exists` (all taints) | If empty, the engine adds a toleration for everything - checks reach tainted nodes too. |
+| `spec.pod.hostNetwork` | bool | `false` | The node's network. |
+| `spec.pod.priorityClassName` | string, 1-253 | - | PriorityClass of the Pod. |
+| `spec.pod.volumes`, `spec.pod.volumeMounts` | ≤32 each | - | For example hostPath for `/proc`. |
+| `spec.pod.imagePullSecrets` | ≤16 | - | Secrets for pulling the image. |
+| `spec.outputs[]` | ≤128 | - | Declaration of outputs: `name` (1-128, required), `kind` (`metric` \| `detail`, `metric` by default), `unit` (≤32), `description` (≤1024). |
 
-`status`: `observedGeneration`, `image` (образ, который контроллер видел последним), `tests` (сколько `NodeTest` в том же namespace используют плагин), `conditions` (`Ready`, reason `Accepted`).
+`status`: `observedGeneration`, `image` (the image the controller saw last), `tests` (how many `NodeTest`s in the same namespace use the plugin), `conditions` (`Ready`, reason `Accepted`).
 
 ```yaml
 apiVersion: nodehealth.io/v1alpha1
@@ -363,8 +365,8 @@ spec:
   description: Counts the taints of a node and reports them as metrics.
   pod:
     image: nodehealth-engine/plugin-taints:dev
-    # Плагин читает Node через API: нужен ServiceAccount с RBAC
-    # (config/samples/rbac-plugin-taints.yaml) и токен для него.
+    # The plugin reads the Node through the API: it needs a ServiceAccount with RBAC
+    # (config/samples/rbac-plugin-taints.yaml) and a token for it.
     serviceAccountName: plugin-taints
     automountServiceAccountToken: true
   outputs:
@@ -382,36 +384,36 @@ spec:
 
 ### NodeTest
 
-Namespaced, shortName `nhtest`. Колонки: `Schedule`, `Plugin`, `Nodes`, `Pass`, `Fail`, `Error`, `Active`, `Ready`, `Age`.
+Namespaced, shortName `nhtest`. Columns: `Schedule`, `Plugin`, `Nodes`, `Pass`, `Fail`, `Error`, `Active`, `Ready`, `Age`.
 
-| Поле | Тип / лимиты | По умолчанию | Описание |
+| Field | Type / limits | Default | Description |
 |---|---|---|---|
-| `spec.plugin` | string, 1–253, **обязательное** | — | Имя `Plugin` в том же namespace. |
-| `spec.params` | object (произвольные ключи) | — | Параметры плагина, передаются как есть (`params` в `NHE_INPUT`). |
-| `spec.nodeSelector` | map, ≤32 ключей | — | Выбор нод по label'ам. Пусто — все ноды. |
-| `spec.excludeNodes` | []string, ≤128, 1–253 | — | Имена нод, которые тест игнорирует даже при совпадении селектора. |
-| `spec.includeControlPlane` | *bool | `true` | Запускать ли тест на control-plane нодах. |
-| `spec.schedule` | string, 1–256, **обязательное** | — | Cron: 5 полей, дескриптор или `@every`. |
-| `spec.deferFirstRun` | bool | `false` | Не запускать сразу после создания, ждать первый cron-слот. |
-| `spec.suspend` | bool | `false` | Не планировать новые запуски; активные не трогает. |
-| `spec.startingDeadlineSeconds` | *int64, 0–86400 | `0` | Сколько секунд после слота пропущенный запуск ещё может стартовать. `0` — без ограничения. |
-| `spec.concurrencyPolicy` | `Allow` \| `Forbid` \| `Replace` | `Forbid` | Что делать, если на ноде уже есть активный запуск этого теста. |
-| `spec.maxConcurrentRuns` | *int32, 0–10000 | `0` (без лимита) | Сколько запусков теста могут быть `Running` одновременно. |
-| `spec.priority` | *int32, −100..100 | `0` | Приоритет в очереди: выше — раньше. |
-| `spec.timeoutSeconds` | *int32, 1–3600 | `60` | Лимит одного запуска: Pod плагина убивается через `timeoutSeconds` после старта, а запуск, не завершившийся за `timeoutSeconds` + 15 с после диспетчеризации, получает `TimedOut`. |
-| `spec.expect[]` | ≤32 | — | `metric` (1–128, паттерн `^[a-zA-Z_][a-zA-Z0-9_.-]*$`), `op` (`Eq` \| `Ne` \| `Gt` \| `Ge` \| `Lt` \| `Le`), `value` (число). Все обязательные. |
-| `spec.failureThreshold` | *int32, 1–100 | `1` | Сколько Failed подряд нужно, чтобы нода стала `failing`. |
-| `spec.successThreshold` | *int32, 1–100 | `1` | Сколько Succeeded подряд нужно, чтобы `failing`-нода восстановилась. |
-| `spec.actions.taint` | `key` (1–63, паттерн `^nodehealth\.io/…`), `value` (1–63), `effect` (`NoSchedule` \| `NoExecute` \| `PreferNoSchedule`) | value `<namespace>.<имя NodeTest>`, effect `NoSchedule` | Taint, который ставится на `failing`-ноду. |
-| `spec.actions.label` | `key` (1–63, тот же паттерн), `value` (1–63) | value `failing` | Label, который ставится на `failing`-ноду. |
-| `spec.actions.disableEvents` | bool | `false` | Не выпускать Events `NodeCheckFailed`, `NodeRecovered`, `Triggered` этого теста. |
-| `spec.historyLimit` | *int32, 1–1000 | `10` | Сколько завершённых `CheckRun`'ов хранить на ноду; фактически удерживается `max(historyLimit, failureThreshold + successThreshold − 1)` — см. «Гистерезис». |
+| `spec.plugin` | string, 1-253, **required** | - | Name of the `Plugin` in the same namespace. |
+| `spec.params` | object (arbitrary keys) | - | Plugin parameters, passed as is (`params` in `NHE_INPUT`). |
+| `spec.nodeSelector` | map, ≤32 keys | - | Node selection by labels. Empty - all nodes. |
+| `spec.excludeNodes` | []string, ≤128, 1-253 | - | Names of the nodes that the test ignores even when the selector matches. |
+| `spec.includeControlPlane` | *bool | `true` | Whether to run the test on control-plane nodes. |
+| `spec.schedule` | string, 1-256, **required** | - | Cron: 5 fields, a descriptor or `@every`. |
+| `spec.deferFirstRun` | bool | `false` | Do not run right after creation; wait for the first cron slot. |
+| `spec.suspend` | bool | `false` | Do not schedule new runs; active ones are left alone. |
+| `spec.startingDeadlineSeconds` | *int64, 0-86400 | `0` | For how many seconds after the slot a missed run can still start. `0` - no limit. |
+| `spec.concurrencyPolicy` | `Allow` \| `Forbid` \| `Replace` | `Forbid` | What to do if the node already has an active run of this test. |
+| `spec.maxConcurrentRuns` | *int32, 0-10000 | `0` (no limit) | How many runs of the test may be `Running` at the same time. |
+| `spec.priority` | *int32, -100..100 | `0` | Priority in the queue: higher goes first. |
+| `spec.timeoutSeconds` | *int32, 1-3600 | `60` | Limit of one run: the plugin Pod is killed `timeoutSeconds` after start, and a run that has not finished within `timeoutSeconds` + 15 s after dispatch gets `TimedOut`. |
+| `spec.expect[]` | ≤32 | - | `metric` (1-128, pattern `^[a-zA-Z_][a-zA-Z0-9_.-]*$`), `op` (`Eq` \| `Ne` \| `Gt` \| `Ge` \| `Lt` \| `Le`), `value` (a number). All required. |
+| `spec.failureThreshold` | *int32, 1-100 | `1` | How many Failed in a row it takes for the node to become `failing`. |
+| `spec.successThreshold` | *int32, 1-100 | `1` | How many Succeeded in a row it takes for a `failing` node to recover. |
+| `spec.actions.taint` | `key` (1-63, pattern `^nodehealth\.io/…`), `value` (1-63), `effect` (`NoSchedule` \| `NoExecute` \| `PreferNoSchedule`) | value `<namespace>.<NodeTest name>`, effect `NoSchedule` | Taint that is put on the `failing` node. |
+| `spec.actions.label` | `key` (1-63, the same pattern), `value` (1-63) | value `failing` | Label that is put on the `failing` node. |
+| `spec.actions.disableEvents` | bool | `false` | Do not emit the `NodeCheckFailed`, `NodeRecovered` and `Triggered` events of this test. |
+| `spec.historyLimit` | *int32, 1-1000 | `10` | How many finished `CheckRun`s to keep per node; `max(historyLimit, failureThreshold + successThreshold − 1)` is retained in fact - see "Hysteresis". |
 
-Значение `value` у taint'а и label'а должно подходить под паттерн корректного значения label'а (`^(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?$`): иначе API server отклонит объект, а если он всё же попал в кластер — движок пропустит действие, чтобы не «заморозить» обновления `NodeHealth` этой ноды.
+The `value` of a taint and of a label must match the pattern of a valid label value (`^(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?$`): otherwise the API server rejects the object, and if it did get into the cluster anyway, the engine skips the action so as not to "freeze" the `NodeHealth` updates of that node.
 
-`status`: `observedGeneration`, `active` (число `Pending` и `Running` запусков), `lastScheduleTime`, `nextScheduleTime` (пусто, пока тест приостановлен или расписание неверно), `lastTrigger`, `summary` (`total`, `pass`, `fail`, `error`, `unknown`, `failing`), `nodes[]` и `conditions`.
+`status`: `observedGeneration`, `active` (the number of `Pending` and `Running` runs), `lastScheduleTime`, `nextScheduleTime` (empty while the test is suspended or the schedule is invalid), `lastTrigger`, `summary` (`total`, `pass`, `fail`, `error`, `unknown`, `failing`), `nodes[]` and `conditions`.
 
-Каждый элемент `status.nodes[]`: `name`, `verdict` (`Pass` / `Fail` / `Error`, пусто — запусков ещё не было), `failing`, `consecutiveFailures`, `consecutiveSuccesses`, `since` (когда началась текущая серия вердикта), `lastRunTime`, `lastRun`, `reason`, `summary`, `metrics` (значения последнего запуска).
+Each element of `status.nodes[]`: `name`, `verdict` (`Pass` / `Fail` / `Error`, empty - there were no runs yet), `failing`, `consecutiveFailures`, `consecutiveSuccesses`, `since` (when the current verdict streak began), `lastRunTime`, `lastRun`, `reason`, `summary`, `metrics` (the values of the latest run).
 
 ```yaml
 apiVersion: nodehealth.io/v1alpha1
@@ -423,7 +425,7 @@ spec:
   plugin: taints
   schedule: "*/5 * * * *"
   params:
-    # taint control-plane ожидаем, не считаем
+    # the control-plane taint is expected and is not counted
     ignoreKeys:
       - node-role.kubernetes.io/control-plane
   expect:
@@ -438,7 +440,7 @@ spec:
       value: taints
 ```
 
-Пример `status` после двух сбоев подряд (`failureThreshold: 2`), значения условные:
+Example `status` after two failures in a row (`failureThreshold: 2`), the values are arbitrary:
 
 ```yaml
 status:
@@ -483,18 +485,18 @@ status:
 
 ### CheckRun
 
-Namespaced, shortName `nhrun`. Колонки: `Test`, `Node`, `Phase`, `Summary`, `Age`; в `-o wide` добавляются `Priority`, `Reason`, `Wait`, `Duration`.
+Namespaced, shortName `nhrun`. Columns: `Test`, `Node`, `Phase`, `Summary`, `Age`; `-o wide` adds `Priority`, `Reason`, `Wait`, `Duration`.
 
-| Поле | Тип | По умолчанию | Описание |
+| Field | Type | Default | Description |
 |---|---|---|---|
-| `spec.test` | string, 1–253, **обязательное** | — | Имя `NodeTest` в том же namespace. |
-| `spec.node` | string, 1–253, **обязательное** | — | Имя ноды. Не обязана быть целью `NodeTest`: ручной `CheckRun` — способ проверить любую ноду по запросу. |
-| `spec.trigger` | `Schedule` \| `Trigger` \| `Manual` | `Manual` | Как появился запуск. |
-| `spec.scheduledTime` | time | — | Cron-слот, к которому относится запуск; заполняется только у запусков по расписанию (`trigger: Schedule`). |
+| `spec.test` | string, 1-253, **required** | - | Name of the `NodeTest` in the same namespace. |
+| `spec.node` | string, 1-253, **required** | - | Name of the node. It does not have to be a target of the `NodeTest`: a manual `CheckRun` is a way to check any node on demand. |
+| `spec.trigger` | `Schedule` \| `Trigger` \| `Manual` | `Manual` | How the run came to be. |
+| `spec.scheduledTime` | time | - | Cron slot the run belongs to; filled only for scheduled runs (`trigger: Schedule`). |
 
-`spec` неизменяем (CEL-правило `self == oldSelf`).
+`spec` is immutable (CEL rule `self == oldSelf`).
 
-`status`: `phase`, `plugin`, `image`, `priority`, `startedTime`, `finishedTime`, `queueDuration`, `duration`, `attempts` (сколько Pod'ов создано; растёт после рестартов), `exitCode`, `reason`, `message`, `result` (`status`, `summary`, `metrics` — не больше 128 ключей, `details[]`), `expectations[]` (`metric`, `op`, `value`, `actual`, `satisfied`), `log` (хвост вывода, только у неуспешных).
+`status`: `phase`, `plugin`, `image`, `priority`, `startedTime`, `finishedTime`, `queueDuration`, `duration`, `attempts` (how many Pods were created; grows after restarts), `exitCode`, `reason`, `message`, `result` (`status`, `summary`, `metrics` - at most 128 keys, `details[]`), `expectations[]` (`metric`, `op`, `value`, `actual`, `satisfied`), `log` (the output log tail, only on unsuccessful runs).
 
 ```yaml
 apiVersion: nodehealth.io/v1alpha1
@@ -506,7 +508,7 @@ spec:
   node: nhe-worker
 ```
 
-Пример `status` запуска, который завершился `Failed` (плагин отчитался `Pass`, но `expect` не сошёлся):
+Example `status` of a run that ended `Failed` (the plugin reported `Pass`, but `expect` did not hold):
 
 ```yaml
 status:
@@ -547,26 +549,26 @@ status:
 
 ### NodeHealth
 
-Cluster-scoped, shortName `nhnode`. Колонки: `Health`, `Ready`, `Pass`, `Fail`, `Error`, `Tests`, `Age`; в `-o wide` добавляются `Taints`, `Reason`.
+Cluster-scoped, shortName `nhnode`. Columns: `Health`, `Ready`, `Pass`, `Fail`, `Error`, `Tests`, `Age`; `-o wide` adds `Taints`, `Reason`.
 
-`spec` пуст (зарезервировано), объект целиком пишет движок: по одному на ноду, с именем ноды, с owner reference на `Node` (уходит вместе с нодой). `NodeHealth` появляется у каждой ноды кластера, даже если ни один тест на неё не нацелен (`Unknown` / `NoTests`).
+`spec` is empty (reserved); the whole object is written by the engine: one per node, named after the node, with an owner reference to the `Node` (it goes away together with the node). A `NodeHealth` appears for every node of the cluster, even if no test targets it (`Unknown` / `NoTests`).
 
 `status`:
 
-| Поле | Описание |
+| Field | Description |
 |---|---|
 | `health` | `Healthy` \| `Degraded` \| `Unhealthy` \| `Unknown` |
-| `reason`, `message` | Причина и пояснение, например `FailingTests`, `NodeNotReady`. |
-| `kubelet` | `ready`, `unschedulable`, `taints` (число taint'ов на ноде), `conditions[]` (`Name=Status` всех conditions, которые не в норме). |
-| `tests` | Число `NodeTest`, нацеленных на ноду. |
-| `passing` | Из них тесты, у которых последний вердикт `Pass` и нода не `failing`. |
-| `errored` | Из них тесты, у которых последний вердикт `Error` и нода не `failing`. |
-| `failing` | Из них тесты, по которым нода `failing` (достигнут `failureThreshold`). Пока идёт восстановление (`failing: true`, последний запуск `Pass`), тест считается здесь, а не в `passing`. |
-| `checks[]` | По элементу на каждый нацеленный тест, по `namespace` и `name`: `namespace`, `name`, `verdict`, `failing`, `since`, `lastRunTime`, `summary`, `metrics`. |
-| `lastEvaluatedTime` | Время последнего завершённого запуска среди тестов ноды. |
-| `conditions` | Зарезервировано; движок не заполняет. |
+| `reason`, `message` | Reason and explanation, for example `FailingTests`, `NodeNotReady`. |
+| `kubelet` | `ready`, `unschedulable`, `taints` (the number of taints on the node), `conditions[]` (`Name=Status` of all the conditions that are not normal). |
+| `tests` | The number of `NodeTest`s targeting the node. |
+| `passing` | Of those, the tests whose latest verdict is `Pass` and for which the node is not `failing`. |
+| `errored` | Of those, the tests whose latest verdict is `Error` and for which the node is not `failing`. |
+| `failing` | Of those, the tests for which the node is `failing` (`failureThreshold` reached). While a recovery is in progress (`failing: true`, latest run `Pass`), the test is counted here, not in `passing`. |
+| `checks[]` | One element per targeted test, by `namespace` and `name`: `namespace`, `name`, `verdict`, `failing`, `since`, `lastRunTime`, `summary`, `metrics`. |
+| `lastEvaluatedTime` | Time of the latest finished run among the tests of the node. |
+| `conditions` | Reserved; the engine does not fill it. |
 
-Пример (значения условные):
+Example (the values are arbitrary):
 
 ```yaml
 apiVersion: nodehealth.io/v1alpha1
@@ -617,163 +619,164 @@ status:
         uptime_seconds: 9876.52
 ```
 
-Поля с нулевыми значениями (`unschedulable: false`, `errored: 0`, `failing: false`, пустые `conditions`) в объект не попадают — у них `omitempty`.
+Fields with zero values (`unschedulable: false`, `errored: 0`, `failing: false`, empty `conditions`) do not get into the object - they have `omitempty`.
 
-### Метки и аннотации
+### Labels and annotations
 
-| Ключ | Где | Значение |
+| Key | Where | Value |
 |---|---|---|
-| `nodehealth.io/managed` | `CheckRun` (созданные планировщиком), Pod плагина, `NodeHealth` | `true` |
-| `nodehealth.io/test` | `CheckRun`, Pod плагина | Имя `NodeTest` |
-| `nodehealth.io/node` | `CheckRun`, Pod плагина, `NodeHealth` | Имя ноды |
-| `nodehealth.io/plugin` | Pod плагина | Имя `Plugin` |
-| `nodehealth.io/check-run` | Pod плагина | Имя `CheckRun` |
-| `nodehealth.io/trigger` (label) | Pod плагина | `Schedule` / `Trigger` / `Manual` |
-| `app.kubernetes.io/managed-by` | Pod плагина | `node-health-engine` |
-| `nodehealth.io/trigger` (annotation) | `NodeTest` | Nonce для внеочередного запуска; новое значение ≠ `status.lastTrigger` запускает тест |
+| `nodehealth.io/managed` | `CheckRun` (those created by the scheduler), plugin Pod, `NodeHealth` | `true` |
+| `nodehealth.io/test` | `CheckRun`, plugin Pod | Name of the `NodeTest` |
+| `nodehealth.io/node` | `CheckRun`, plugin Pod, `NodeHealth` | Node name |
+| `nodehealth.io/plugin` | plugin Pod | Name of the `Plugin` |
+| `nodehealth.io/check-run` | plugin Pod | Name of the `CheckRun` |
+| `nodehealth.io/trigger` (label) | plugin Pod | `Schedule` / `Trigger` / `Manual` |
+| `app.kubernetes.io/managed-by` | plugin Pod | `node-health-engine` |
+| `nodehealth.io/trigger` (annotation) | `NodeTest` | Nonce for an ad-hoc run; a new value ≠ `status.lastTrigger` starts the test |
 
-Значение метки проверяется как значение label'а (≤63 символа, допустимые символы). У Pod плагина метка с некорректным значением не ставится вовсе, а у `CheckRun` и `NodeHealth` такая метка остаётся с пустым значением.
+The label value is validated as a label value (≤63 characters, valid characters). On the plugin Pod a label with an invalid value is not added at all, while on a `CheckRun` and a `NodeHealth` such a label stays with an empty value.
 
 ### Conditions
 
-| Объект | Condition | `True` когда | `False`, reason |
+| Object | Condition | `True` when | `False`, reason |
 |---|---|---|---|
-| `NodeTest` | `Ready` | runs are scheduled | `InvalidSchedule` (не разобралось расписание), `PluginNotFound`, `NoTargetNodes` |
-| `NodeTest` | `Expectations` | every expectation uses a declared metric | `UndeclaredMetric` (в `expect` есть метрика, которой нет в `spec.outputs` плагина; проверяется, только если плагин декларирует `outputs`) |
-| `Plugin` | `Ready` | reason `Accepted` — the plugin can be used by NodeTests | никогда не ставится в `False` |
-| `NodeHealth` | — | поле `conditions` зарезервировано, движок его не заполняет | — |
+| `NodeTest` | `Ready` | runs are scheduled | `InvalidSchedule` (the schedule did not parse), `PluginNotFound`, `NoTargetNodes` |
+| `NodeTest` | `Expectations` | every expectation uses a declared metric | `UndeclaredMetric` (`expect` names a metric that is absent from the plugin's `spec.outputs`; checked only if the plugin declares `outputs`) |
+| `Plugin` | `Ready` | reason `Accepted` - the plugin can be used by NodeTests | never set to `False` |
+| `NodeHealth` | - | the `conditions` field is reserved, the engine does not fill it | - |
 
-`Ready=False` у `NodeTest` — диагностический сигнал, а не блокировка: при `PluginNotFound` запуски всё равно создаются и падают при диспетчеризации с `PluginNotFound` (`Error`), при `NoTargetNodes` создавать нечего, при `InvalidSchedule` расписание не работает.
+`Ready=False` on a `NodeTest` is a diagnostic signal, not a lock: with `PluginNotFound` runs are still created and fail at dispatch with `PluginNotFound` (`Error`), with `NoTargetNodes` there is nothing to create, and with `InvalidSchedule` the schedule does not work.
 
 ### Events
 
-| Объект | Reason | Тип | Когда |
+| Object | Reason | Type | When |
 |---|---|---|---|
-| `CheckRun` | = `status.reason` | Warning | Любая неуспешная финальная фаза (`Failed`, `Error`, `TimedOut`); message = `status.message`. |
-| `NodeTest` | `NodeCheckFailed` | Warning | Нода стала `failing`. |
-| `NodeTest` | `NodeRecovered` | Normal | `failing`-нода перестала быть `failing`. |
-| `NodeTest` | `Triggered` | Normal | Сработала аннотация `nodehealth.io/trigger`. |
-| `NodeHealth` | `NodeHealthy` | Normal | `status.health` стал `Healthy`. |
-| `NodeHealth` | `NodeDegraded`, `NodeUnhealthy`, `NodeUnknown` | Warning | `status.health` стал соответствующим. Event выпускается только на *изменение* здоровья, не на первую оценку. |
-| `NodeHealth` | `InvalidAction` | Warning | Действие теста пропущено из-за недопустимого значения label'а/taint'а; Event повторяется на каждом reconcile, пока причина не устранена. |
-| `Plugin` | `PluginUpdated` | Normal | Сменился `spec.pod.image`; следующий `CheckRun` пойдёт с новым образом. |
+| `CheckRun` | = `status.reason` | Warning | Any unsuccessful final phase (`Failed`, `Error`, `TimedOut`); message = `status.message`. |
+| `NodeTest` | `NodeCheckFailed` | Warning | The node became `failing`. |
+| `NodeTest` | `NodeRecovered` | Normal | A `failing` node stopped being `failing`. |
+| `NodeTest` | `Triggered` | Normal | The `nodehealth.io/trigger` annotation fired. |
+| `NodeHealth` | `NodeHealthy` | Normal | `status.health` became `Healthy`. |
+| `NodeHealth` | `NodeDegraded`, `NodeUnhealthy`, `NodeUnknown` | Warning | `status.health` became the corresponding value. The event is emitted only on a health *change*, not on the first evaluation. |
+| `NodeHealth` | `InvalidAction` | Warning | A test action was skipped because of an invalid label/taint value; the event repeats on every reconcile until the cause is fixed. |
+| `Plugin` | `PluginUpdated` | Normal | `spec.pod.image` changed; the next `CheckRun` runs with the new image. |
 
-`spec.actions.disableEvents: true` у `NodeTest` подавляет `NodeCheckFailed`, `NodeRecovered` и `Triggered` этого теста. Warning на неуспешный `CheckRun` он не отключает.
+`spec.actions.disableEvents: true` on a `NodeTest` suppresses `NodeCheckFailed`, `NodeRecovered` and `Triggered` of that test. It does not turn off the Warning for an unsuccessful `CheckRun`.
 
 ### Reasons
 
-`status.reason` завершённого `CheckRun`:
+`status.reason` of a finished `CheckRun`:
 
-| Reason | Phase | Что произошло |
+| Reason | Phase | What happened |
 |---|---|---|
-| `CheckFailed` | `Failed` | Плагин сам вернул `status: Fail`. |
-| `ExpectationViolated` | `Failed` | Плагин вернул `Pass`, но не сошлось `expect`. |
-| `MetricMissing` | `Error` | В `expect` указана метрика, которой нет в результате плагина. |
-| `PluginExited` | `Error` | Контейнер завершился с ненулевым кодом (см. `status.exitCode`). |
-| `InvalidOutput` | `Error` | В выводе нет JSON-строки со `status: Pass` или `Fail`. |
-| `LogsUnavailable` | `Error` | Вывод Pod'а не удалось прочитать. |
-| `OOMKilled` | `Error` | Контейнер убит за превышение лимита памяти. |
-| `DeadlineExceeded` | `TimedOut` | Плагин не уложился в `timeoutSeconds`. |
-| `PodStuck` | `Error` | Контейнер не стартовал за `--pod-start-timeout`. |
-| `PodLost` | `Error` | Pod плагина исчез, лимит пересозданий (3 Pod'а на запуск) исчерпан. |
-| `PodFailed` | `Error` | Pod завершился неудачно, так и не запустив контейнер (например, eviction). |
-| `PodRejected` | `Error` | API server отклонил создание Pod'а (`Invalid`, `Forbidden`, `BadRequest`): Pod Security Admission, quota, неверный spec. |
-| `TestNotFound` | `Error` | `NodeTest` из `spec.test` удалён. |
-| `PluginNotFound` | `Error` | `Plugin`, на который ссылается тест, не существует. |
-| `InvalidParams` | `Error` | `spec.params` не удалось разобрать как объект. |
-| `ImagePullBackOff`, `InvalidImageName`, `ErrImageNeverPull`, `CreateContainerConfigError`, `CreateContainerError` | `Error` | Контейнер в одном из этих waiting-состояний: они сами не разрешаются, поэтому запуск падает сразу, не дожидаясь таймаута. |
+| `CheckFailed` | `Failed` | The plugin itself returned `status: Fail`. |
+| `ExpectationViolated` | `Failed` | The plugin returned `Pass`, but `expect` did not hold. |
+| `MetricMissing` | `Error` | `expect` names a metric that is absent from the plugin result. |
+| `PluginExited` | `Error` | The container exited with a non-zero code (see `status.exitCode`). |
+| `InvalidOutput` | `Error` | The output has no JSON line with `status: Pass` or `Fail`. |
+| `LogsUnavailable` | `Error` | The Pod output could not be read. |
+| `OOMKilled` | `Error` | The container was killed for exceeding the memory limit. |
+| `DeadlineExceeded` | `TimedOut` | The plugin did not fit into `timeoutSeconds`. |
+| `PodStuck` | `Error` | The container did not start within `--pod-start-timeout`. |
+| `PodLost` | `Error` | The plugin Pod disappeared; the limit of re-creations (3 Pods per run) is exhausted. |
+| `PodFailed` | `Error` | The Pod ended unsuccessfully without ever starting the container (for example, eviction). |
+| `PodRejected` | `Error` | The API server rejected the Pod creation (`Invalid`, `Forbidden`, `BadRequest`): Pod Security Admission, quota, an invalid spec. |
+| `TestNotFound` | `Error` | The `NodeTest` from `spec.test` is deleted. |
+| `PluginNotFound` | `Error` | The `Plugin` the test refers to does not exist. |
+| `InvalidParams` | `Error` | `spec.params` could not be parsed as an object. |
+| `ImagePullBackOff`, `InvalidImageName`, `ErrImageNeverPull`, `CreateContainerConfigError`, `CreateContainerError` | `Error` | The container is in one of these waiting states: they do not resolve on their own, so the run fails immediately instead of waiting for the timeout. |
 
-`TestNotFound`, `PluginNotFound` и `InvalidParams` выявляются при диспетчеризации — Pod в этих случаях вообще не создаётся. `InvalidOutput` возникает и тогда, когда плагин отдал больше 128 метрик или имя метрики длиннее 128 символов. Расшифровка причин и действия — в [docs/runbook.md](docs/runbook.md).
+`TestNotFound`, `PluginNotFound` and `InvalidParams` are detected at dispatch - in these cases no Pod is created at all. `InvalidOutput` also occurs when the plugin returned more than 128 metrics or a metric name longer than 128 characters. Longer text is cut instead of rejected: `summary` to 512 bytes, `details` to the first 32 entries with every text field cut at 256 bytes. The explanation of the reasons and what to do is in [docs/runbook.md](docs/runbook.md).
 
-## Планировщик
+## Scheduler
 
-### Расписание
+### Schedule
 
-`spec.schedule` разбирается функцией `ParseStandard` из `robfig/cron/v3`:
+`spec.schedule` is parsed by the `ParseStandard` function from `robfig/cron/v3`:
 
-- 5 полей — `минута час день_месяца месяц день_недели`, например `*/5 * * * *` (поля секунд нет);
-- дескрипторы: `@yearly` (он же `@annually`), `@monthly`, `@weekly`, `@daily` (он же `@midnight`), `@hourly`;
-- `@every <duration>` — например `@every 1m`, `@every 1h30m`: интервал после предыдущего слота, не привязан к стенным часам; после простоя catch-up выполняется сразу и сетка отсчитывается заново;
-- префикс зоны: `CRON_TZ=Europe/Moscow */5 * * * *` (парсер принимает и `TZ=`). Без префикса используется локальная зона процесса менеджера, поэтому зону лучше задавать явно.
+- 5 fields - `minute hour day_of_month month day_of_week`, for example `*/5 * * * *` (there is no seconds field);
+- descriptors: `@yearly` (also `@annually`), `@monthly`, `@weekly`, `@daily` (also `@midnight`), `@hourly`;
+- `@every <duration>` - for example `@every 1m`, `@every 1h30m`: the interval after the previous slot, not tied to the wall clock; after downtime the catch-up is made immediately and the grid starts counting anew;
+- time zone prefix: `CRON_TZ=Europe/Moscow */5 * * * *` (the parser also accepts `TZ=`). Without the prefix the local zone of the manager process is used, so it is better to set the zone explicitly.
 
-Неразборчивое расписание не ломает тест молча: `Ready=False` с reason `InvalidSchedule`, `status.nextScheduleTime` пуст, запуски по расписанию не создаются (аннотация-триггер при этом работает).
+An unparsable schedule does not break the test silently: `Ready=False` with reason `InvalidSchedule`, `status.nextScheduleTime` is empty, scheduled runs are not created (the trigger annotation still works). The same goes for an expression that parses but has no occurrence in the five years after now, such as `0 0 31 2 *`: without the check such a test would be looked at again every second.
 
-### Первый запуск
+### First run
 
-- Новый тест запускается сразу при первом reconcile, если `spec.deferFirstRun: false` (по умолчанию). Если с момента создания уже прошёл слот расписания — первым запуском становится этот слот, чтобы не сбить фазу.
-- `spec.deferFirstRun: true` — ждать первый cron-слот после создания.
+- A new test runs immediately on the first reconcile if `spec.deferFirstRun: false` (the default). If a schedule slot has already passed since the creation - that slot becomes the first run, so as not to disturb the phase.
+- `spec.deferFirstRun: true` - wait for the first cron slot after the creation.
 
-### Catch-up после простоя
+### Catch-up after downtime
 
-Пропущенный слот обнаруживается по `status.lastScheduleTime`, а не по таймеру в памяти, поэтому простой движка (рестарт, `suspend`, отсутствие leader'а) не теряет расписание. Функция `MissedSlot` ищет **самый поздний** слот в интервале `(lastScheduleTime, now]` бисекцией по целым секундам — порядка `log2(длительности простоя)` вызовов `Next`, а не по одному на каждый пропущенный слот. Итог: после часа простоя при `* * * * *` создаётся **один** запуск — на самый свежий слот.
+A missed slot is detected from `status.lastScheduleTime`, not from an in-memory timer, so engine downtime (a restart, `suspend`, no leader) does not lose the schedule. The `MissedSlot` function looks for the **latest** slot in the interval `(lastScheduleTime, now]` by bisecting over whole seconds - about `log2(downtime duration)` calls to `Next` instead of one per missed slot. The result: after an hour of downtime with `* * * * *` **one** run is created - for the most recent slot.
 
-`spec.startingDeadlineSeconds` ограничивает, как старым может быть пропущенный слот: окно сужается до `(max(lastScheduleTime, now − startingDeadlineSeconds), now]`, и если в нём слота нет — запуск пропускается до следующего. Пример: `*/5 * * * *`, `startingDeadlineSeconds: 120`, движок стоял с 12:00 до 12:43 — при старте слот 12:40 уже старше 120 секунд и будет пропущен, следующий запуск в 12:45. Для `@every` deadline должен быть не меньше интервала: интервал для `@every` отсчитывается от границы окна, и при меньшем deadline слотов не наступит никогда. `status.nextScheduleTime` всегда указывает на будущий слот.
+`spec.startingDeadlineSeconds` limits how old a missed slot may be: the window narrows to `(max(lastScheduleTime, now − startingDeadlineSeconds), now]`, and if there is no slot in it, the run is skipped until the next one. Example: `*/5 * * * *`, `startingDeadlineSeconds: 120`, the engine was down from 12:00 to 12:43 - at startup the 12:40 slot is already older than 120 seconds and is skipped; the next run is at 12:45. For `@every` the deadline must be at least the interval: the interval for `@every` counts from the window boundary, and with a smaller deadline no slot ever arrives. `status.nextScheduleTime` always points to a future slot.
 
 ### concurrencyPolicy
 
-Применяется, когда на ноде уже есть активный (`Pending` или `Running`) запуск *этого* теста — включая созданный вручную:
+Applies when the node already has an active (`Pending` or `Running`) run of *this* test - including one created manually:
 
-| Значение | Поведение |
+| Value | Behavior |
 |---|---|
-| `Forbid` (по умолчанию) | Новый запуск для этой ноды пропускается. |
-| `Replace` | Активный запуск удаляется, создаётся новый. |
-| `Allow` | Создаётся ещё один запуск. |
+| `Forbid` (default) | The new run for this node is skipped. |
+| `Replace` | The active run is deleted, a new one is created. |
+| `Allow` | One more run is created. |
 
 ### suspend
 
-`spec.suspend: true` останавливает планирование: новые запуски по cron не создаются, `status.nextScheduleTime` пуст. Активные запуски продолжаются, статус нод и действия не меняются, а аннотация-триггер по-прежнему работает. После снятия выполняется один catch-up на самый свежий пропущенный слот (в пределах `startingDeadlineSeconds`).
+`spec.suspend: true` stops scheduling: no new cron runs are created, `status.nextScheduleTime` is empty. Active runs continue, the node status and the actions do not change, and the trigger annotation still works. After it is lifted, one catch-up is made for the most recent missed slot (within `startingDeadlineSeconds`).
 
-### Ручные запуски
+### Manual runs
 
-**`CheckRun`** — точечный запуск плагина на любой ноде:
+**`CheckRun`** - a targeted run of the plugin on any node:
 
 ```sh
 kubectl apply -n node-health -f config/samples/checkrun-manual.yaml
 ```
 
-В файле нет namespace — укажите тот, где живёт `NodeTest` из `spec.test`, иначе запуск завершится с `Error`/`TestNotFound`. Имя задаёте вы, `spec.trigger` по умолчанию `Manual`, `spec` неизменяем.
+The file has no namespace - specify the one where the `NodeTest` from `spec.test` lives, otherwise the run ends with `Error`/`TestNotFound`. You choose the name, `spec.trigger` is `Manual` by default, `spec` is immutable.
 
-**Аннотация `nodehealth.io/trigger`** — внеочередной запуск теста сразу на всех целевых нодах:
+**Annotation `nodehealth.io/trigger`** - an ad-hoc run of the test on all target nodes at once:
 
 ```sh
-kubectl annotate nhtest <имя> -n <namespace> nodehealth.io/trigger=<nonce> --overwrite
+kubectl annotate nhtest <name> -n <namespace> nodehealth.io/trigger=<nonce> --overwrite
 ```
 
-Значение — nonce: каждое новое (≠ `status.lastTrigger`) значение создаёт по одному `CheckRun` на ноду с детерминированным именем `<тест>.<нода>.trg-<hash nonce>`, поэтому повторная обработка того же значения ничего не добавляет. Нюанс с `concurrencyPolicy: Forbid` (по умолчанию): на ноде, где предыдущий запуск теста ещё активен, триггер пропускается, хотя значение nonce уже считается обработанным — дожидайтесь завершения предыдущего запуска или используйте ручной `CheckRun` на конкретную ноду.
+The value is a nonce: every new value (≠ `status.lastTrigger`) creates one `CheckRun` per node with the deterministic name `<test>.<node>.trg-<hash nonce>`, so reprocessing the same value adds nothing. A caveat with `concurrencyPolicy: Forbid` (the default): on a node where the previous run of the test is still active the trigger is skipped, although the nonce value is already considered processed - wait for the previous run to finish or use a manual `CheckRun` on the specific node.
 
-Имена запусков всегда детерминированы: плановый запуск слота называется `<тест>.<нода>.<unix-время слота>` (например `taints.nhe-worker.1797703200`), поэтому повторный reconcile того же слота упирается в `AlreadyExists` и ничего не дублирует. Части имени приводятся к DNS-меткам (нижний регистр, буквы, цифры, дефисы), а если при этом что-то потерялось — к имени добавляется хеш-суффикс, так что `Node_1` и `Node-1` не склеиваются.
+Run names are always deterministic: the scheduled run of a slot is called `<test>.<node>.<slot unix time>` (for example `taints.nhe-worker.1797703200`), so a repeated reconcile of the same slot runs into `AlreadyExists` and duplicates nothing. The parts of the name are reduced to DNS labels (lowercase, letters, digits, hyphens), and if something was lost on the way, a hash suffix is added to the name, so `Node_1` and `Node-1` do not collide.
 
-Что важно знать о ручных `CheckRun`:
+What is important to know about manual `CheckRun`s:
 
-- при создании у него нет owner reference; при диспетчеризации движок делает `NodeTest` его владельцем (best effort), и дальше запуск удаляется вместе с тестом. Без владельца остаётся запуск, чей тест удалён до диспетчеризации (он завершается с `Error`/`TestNotFound`), либо тот, которому присвоить владельца не удалось, — такие удаляйте сами;
-- результат участвует в истории ноды наравне с запланированными запусками — влияет на `verdict`, серии и `failing`, если нода — цель теста;
-- он считается в `status.active` и при `concurrencyPolicy: Forbid` блокирует плановые запуски этого теста на той же ноде (а при `Replace` будет заменён);
-- пока тест существует, завершённые ручные запуски удаляются GC наравне с остальными.
+- at creation it has no owner reference; the engine makes the `NodeTest` its owner when it dispatches the run, and repeats the write while the run is active if it failed, so the run is deleted together with the test. Without an owner stays the run whose test was deleted before dispatch (it ends with `Error`/`TestNotFound`) - delete such runs yourself;
+- the engine does not check that the node is a target of the test: a manual `CheckRun` runs the plugin on any node, the control plane included. The right to create `checkruns` in a namespace is therefore the right to run every `Plugin` of that namespace on every node - hand out `config/rbac/checkrun_editor_role.yaml` accordingly;
+- the result takes part in the node history on equal terms with scheduled runs - it affects `verdict`, streaks and `failing` if the node is a target of the test;
+- it is counted in `status.active` and with `concurrencyPolicy: Forbid` blocks the scheduled runs of this test on the same node (and with `Replace` it will be replaced);
+- as long as the test exists, finished manual runs are deleted by the GC like all the others.
 
-## Очередь и конкурентность
+## Queue and concurrency
 
-### Фазы CheckRun
+### CheckRun phases
 
 `Pending → Running → Succeeded | Failed | Error | TimedOut`
 
-| Phase | Активная | Финальная | Verdict ноды | Как получается |
+| Phase | Active | Final | Node verdict | How it comes about |
 |---|---|---|---|---|
-| `Pending` (пустой `status.phase` считается `Pending`) | да | нет | — | Создан, ждёт свободного слота в бюджете. |
-| `Running` | да | нет | — | Диспетчеризован: записаны `startedTime`, `queueDuration`, `priority`, `plugin`, `image`; Pod плагина создаётся или уже работает. |
-| `Succeeded` | нет | да | `Pass` | Плагин вернул `Pass`, и все `expect` сошлись. |
-| `Failed` | нет | да | `Fail` | `CheckFailed` или `ExpectationViolated`. |
-| `Error` | нет | да | `Error` | Запуск не удалось выполнить или оценить. |
-| `TimedOut` | нет | да | `Error` | `DeadlineExceeded`. |
+| `Pending` (empty `status.phase` counts as `Pending`) | yes | no | - | Created, waiting for a free slot in the budget. |
+| `Running` | yes | no | - | Dispatched: `startedTime`, `queueDuration`, `priority`, `plugin`, `image` are recorded; the plugin Pod is being created or is already running. |
+| `Succeeded` | no | yes | `Pass` | The plugin returned `Pass`, and all `expect` held. |
+| `Failed` | no | yes | `Fail` | `CheckFailed` or `ExpectationViolated`. |
+| `Error` | no | yes | `Error` | The run could not be executed or evaluated. |
+| `TimedOut` | no | yes | `Error` | `DeadlineExceeded`. |
 
-Финальные фазы не меняются. Активные запуски (без `deletionTimestamp`) занимают бюджет и попадают в `status.active` теста. После диспетчеризации запуск проходит путь: создание Pod'а `nhe-<uid>` на ноде → чтение лога контейнера `plugin` (до 1 МиБ) → оценка (`Judge`) → запись статуса → удаление Pod'а. Для неуспешных запусков хвост вывода (4096 байт) сохраняется в `status.log`.
+Final phases do not change. Active runs (without `deletionTimestamp`) occupy the budget and are counted in the `status.active` of the test. After dispatch a run goes through: creating the Pod `nhe-<uid>` on the node → reading the log of the `plugin` container (up to 1 MiB) → evaluation (`Judge`) → writing the status → deleting the Pod. For unsuccessful runs the output log tail (4096 bytes) is saved in `status.log`.
 
-### Порядок и лимиты
+### Order and limits
 
-Диспетчер — часть `CheckRunReconciler`. Он отрабатывает при каждом reconcile ожидающего (`Pending`) запуска — каждые 2 с, пока тот ждёт в очереди, — и сразу после завершения очередного запуска:
+The dispatcher is part of `CheckRunReconciler`. It runs on every reconcile of a waiting (`Pending`) run - every 2 s while that run waits in the queue - and right after another run finishes:
 
-1. Считает уже `Running` запуски и заполняет ими бюджет.
-2. Собирает `Pending` запуски; у кого удалён `NodeTest` — сразу `Error`/`TestNotFound`. Сортирует кандидатов: `priority` по убыванию → `metadata.creationTimestamp` по возрастанию (FIFO) → namespace → имя.
-3. Идёт по списку и запускает тех, для кого выполняются все три условия:
+1. Counts the runs that are already `Running` and fills the budget with them.
+2. Collects the `Pending` runs; those whose `NodeTest` is deleted get `Error`/`TestNotFound` right away. Sorts the candidates: `priority` descending → `metadata.creationTimestamp` ascending (FIFO) → namespace → name.
+3. Walks the list and starts those for which all three conditions hold:
 
 ```text
 global == 0         || running_total   < global        (--max-concurrent-runs)
@@ -781,45 +784,45 @@ perNode == 0        || running_on_node < perNode       (--max-concurrent-per-nod
 maxConcurrent == 0  || running_of_test < maxConcurrent (spec.maxConcurrentRuns NodeTest)
 ```
 
-Запуск, не поместившийся в бюджет, просто пропускается в этом проходе; следующие за ним кандидаты (в том числе с меньшим приоритетом) запускаются, если для них место есть. Проходы диспетчера сериализованы (мьютекс), а запуски, диспетчеризованные этим процессом, учитываются в бюджете, даже если кэш контроллера ещё не успел увидеть их `Running`, — поэтому параллельные reconcile лимиты не превышают. У `Pending` запусков с отсутствующим `Plugin` или неразбираемыми `params` финальная фаза `Error` ставится там же, до создания Pod'а.
+A run that does not fit into the budget is simply skipped in this pass; the candidates after it (including those with a lower priority) are started if there is room for them. Dispatcher passes are serialized (a mutex), and the runs dispatched by this process are counted in the budget even if the controller cache has not seen their `Running` yet - so parallel reconciles do not exceed the limits. `Pending` runs with a missing `Plugin` or unparsable `params` get their final phase `Error` right there, before the Pod is created.
 
-Очередь — это и есть множество `Pending`-запусков: `kubectl get nhrun -A` или метрика `node_health_engine_check_runs_active{phase="Pending"}`.
+The queue is exactly the set of `Pending` runs: `kubectl get nhrun -A` or the metric `node_health_engine_check_runs_active{phase="Pending"}`.
 
-### Флаги менеджера
+### Manager flags
 
-| Флаг | По умолчанию | Что задаёт |
+| Flag | Default | What it sets |
 |---|---|---|
-| `--max-concurrent-runs` | `20` | Глобальный лимит `Running`-запусков. `0` — без лимита. |
-| `--max-concurrent-per-node` | `2` | Лимит `Running`-запусков на одну ноду. `0` — без лимита. |
-| `--pod-start-timeout` | `30s` | Сколько Pod плагина может заводиться; дольше — `Error`/`PodStuck`. |
-| `--keep-failed-pods` | `false` | Не удалять Pod'ы неуспешных запусков (для отладки); они удаляются вместе с `CheckRun`. |
-| `--nodetest-concurrency` | `4` | Сколько `NodeTest` обрабатываются параллельно. |
-| `--checkrun-concurrency` | `8` | Сколько `CheckRun` обрабатываются параллельно. |
-| `--nodehealth-concurrency` | `4` | Сколько `NodeHealth` обрабатываются параллельно. |
-| `--metrics-bind-address` | `0` | Адрес метрик: `:8443` (HTTPS), `:8080` (HTTP) или `0` — выключить. |
-| `--metrics-secure` | `true` | Отдавать метрики по HTTPS с authn/authz (TokenReview + SubjectAccessReview). |
-| `--metrics-cert-path`, `--metrics-cert-name`, `--metrics-cert-key` | `""`, `tls.crt`, `tls.key` | Каталог и имена файлов сертификата метрик. |
-| `--health-probe-bind-address` | `:8081` | Адрес `/healthz` и `/readyz`. |
-| `--pprof-bind-address` | `""` | Адрес pprof; пусто — выключен. |
+| `--max-concurrent-runs` | `20` | Global limit on `Running` runs. `0` - no limit. |
+| `--max-concurrent-per-node` | `2` | Limit on `Running` runs per node. `0` - no limit. |
+| `--pod-start-timeout` | `30s` | How long the plugin Pod may be starting; longer - `Error`/`PodStuck`. |
+| `--keep-failed-pods` | `false` | Do not delete the Pods of unsuccessful runs (for debugging); they are deleted together with the `CheckRun`. |
+| `--nodetest-concurrency` | `4` | How many `NodeTest`s are processed in parallel. |
+| `--checkrun-concurrency` | `8` | How many `CheckRun`s are processed in parallel. |
+| `--nodehealth-concurrency` | `4` | How many `NodeHealth`s are processed in parallel. |
+| `--metrics-bind-address` | `0` | Metrics address: `:8443` (HTTPS), `:8080` (HTTP) or `0` - off. |
+| `--metrics-secure` | `true` | Serve the metrics over HTTPS with authn/authz (TokenReview + SubjectAccessReview). |
+| `--metrics-cert-path`, `--metrics-cert-name`, `--metrics-cert-key` | `""`, `tls.crt`, `tls.key` | Directory and file names of the metrics certificate. |
+| `--health-probe-bind-address` | `:8081` | Address of `/healthz` and `/readyz`. |
+| `--pprof-bind-address` | `""` | pprof address; empty - off. |
 | `--leader-elect` | `false` | Leader election (ID `b0f3540e.nodehealth.io`). |
-| `--enable-http2` | `false` | HTTP/2 на сервере метрик. |
-| `--zap-devel`, `--zap-encoder`, `--zap-log-level`, `--zap-stacktrace-level`, `--zap-time-encoding` | — | Логирование (zap): режим development, `json` \| `console`, уровень, stacktrace, формат времени. |
+| `--enable-http2` | `false` | HTTP/2 on the metrics server. |
+| `--zap-devel`, `--zap-encoder`, `--zap-log-level`, `--zap-stacktrace-level`, `--zap-time-encoding` | - | Logging (zap): development mode, `json` \| `console`, level, stacktrace, time format. |
 
-## Пороги и действия на нодах
+## Thresholds and node actions
 
-### Гистерезис
+### Hysteresis
 
-Состояние ноды по тесту (`status.nodes[]`) пересчитывается replay'ем сохранённой истории завершённых запусков, от старых к новым:
+The node state for a test (`status.nodes[]`) is recomputed by replaying the retained history of finished runs, from old to new:
 
-| Последний запуск | `verdict` | `consecutiveFailures` | `consecutiveSuccesses` | `failing` |
+| Latest run | `verdict` | `consecutiveFailures` | `consecutiveSuccesses` | `failing` |
 |---|---|---|---|---|
-| `Succeeded` | `Pass` | сбрасывается в 0 | +1 | сбрасывается, когда набран `successThreshold` |
-| `Failed` | `Fail` | +1 | сбрасывается в 0 | устанавливается, когда набран `failureThreshold` |
-| `Error`, `TimedOut` | `Error` | без изменений | без изменений | без изменений |
+| `Succeeded` | `Pass` | reset to 0 | +1 | reset once `successThreshold` is reached |
+| `Failed` | `Fail` | +1 | reset to 0 | set once `failureThreshold` is reached |
+| `Error`, `TimedOut` | `Error` | unchanged | unchanged | unchanged |
 
-Ошибка ничего не говорит о ноде: она меняет `verdict`, но не серии и не флаг `failing`. Чтобы обрезка истории не могла «вылечить» ещё `failing`-ноду, на ноду удерживается `max(historyLimit, failureThreshold + successThreshold − 1)` завершённых запусков. В `status.summary` `fail` — число нод с последним вердиктом `Fail`, а `failing` — число нод, достигших порога.
+An error says nothing about the node: it changes `verdict` but not the streaks and not the `failing` flag. So that trimming the history cannot "cure" a node that is still `failing`, `max(historyLimit, failureThreshold + successThreshold − 1)` finished runs are retained per node. In `status.summary`, `fail` is the number of nodes with the latest verdict `Fail`, and `failing` is the number of nodes that have reached the threshold.
 
-### Действия
+### Actions
 
 ```yaml
 spec:
@@ -828,21 +831,21 @@ spec:
   actions:
     taint:
       key: nodehealth.io/unhealthy
-      effect: NoSchedule      # NoSchedule (по умолчанию) | NoExecute | PreferNoSchedule
+      effect: NoSchedule      # NoSchedule (default) | NoExecute | PreferNoSchedule
     label:
       key: nodehealth.io/unhealthy
 ```
 
-Правила:
+Rules:
 
-- Ключ label'а и taint'а обязан начинаться с `nodehealth.io/` (паттерн в CRD); объект с другим префиксом API server отклонит.
-- Значение taint'а по умолчанию — `<namespace>.<NodeTest>` (длиннее 63 символов — укорачивается с хеш-суффиксом), label'а — `failing`.
-- Действия применяются, пока нода `failing` хотя бы по одному тесту, который их объявил. Как только `failing` спадает или тест (или его `spec.actions`) удалён — движок снимает своё на следующем reconcile.
-- Движок владеет **всем префиксом** `nodehealth.io/` на нодах: taint'ы и label'ы с другими префиксами не трогает, но и любой `nodehealth.io/*`, не входящий в план failing-тестов, удаляет. Вручную добавленный `nodehealth.io/*` не переживёт reconcile, а вручную снятый taint вернётся, пока тест `failing`.
-- Тесты, объявившие taint с одинаковыми `key` и `effect`, схлопываются в один taint.
-- `suspend` не снимает действия: он останавливает только новые запуски, статус `failing` держится до ближайшего успешного запуска.
+- The label and taint key must start with `nodehealth.io/` (pattern in the CRD); the API server rejects an object with another prefix.
+- The default taint value is `<namespace>.<NodeTest>` (longer than 63 characters - shortened with a hash suffix), the default label value is `failing`.
+- The actions stay applied while the node is `failing` for at least one test that declared them. As soon as `failing` goes down or the test (or its `spec.actions`) is deleted - the engine removes its own actions on the next reconcile.
+- The engine owns the **whole prefix** `nodehealth.io/` on nodes: it leaves taints and labels with other prefixes alone, but also deletes any `nodehealth.io/*` that is not part of the plan of the failing tests. A manually added `nodehealth.io/*` does not survive a reconcile, and a manually removed taint comes back while the test is `failing`.
+- Tests that declared a taint with the same `key` and `effect` collapse into one taint.
+- `suspend` does not remove the actions: it stops only new runs; the `failing` status holds until the next successful run.
 
-**Ловушка: плагин `taints` вместе с `actions.taint`.** Плагин считает все taint'ы ноды, включая поставленные движком. Если тест с `actions.taint` использует этот плагин, то, как только нода станет `failing`, движок поставит taint — следующий запуск его посчитает, тест снова провалится, и нода уже не сможет восстановиться. Добавьте ключ действия в `params.ignoreKeys`:
+**Trap: the `taints` plugin together with `actions.taint`.** The plugin counts all the taints of the node, including the ones added by the engine. If a test with `actions.taint` uses this plugin, then as soon as the node becomes `failing`, the engine adds the taint - the next run counts it, the test fails again, and the node can no longer recover. Add the action key to `params.ignoreKeys`:
 
 ```yaml
 spec:
@@ -851,7 +854,7 @@ spec:
   params:
     ignoreKeys:
       - node-role.kubernetes.io/control-plane
-      - nodehealth.io/unhealthy       # ключ из actions.taint: не считаем собственный taint
+      - nodehealth.io/unhealthy       # the key from actions.taint: do not count our own taint
   expect:
     - metric: taints
       op: Le
@@ -863,121 +866,121 @@ spec:
       effect: NoSchedule
 ```
 
-`ignoreWellKnown` здесь не поможет: он исключает только префикс `node.kubernetes.io/`.
+`ignoreWellKnown` does not help here: it excludes only the `node.kubernetes.io/` prefix.
 
-## Встроенный плагин taints
+## Built-in taints plugin
 
-[`plugins/taints`](plugins/taints/README.md) — Go-плагин на `pkg/sdk`, который считает taint'ы ноды, на которой запущен (читает объект `Node` через API). Плагин только сообщает; допустимо ли такое число taint'ов, решает `NodeTest` — параметром `maxTaints` или ожиданием на метрике `taints`.
+[`plugins/taints`](plugins/taints/README.md) is a Go plugin on `pkg/sdk` that counts the taints of the node it runs on (it reads the `Node` object through the API). The plugin only reports; whether that many taints is acceptable is decided by the `NodeTest` - with the `maxTaints` parameter or with an expectation on the `taints` metric.
 
-**Параметры (`spec.params`):**
+**Parameters (`spec.params`):**
 
-| Параметр | Тип | По умолчанию | Описание |
+| Parameter | Type | Default | Description |
 |---|---|---|---|
-| `ignoreKeys` | `[]string` | `[]` | Ключи taint'ов, которые не считаются. |
-| `ignoreWellKnown` | `bool` | `false` | Пропускать taint'ы самого Kubernetes (префикс ключа `node.kubernetes.io/`). |
-| `countEffects` | `[]string` | `[]` | Считать только эти эффекты: `NoSchedule`, `NoExecute`, `PreferNoSchedule`. Пусто — все. |
-| `maxTaints` | `int` | не задан | `Fail`, если посчитанных taint'ов больше этого числа. Не задан — только отчёт (`Pass`). |
+| `ignoreKeys` | `[]string` | `[]` | Taint keys that are not counted. |
+| `ignoreWellKnown` | `bool` | `false` | Skip the taints of Kubernetes itself (key prefix `node.kubernetes.io/`). |
+| `countEffects` | `[]string` | `[]` | Count only these effects: `NoSchedule`, `NoExecute`, `PreferNoSchedule`. Empty - all. |
+| `maxTaints` | `int` | not set | `Fail` if the counted taints are more than this number. Not set - report only (`Pass`). |
 
-Неизвестный ключ параметра, отрицательный `maxTaints` или неизвестный эффект в `countEffects` — ошибка, запуск завершается `Error`: опечатка не проходит незамеченной.
+An unknown parameter key, a negative `maxTaints` or an unknown effect in `countEffects` is an error, and the run ends with `Error`: a typo does not go unnoticed.
 
-**Метрики результата:**
+**Result metrics:**
 
-| Метрика | Смысл |
+| Metric | Meaning |
 |---|---|
-| `taints` | Taint'ы после всех фильтров. |
-| `taints_total` | Все taint'ы ноды до фильтров. |
-| `taints_no_schedule` | Посчитанные taint'ы с эффектом `NoSchedule`. |
-| `taints_no_execute` | Посчитанные taint'ы с эффектом `NoExecute`. |
-| `taints_prefer_no_schedule` | Посчитанные taint'ы с эффектом `PreferNoSchedule`. |
+| `taints` | Taints after all the filters. |
+| `taints_total` | All the taints of the node before the filters. |
+| `taints_no_schedule` | Counted taints with the `NoSchedule` effect. |
+| `taints_no_execute` | Counted taints with the `NoExecute` effect. |
+| `taints_prefer_no_schedule` | Counted taints with the `PreferNoSchedule` effect. |
 
-Каждый посчитанный taint попадает в `details[]`: `name` — ключ, `value` — эффект, `message` — значение taint'а, `severity` — `error` для `NoExecute`, `warning` для `NoSchedule`, `info` для `PreferNoSchedule`.
+Every counted taint gets into `details[]`: `name` is the key, `value` is the effect, `message` is the taint value, `severity` is `error` for `NoExecute`, `warning` for `NoSchedule`, `info` for `PreferNoSchedule`.
 
-**RBAC.** Плагину нужен `get` на `nodes`: в `Plugin` задаются `spec.pod.serviceAccountName` и `automountServiceAccountToken: true`, а ServiceAccount связывается с ClusterRole. Готовые манифесты — `config/samples/rbac-plugin-taints.yaml` (или `--set taintsPlugin.enabled=true` в Helm).
+**RBAC.** The plugin needs `get` on `nodes`: `spec.pod.serviceAccountName` and `automountServiceAccountToken: true` are set in the `Plugin`, and the ServiceAccount is bound to a ClusterRole. Ready-made manifests are in `config/samples/rbac-plugin-taints.yaml` (or `--set taintsPlugin.enabled=true` in Helm).
 
-**Локальный запуск** (вне кластера — через `--kubeconfig`):
+**Local run** (outside the cluster - through `--kubeconfig`):
 
 ```sh
-go run ./plugins/taints --node <имя-ноды> --kubeconfig ~/.kube/config --params '{"maxTaints":1}'
+go run ./plugins/taints --node <node-name> --kubeconfig ~/.kube/config --params '{"maxTaints":1}'
 make build-plugins                                   # bin/plugin-taints
 make docker-build-plugins                            # nodehealth-engine/plugin-taints:dev
 ```
 
-## Наблюдаемость и метрики Prometheus
+## Observability and Prometheus metrics
 
-### Метрики
+### Metrics
 
-Все собственные метрики имеют префикс `node_health_engine_` и регистрируются в реестре controller-runtime, рядом со стандартными `controller_runtime_*`, `go_*` и `process_*`.
+All the engine's own metrics have the prefix `node_health_engine_` and are registered in the controller-runtime registry, next to the standard `controller_runtime_*`, `go_*` and `process_*`.
 
-| Метрика | Тип | Лейблы | Смысл |
+| Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `node_health_engine_check_runs_total` | Counter | `namespace`, `test`, `node`, `trigger`, `phase` | Запуски, достигшие финальной фазы. `trigger`: `Schedule` / `Trigger` / `Manual`; `phase`: `Succeeded` / `Failed` / `Error` / `TimedOut`. |
-| `node_health_engine_check_run_duration_seconds` | Histogram | `namespace`, `test`, `node` | Время от диспетчеризации до финальной фазы. |
-| `node_health_engine_check_run_queue_seconds` | Histogram | `namespace`, `test` | Время в очереди до диспетчеризации. |
-| `node_health_engine_check_runs_active` | Gauge | `phase` | Сколько запусков `Pending` и `Running` видел диспетчер в последнем проходе (снимок на начало прохода). |
-| `node_health_engine_node_verdict` | Gauge | `namespace`, `test`, `node`, `verdict`, `failing` | `1` для каждой пары (тест, нода). `verdict`: `Pass` / `Fail` / `Error` / `None` (нет завершённого запуска); `failing`: `true` / `false`. |
-| `node_health_engine_plugin_metric` | Gauge | `namespace`, `test`, `node`, `plugin`, `metric` | Метрики из результата последнего запуска (`metric` — ключ из `result.metrics`). Устаревшие ряды удаляются при удалении `NodeTest`. |
-| `node_health_engine_node_health` | Gauge | `node`, `health` | `1` для каждой ноды; `health`: `Healthy` / `Degraded` / `Unhealthy` / `Unknown`. Ряды удалённых нод снимаются. |
-| `node_health_engine_dispatch_capacity` | Gauge | `limit` | Действующие лимиты диспетчера: `limit="global"`, `limit="per_node"`; `0` — без лимита. |
+| `node_health_engine_check_runs_total` | Counter | `namespace`, `test`, `node`, `trigger`, `phase` | Runs that reached a final phase. `trigger`: `Schedule` / `Trigger` / `Manual`; `phase`: `Succeeded` / `Failed` / `Error` / `TimedOut`. |
+| `node_health_engine_check_run_duration_seconds` | Histogram | `namespace`, `test`, `node` | Time from dispatch to the final phase. |
+| `node_health_engine_check_run_queue_seconds` | Histogram | `namespace`, `test` | Time in the queue before dispatch. |
+| `node_health_engine_check_runs_active` | Gauge | `phase` | How many `Pending` and `Running` runs the dispatcher saw in the latest pass (a snapshot at the start of the pass). |
+| `node_health_engine_node_verdict` | Gauge | `namespace`, `test`, `node`, `verdict`, `failing` | `1` for each (test, node) pair. `verdict`: `Pass` / `Fail` / `Error` / `None` (no finished run); `failing`: `true` / `false`. |
+| `node_health_engine_plugin_metric` | Gauge | `namespace`, `test`, `node`, `plugin`, `metric` | Metrics from the result of the latest run (`metric` is a key from `result.metrics`). Stale series are removed when the `NodeTest` is deleted. |
+| `node_health_engine_node_health` | Gauge | `node`, `health` | `1` for every node; `health`: `Healthy` / `Degraded` / `Unhealthy` / `Unknown`. Series of deleted nodes are removed. |
+| `node_health_engine_dispatch_capacity` | Gauge | `limit` | Effective dispatcher limits: `limit="global"`, `limit="per_node"`; `0` - no limit. |
 
-Гистограммы: `_bucket`, `_sum`, `_count`. Бакеты `check_run_duration_seconds`: `0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300`; `check_run_queue_seconds`: `0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300`.
+Histograms: `_bucket`, `_sum`, `_count`. Buckets of `check_run_duration_seconds`: `0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300`; `check_run_queue_seconds`: `0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300`.
 
 ### PromQL
 
 ```promql
-# Ноды по состоянию здоровья
+# Nodes by health state
 count by (health) (node_health_engine_node_health)
 
-# Ноды, которые не Healthy и не Unknown
+# Nodes that are neither Healthy nor Unknown
 node_health_engine_node_health{health=~"Unhealthy|Degraded"}
 
-# Ноды в состоянии failing по каждому тесту (достигнут failureThreshold)
+# Nodes in the failing state for each test (failureThreshold reached)
 count by (namespace, test) (node_health_engine_node_verdict{failing="true"})
 
-# Очередь: снимок на начало последнего прохода диспетчера.
-# Реальный затор — когда есть и ждущие, и уже идущие запуски:
+# Queue: snapshot at the start of the latest dispatcher pass.
+# A real backlog is when there are both waiting runs and runs already going:
 node_health_engine_check_runs_active{phase="Pending"} > 0
   and on (job, instance) node_health_engine_check_runs_active{phase="Running"} > 0
 node_health_engine_check_runs_active{phase="Running"}
 
-# p95 ожидания в очереди по тесту
+# p95 queue wait time per test
 histogram_quantile(0.95, sum by (le, namespace, test) (rate(node_health_engine_check_run_queue_seconds_bucket[5m])))
 
-# p95 длительности запуска по тесту
+# p95 run duration per test
 histogram_quantile(0.95, sum by (le, namespace, test) (rate(node_health_engine_check_run_duration_seconds_bucket[5m])))
 
-# Доля неуспешных запусков по тесту
+# Share of unsuccessful runs per test
 sum by (namespace, test) (rate(node_health_engine_check_runs_total{phase!="Succeeded"}[15m]))
   / sum by (namespace, test) (rate(node_health_engine_check_runs_total[15m]))
 
-# Что сообщает плагин: число taint'ов на каждой ноде
+# What the plugin reports: the number of taints on each node
 node_health_engine_plugin_metric{plugin="taints", metric="taints"}
 
-# Действующие лимиты диспетчера
+# Effective dispatcher limits
 node_health_engine_dispatch_capacity
 ```
 
-Примеры алертов:
+Alert examples:
 
 ```promql
-# Нода нездорова
+# A node is unhealthy
 node_health_engine_node_health{health="Unhealthy"} == 1
 
-# Очередь не разгребается
+# The queue is not being drained
 node_health_engine_check_runs_active{phase="Pending"} > 0
   and on (job, instance) node_health_engine_check_runs_active{phase="Running"} > 0
 
-# Движок или сбор метрик молчит
+# The engine or the metrics scraping is silent
 absent(node_health_engine_dispatch_capacity)
 ```
 
-Готовые правила — `config/prometheus/alerts.yaml` (`PrometheusRule` с алертами `NodeHealthUnhealthy`, `NodeHealthDegraded`, `NodeCheckRunHighErrorRate`, `NodeCheckQueueBacklog`, `NodeCheckRunSlow`, `NodeHealthEngineMetricsAbsent`): `kubectl apply -f config/prometheus/alerts.yaml`; Prometheus должен выбирать rule по namespace и меткам.
+Ready-made rules are in `config/prometheus/alerts.yaml` (a `PrometheusRule` with the alerts `NodeHealthUnhealthy`, `NodeHealthDegraded`, `NodeCheckRunHighErrorRate`, `NodeCheckQueueBacklog`, `NodeCheckRunSlow`, `NodeHealthEngineMetricsAbsent`): `kubectl apply -f config/prometheus/alerts.yaml`; Prometheus must select the rule by namespace and labels.
 
-### Доступ к метрикам
+### Access to the metrics
 
-В Kustomize-деплое и в Helm chart по умолчанию метрики отдаются по HTTPS на `:8443` с authn/authz (у самого бинарника `--metrics-bind-address` по умолчанию `0`, то есть выключен): запрашивающий должен быть связан с ClusterRole `…-metrics-reader` (`GET` на nonResourceURL `/metrics`). Для ручной проверки (Kustomize-деплой):
+In the Kustomize deployment and in the Helm chart the metrics are served over HTTPS on `:8443` with authn/authz by default (in the binary itself the default of `--metrics-bind-address` is `0`, that is, off): the requester must be bound to the ClusterRole `…-metrics-reader` (`GET` on the nonResourceURL `/metrics`). For a manual check (Kustomize deployment):
 
 ```sh
-# Связать ServiceAccount менеджера с правом на /metrics (один раз)
+# Bind the manager ServiceAccount to the right for /metrics (once)
 kubectl create clusterrolebinding nhe-metrics-reader \
   --clusterrole=node-health-engine-metrics-reader \
   --serviceaccount=node-health-engine-system:node-health-engine-controller-manager
@@ -987,34 +990,34 @@ TOKEN=$(kubectl -n node-health-engine-system create token node-health-engine-con
 curl -sk -H "Authorization: Bearer $TOKEN" https://localhost:8443/metrics | grep node_health_engine_
 ```
 
-Если ответ 403 — повторите через несколько секунд: RBAC-связка применяется не мгновенно. В Helm ClusterRole называется `<fullname>-metrics-reader`; для разработки метрики можно открыть без защиты: `--set metrics.secure=false` (тогда `curl -s http://localhost:8443/metrics`).
+If the response is 403 - retry in a few seconds: the RBAC binding is not applied instantly. In Helm the ClusterRole is called `<fullname>-metrics-reader`; for development the metrics can be opened without protection: `--set metrics.secure=false` (then `curl -s http://localhost:8443/metrics`).
 
 ### ServiceMonitor
 
-- **Helm:** `--set metrics.serviceMonitor.enabled=true` и метки, по которым ваш Prometheus выбирает ServiceMonitor'ы, например `--set metrics.serviceMonitor.labels.release=kube-prometheus-stack`. Интервал — `metrics.serviceMonitor.interval` (`30s`). Нужен CRD `monitoring.coreos.com`. При `metrics.secure: true` Prometheus отправляет токен своего ServiceAccount — свяжите его с `<fullname>-metrics-reader`.
-- **Kustomize:** раскомментируйте `- ../prometheus` в `config/default/kustomization.yaml` — добавится ServiceMonitor `node-health-engine-controller-manager-metrics-monitor` (`config/prometheus/monitor.yaml`) и `PrometheusRule` `node-health-engine-alerts` с теми же алертами (`config/prometheus/alerts.yaml`).
+- **Helm:** `--set metrics.serviceMonitor.enabled=true` and the labels by which your Prometheus selects ServiceMonitors, for example `--set metrics.serviceMonitor.labels.release=kube-prometheus-stack`. The interval is `metrics.serviceMonitor.interval` (`30s`). The `monitoring.coreos.com` CRD is required. With `metrics.secure: true` Prometheus sends the token of its own ServiceAccount - bind it to `<fullname>-metrics-reader`.
+- **Kustomize:** uncomment `- ../prometheus` in `config/default/kustomization.yaml` - the ServiceMonitor `node-health-engine-controller-manager-metrics-monitor` (`config/prometheus/monitor.yaml`) and the `PrometheusRule` `node-health-engine-alerts` with the same alerts (`config/prometheus/alerts.yaml`) are added.
 
-### pprof и логи
+### pprof and logs
 
 ```sh
-# pprof: включается флагом --pprof-bind-address=:6060 (Helm: --set pprof.enabled=true)
+# pprof: enabled with the flag --pprof-bind-address=:6060 (Helm: --set pprof.enabled=true)
 kubectl -n node-health-engine-system port-forward deploy/node-health-engine-controller-manager 6060:6060
 go tool pprof http://localhost:6060/debug/pprof/profile
 
-# Логи менеджера (контейнер manager)
+# Manager logs (the manager container)
 kubectl -n node-health-engine-system logs deploy/node-health-engine-controller-manager -c manager -f
 
-# Хвост вывода плагина у неуспешного запуска
-kubectl get nhrun <имя> -n <namespace> -o jsonpath='{.status.log}'
+# Output log tail of the plugin for an unsuccessful run
+kubectl get nhrun <name> -n <namespace> -o jsonpath='{.status.log}'
 ```
 
-pprof (`/debug/pprof/`) работает на каждой реплике, а не только на leader'е, и не имеет аутентификации — включайте только для отладки. Чтобы посмотреть полный лог плагина, запустите менеджер с `--keep-failed-pods`: Pod'ы неуспешных запусков останутся на месте, `kubectl logs -n <namespace> <pod> -c plugin`.
+pprof (`/debug/pprof/`) works on every replica, not only on the leader, and has no authentication - enable it only for debugging. To see the full plugin log, start the manager with `--keep-failed-pods`: the Pods of unsuccessful runs stay in place, `kubectl logs -n <namespace> <pod> -c plugin`.
 
-## Написание своего плагина
+## Writing your own plugin
 
-Полное описание контракта — [docs/plugin-contract.md](docs/plugin-contract.md). Коротко: движок запускает Pod с образом плагина на ноде, передаёт вход через переменную окружения `NHE_INPUT` (плюс `NHE_NODE`, `NHE_RUN`, `NHE_TEST`, `NHE_PLUGIN`, `NHE_TRIGGER`), читает вывод контейнера и берёт **последнюю** строку stdout, которая является JSON-объектом со `status: Pass` или `Fail`. Код выхода `0` — результат принят (даже если `Fail`); любой другой — `Error`. Всё, что не результат, пишите в stderr.
+The full description of the contract is in [docs/plugin-contract.md](docs/plugin-contract.md). In short: the engine starts a Pod with the plugin image on the node, passes the input through the environment variable `NHE_INPUT` (plus `NHE_NODE`, `NHE_RUN`, `NHE_TEST`, `NHE_PLUGIN`, `NHE_TRIGGER`), reads the container output and takes the **last** stdout line that is a JSON object with `status: Pass` or `Fail`. Exit code `0` - the result is accepted (even if it is `Fail`); any other - `Error`. Write everything that is not the result to stderr.
 
-### На Go с pkg/sdk
+### In Go with pkg/sdk
 
 ```go
 package main
@@ -1029,19 +1032,19 @@ import (
 )
 
 func main() {
-	sdk.Main(check) // читает NHE_INPUT, печатает Result в stdout, выходит с кодом 0
+	sdk.Main(check) // reads NHE_INPUT, prints Result to stdout, exits with code 0
 }
 
 func check(ctx context.Context, in *sdk.Input) (*sdk.Result, error) {
 	p := struct {
 		MinUptimeSeconds float64 `json:"minUptimeSeconds"`
-	}{MinUptimeSeconds: 3600} // значения по умолчанию
+	}{MinUptimeSeconds: 3600} // default values
 	if err := in.DecodeParams(&p); err != nil {
-		return nil, err // неизвестный ключ в params -> ошибка -> Error
+		return nil, err // unknown key in params -> error -> Error
 	}
 	raw, err := os.ReadFile("/host/proc/uptime")
 	if err != nil {
-		return nil, err // любая ошибка -> Error
+		return nil, err // any error -> Error
 	}
 	uptime, err := strconv.ParseFloat(strings.Fields(string(raw))[0], 64)
 	if err != nil {
@@ -1055,7 +1058,7 @@ func check(ctx context.Context, in *sdk.Input) (*sdk.Result, error) {
 }
 ```
 
-Сборка — как у `plugins/taints`: статический бинарник на хосте, distroless-образ без toolchain'а.
+The build is the same as for `plugins/taints`: a static binary on the host, a distroless image without a toolchain.
 
 ```sh
 CGO_ENABLED=0 go build -trimpath -o uptime .
@@ -1069,9 +1072,9 @@ USER 65532:65532
 ENTRYPOINT ["/uptime"]
 ```
 
-### На чём угодно: shell в busybox
+### In anything: a shell script in busybox
 
-Плагин не обязан быть на Go. `config/samples/plugin-uptime.yaml` — shell-сниппет, который читает uptime ноды через hostPath:
+A plugin does not have to be in Go. `config/samples/plugin-uptime.yaml` is a shell snippet that reads the node uptime through a hostPath:
 
 ```yaml
 apiVersion: nodehealth.io/v1alpha1
@@ -1102,7 +1105,7 @@ spec:
       description: Seconds since the node booted.
 ```
 
-### NodeTest для плагина
+### The NodeTest for the plugin
 
 ```yaml
 apiVersion: nodehealth.io/v1alpha1
@@ -1121,80 +1124,80 @@ spec:
   historyLimit: 5
 ```
 
-Pod плагина получает дефолты движка: `restartPolicy: Never`, `activeDeadlineSeconds` = `timeoutSeconds` теста, запросы `10m`/`16Mi` и лимиты `1`/`256Mi`, security context `allowPrivilegeEscalation: false` + drop `ALL` + seccomp `RuntimeDefault`, толерация на все taint'ы. Токен ServiceAccount монтируется только если плагину нужен API.
+The plugin Pod gets the engine defaults: `restartPolicy: Never`, `activeDeadlineSeconds` = the `timeoutSeconds` of the test, requests `10m`/`16Mi` and limits `1`/`256Mi`, the security context `allowPrivilegeEscalation: false` + drop `ALL` + seccomp `RuntimeDefault`, a toleration for all taints. The ServiceAccount token is mounted only if the plugin needs the API.
 
-Локальный запуск Go-плагина — флагами SDK (`--node`, `--params` или `--params-file`, `--kubeconfig`); результат печатается в stdout одной JSON-строкой, код выхода `0`, а любая ошибка проверки даёт код `2`:
+A Go plugin is run locally with the SDK flags (`--node`, `--params` or `--params-file`, `--kubeconfig`); the result is printed to stdout as one JSON line with exit code `0`, and any check error gives code `2`:
 
 ```sh
-go run ./plugins/taints --node <имя-ноды> --kubeconfig ~/.kube/config --params '{"maxTaints":1}'
+go run ./plugins/taints --node <node-name> --kubeconfig ~/.kube/config --params '{"maxTaints":1}'
 ```
 
-Пример выше читает `/host/proc/uptime` — этот путь существует только внутри Pod'а (hostPath-том), поэтому локально он честно завершится с кодом `2`; для локальной отладки таких плагинов сделайте путь настраиваемым или читайте ноду через API, как `plugins/taints`.
+The example above reads `/host/proc/uptime` - that path exists only inside the Pod (a hostPath volume), so locally it exits with code `2` as expected; to debug such plugins locally, make the path configurable or read the node through the API as `plugins/taints` does.
 
-## Разработка и тестирование
+## Development and testing
 
-### Окружение
+### Environment
 
-- Go 1.26+ (`go.mod`: `go 1.26.0`); CI ставит Go по `go.mod`.
-- **golangci-lint v2.16.0** — версия под toolchain Go 1.27. Она закреплена в `Makefile` (`GOLANGCI_LINT_VERSION ?= v2.16.0`) и в `.custom-gcl.yml`; `make lint` при первом запуске скачивает её в `bin/` и пересобирает как custom-сборку с плагином `logcheck` (`sigs.k8s.io/logtools/logcheck/gclplugin`), который проверяет лог-вызовы по Kubernetes logging conventions. Набор линтеров — `.golangci.yml`.
-- Docker, kind, kubectl — для e2e.
+- Go 1.26+ (`go.mod`: `go 1.26.0`); CI installs Go from `go.mod`.
+- **golangci-lint v2.16.0** - the version for the Go 1.27 toolchain. It is pinned in the `Makefile` (`GOLANGCI_LINT_VERSION ?= v2.16.0`) and in `.custom-gcl.yml`; on the first run `make lint` downloads it to `bin/` and rebuilds it as a custom build with the `logcheck` plugin (`sigs.k8s.io/logtools/logcheck/gclplugin`), which checks logging calls against the Kubernetes logging conventions. The set of linters is `.golangci.yml`.
+- Docker, kind, kubectl - for e2e.
 
-### Команды
+### Commands
 
-| Команда | Что делает |
+| Command | What it does |
 |---|---|
-| `make build` | `manifests generate fmt vet`, затем `bin/manager` (`CGO_ENABLED=0`). |
+| `make build` | `manifests generate fmt vet`, then `bin/manager` (`CGO_ENABLED=0`). |
 | `make build-plugins` | `bin/plugin-taints`. |
-| `make test` | `manifests generate fmt vet`, затем `go test ./... -coverprofile cover.out` — unit-тесты. |
-| `make lint`, `make lint-fix`, `make lint-config` | golangci-lint: проверить, исправить, проверить конфигурацию. |
-| `make e2e` | `kind-up kind-load test-integration`: кластер, образы, деплой, интеграционные тесты. |
-| `make test-integration` | Только `hack/e2e.sh` против готового kind-кластера. |
-| `make kind-up`, `make kind-down`, `make kind-load` | Создать / удалить kind-кластер `nhe`, собрать образы и загрузить в него. |
-| `make docker-build`, `make docker-push`, `make docker-build-plugins` | Образы менеджера и плагина. |
-| `make deploy`, `make undeploy`, `make install`, `make uninstall` | Kustomize-деплой и удаление; только CRD. |
-| `make build-installer` | Один `dist/install.yaml` с CRD и Deployment. |
-| `make run` | Запуск менеджера с хоста по текущему kubeconfig. |
-| `make manifests`, `make generate` | CRD и RBAC из маркеров; DeepCopy. |
-| `make help` | Список всех target'ов. |
+| `make test` | `manifests generate fmt vet`, then `go test ./... -coverprofile cover.out` - unit tests. |
+| `make lint`, `make lint-fix`, `make lint-config` | golangci-lint: check, fix, check the configuration. |
+| `make e2e` | `kind-up kind-load test-integration`: cluster, images, deploy, integration tests. |
+| `make test-integration` | Only `hack/e2e.sh` against a ready kind cluster. |
+| `make kind-up`, `make kind-down`, `make kind-load` | Create / delete the kind cluster `nhe`, build the images and load them into it. |
+| `make docker-build`, `make docker-push`, `make docker-build-plugins` | Manager and plugin images. |
+| `make deploy`, `make undeploy`, `make install`, `make uninstall` | Kustomize deploy and removal; CRDs only. |
+| `make build-installer` | One `dist/install.yaml` with the CRDs and the Deployment. |
+| `make run` | Run the manager from the host against the current kubeconfig. |
+| `make manifests`, `make generate` | CRDs and RBAC from the markers; DeepCopy. |
+| `make help` | The list of all targets. |
 
-### Тесты
+### Tests
 
-- **Unit** — `make test`; кластер не нужен. Логика ядра покрыта в `internal/engine/*_test.go`, контроллеры тестируются через fake client controller-runtime (`internal/controller/reconciler_test.go`, `reconciler_extra_test.go`).
-- **Интеграционные** — `test/integration/`, за build tag'ом `integration`; нужен кластер с развёрнутым движком и загруженными образами `nodehealth-engine/plugin-taints:dev` и `busybox:1.36`.
+- **Unit** - `make test`; no cluster needed. The core logic is covered in `internal/engine/*_test.go`, the controllers are tested through the controller-runtime fake client (`internal/controller/reconciler_test.go`, `reconciler_extra_test.go`).
+- **Integration** - `test/integration/`, behind the `integration` build tag; a cluster with the deployed engine and the loaded images `nodehealth-engine/plugin-taints:dev` and `busybox:1.36` is needed.
 
 ```sh
-make e2e                                    # всё сразу
-make kind-load deploy                       # или подготовить кластер отдельно, затем
+make e2e                                    # everything at once
+make kind-load deploy                       # or prepare the cluster separately, then
 go test -tags=integration -v -count=1 -timeout=10m ./test/integration/...
 ```
 
-Переменные интеграционных тестов: `INTEGRATION_NAMESPACE` (`nhe-it`), `TAINTS_PLUGIN_IMAGE` (`nodehealth-engine/plugin-taints:dev`), `BUSYBOX_IMAGE` (`busybox:1.36`), `SYSTEM_NAMESPACE` (`node-health-engine-system`), `KUBECONFIG`. Сценарии: `TestDynamicTaintsPluginLifecycle`, `TestExpectationsThresholdsActionsAndRecovery`, `TestQueuePriorityAndConcurrencyLimits`, `TestFailureModesTimeoutBadImageExitCodeAndInvalidOutput`, `TestManualRunTriggerIdempotencyHistoryGCAndPluginHotSwap`, `TestCRDValidationAndImmutability`, `TestControllerRestartPreservesState`.
+Integration test variables: `INTEGRATION_NAMESPACE` (`nhe-it`), `TAINTS_PLUGIN_IMAGE` (`nodehealth-engine/plugin-taints:dev`), `BUSYBOX_IMAGE` (`busybox:1.36`), `SYSTEM_NAMESPACE` (`node-health-engine-system`), `KUBECONFIG`. Scenarios: `TestDynamicTaintsPluginLifecycle`, `TestExpectationsThresholdsActionsAndRecovery`, `TestQueuePriorityAndConcurrencyLimits`, `TestFailureModesTimeoutBadImageExitCodeAndInvalidOutput`, `TestManualRunTriggerIdempotencyHistoryGCAndPluginHotSwap`, `TestCRDValidationAndImmutability`, `TestControllerRestartPreservesState`.
 
-CI (`.github/workflows/`): `test.yml` — `go test -race -count=1 ./...`; `lint.yml` — сборка golangci-lint, `make lint-config`, `make lint` и `helm lint charts/node-health-engine`; `test-e2e.yml` — `make e2e` на kind.
+CI (`.github/workflows/`): `test.yml` - `go test -race -count=1 ./...`; `lint.yml` - building golangci-lint, `make lint-config`, `make lint` and `helm lint charts/node-health-engine`; `test-e2e.yml` - `make e2e` on kind.
 
-### Генерация
+### Code generation
 
-После правки `api/v1alpha1/*_types.go` или RBAC-маркеров в контроллерах — `make manifests generate`. Сгенерированное не правится руками: `config/crd/bases/`, `config/rbac/role.yaml`, `zz_generated.deepcopy.go`, `PROJECT`. Копии CRD в `charts/node-health-engine/crds/` и правила менеджера в `charts/node-health-engine/templates/clusterrole.yaml` синхронизируются с `config/` вручную.
+After editing `api/v1alpha1/*_types.go` or the RBAC markers in the controllers - `make manifests generate`. Generated files are not edited by hand: `config/crd/bases/`, `config/rbac/role.yaml`, `zz_generated.deepcopy.go`, `PROJECT`. The CRD copies in `charts/node-health-engine/crds/` and the manager rules in `charts/node-health-engine/templates/clusterrole.yaml` are synced with `config/` by hand.
 
-## Структура репозитория
+## Repository layout
 
 ```text
-api/v1alpha1/                 типы CRD с kubebuilder-маркерами (+ zz_generated.deepcopy.go)
-cmd/main.go                   менеджер: флаги, полевые индексы, регистрация контроллеров, pprof
-docs/                         архитектура, контракт плагина, runbook для SRE
-internal/engine/              ядро без обращений к API: имена, cron, бюджет очереди, разбор результата, Pod
-internal/controller/          четыре контроллера и полевые индексы
-pkg/sdk/                      Go SDK плагинов
-plugins/taints/               встроенный плагин taints и его манифесты
-examples/                     готовые примеры: ручные запуски, приоритеты, расписания, действия, shell-плагин
+api/v1alpha1/                 CRD types with kubebuilder markers (+ zz_generated.deepcopy.go)
+cmd/main.go                   manager: flags, field indexes, controller registration, pprof
+docs/                         architecture, plugin contract, runbook for SRE
+internal/engine/              core without API calls: names, cron, queue budget, result parsing, Pod
+internal/controller/          four controllers and field indexes
+pkg/sdk/                      Go SDK for plugins
+plugins/taints/               built-in taints plugin and its manifests
+examples/                     ready-made examples: manual runs, priorities, schedules, actions, shell plugin
 config/                       Kustomize: crd/, rbac/, manager/, default/, prometheus/, network-policy/, samples/
 charts/node-health-engine/    Helm chart: crds/, templates/, files/, values.yaml
-test/integration/             интеграционные тесты (build tag `integration`)
+test/integration/             integration tests (build tag `integration`)
 hack/                         e2e.sh, kind-load.sh, kind/cluster.yaml
 ```
 
-Подробнее о том, как устроены контроллеры, очередь и планировщик, — в [docs/architecture.md](docs/architecture.md).
+More about how the controllers, the queue and the scheduler are designed is in [docs/architecture.md](docs/architecture.md).
 
-## Лицензия
+## License
 
-Apache License 2.0 (см. заголовки исходных файлов).
+Apache License 2.0 (see the headers of the source files).

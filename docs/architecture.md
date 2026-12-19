@@ -79,7 +79,7 @@ Ownership is expressed through owner references, and deletion cascades without a
 - `NodeTest` → `CheckRun` (controller reference through `SetControllerReference`) → the plugin Pod (controller reference to the `CheckRun`);
 - `Node` → `NodeHealth` (a plain owner reference).
 
-A manual `CheckRun` has no owner reference when it is created. At dispatch the engine makes its `NodeTest` the controller owner (`adopt` in `dispatch`, best effort), so the adopted run also goes away with the test. A run that already has a different controller is left alone; if the owner patch failed, the run outlives the test, and after the test is deleted nobody cleans it up.
+A manual `CheckRun` has no owner reference when it is created. At dispatch the engine makes its `NodeTest` the controller owner (`adopt`, called in the candidate loop of `dispatch` and again on every pass of the executor while the run is active), so the adopted run also goes away with the test. A run that already has a different controller is left alone; if the owner patch failed on every pass, the run outlives the test, and after the test is deleted nobody cleans it up.
 
 ## 2. Components and data flow
 
@@ -166,7 +166,7 @@ NodeTest.reconcile
 2. `List` all `Node` objects; `List` the `CheckRun` objects by `CheckRunTestIndex` in the namespace of the test; `Get` the plugin.
 3. `settings := engine.SettingsOf(test)`, `targets := engine.SelectNodes(nodes, spec)`, `before := indexStates(status.nodes)`: a snapshot for the transition Events.
 4. Copy the status; `observedGeneration = generation`.
-5. **Scheduling.** `engine.ParseSchedule`. On an error: `scheduleErr`, `nextScheduleTime = nil`, no runs are created. Otherwise `dueSlot` (section 5): if a slot is due: `createRuns(..., TriggerSchedule, RunName)`, `lastScheduleTime = slot`. Then, if not `suspend`, `nextScheduleTime` is the first slot after `lastScheduleTime` (or after `creationTimestamp` if there were no slots yet); if it turned out not to be in the future (slots skipped because of `startingDeadlineSeconds`), the first slot after `now`. `requeue = clamp(next - now + 1s, 1s, 1h)`.
+5. **Scheduling.** `engine.ParseSchedule`. On an error: `scheduleErr`, `nextScheduleTime = nil`, no runs are created. Otherwise `dueSlot` (section 5); if a slot is due: `createRuns(..., TriggerSchedule, RunName)`, `lastScheduleTime = slot`. Then, if not `suspend`, `nextScheduleTime` is the first slot after `lastScheduleTime` (or after `creationTimestamp` if there were no slots yet); if it turned out not to be in the future (slots skipped because of `startingDeadlineSeconds`), the first slot after `now`. `requeue = clamp(next - now + 1s, 1s, 1h)`.
 6. **Trigger.** An annotation `nodehealth.io/trigger` with a value different from `status.lastTrigger` → `createRuns(..., now, TriggerByEvent, TriggerRunName)`, `status.lastTrigger = nonce`, Event `Triggered` (unless `disableEvents`). It works under `suspend` and with an invalid schedule too.
 7. `status.nodes = nodeStates(targets, runs, settings)`: for each target, `SortRuns` + `DeriveNodeState`; `status.summary = engine.Summarize(...)`; `status.active` is the number of active runs.
 8. `setConditions`: `Ready` and `Expectations`.
@@ -280,173 +280,174 @@ Then `collect` writes the status (phase, `reason`, `message`, `finishedTime`, `d
 
 `announce` emits an Event `Node<Health>` when the health **changes** (the initial assessment produces no event): `NodeHealthy` is Normal, `NodeDegraded`, `NodeUnhealthy`, `NodeUnknown` are Warning; message = `<reason>: <message>`.
 
-## 4. Очередь и конкурентность
+## 4. Queue and concurrency
 
-### 4.1 Машина состояний `CheckRun`
+### 4.1 The `CheckRun` state machine
 
 ```text
-(нет status) -> Pending -> Running --> Succeeded   verdict Pass
+(no status) -> Pending -> Running --> Succeeded   verdict Pass
                               |-----> Failed       verdict Fail
                               |-----> Error        verdict Error
                               `-----> TimedOut     verdict Error
 ```
 
-- Пустой `status.phase` индексируется и трактуется как `Pending` (`IndexCheckRunPhase`, `IsActive`).
-- Активный запуск (`engine.IsActive`): фаза `""`, `Pending` или `Running` и пустой `deletionTimestamp`. Только активные занимают бюджет и попадают в `status.active` теста.
-- Финальные фазы (`Succeeded`, `Failed`, `Error`, `TimedOut`) не меняются; `CheckRunPhase.Verdict()` отображает их в вердикт ноды.
+- An empty `status.phase` is indexed and treated as `Pending` (`IndexCheckRunPhase`, `IsActive`).
+- An active run (`engine.IsActive`): phase `""`, `Pending` or `Running` and an empty `deletionTimestamp`. Only active runs occupy the budget and are counted in the `status.active` of the test.
+- Final phases (`Succeeded`, `Failed`, `Error`, `TimedOut`) do not change; `CheckRunPhase.Verdict()` maps them to the node verdict.
 
-### 4.2 Бюджет
+### 4.2 Budget
 
 ```text
-G = --max-concurrent-runs        (глобальный лимит; 0 = без лимита)
-N = --max-concurrent-per-node    (лимит на ноду;     0 = без лимита)
-T = NodeTest.spec.maxConcurrentRuns (лимит на тест;  0 = без лимита)
+G = --max-concurrent-runs        (global limit;   0 = unlimited)
+N = --max-concurrent-per-node    (per-node limit; 0 = unlimited)
+T = NodeTest.spec.maxConcurrentRuns (per-test limit; 0 = unlimited)
 
-Fits(run)  <=>  (G == 0  или  R        < G)
-            и  (N == 0  или  R_node   < N)      для run.spec.node
-            и  (T == 0  или  R_test   < T)      для run.namespace/spec.test
+Fits(run)  <=>  (G == 0  or   R        < G)
+            and (N == 0  or   R_node   < N)      for run.spec.node
+            and (T == 0  or   R_test   < T)      for run.namespace/spec.test
 
 Reserve(run):  R += 1;  R_node += 1;  R_test += 1
 ```
 
-`R` — число активных `Running`-запусков всего, `R_node` — на конкретной ноде, `R_test` — у конкретного `NodeTest`. `T` берётся из *текущих* настроек теста.
+`R` is the number of active `Running` runs in total, `R_node` on one particular node, `R_test` for one particular `NodeTest`. `T` is taken from the *current* settings of the test.
 
-### 4.3 Проход диспетчера
+### 4.3 A dispatch pass
 
 ```text
 dispatch():
-  lock(dispatchMu)                                   # один проход на процесс
+  lock(dispatchMu)                                   # one pass per process
   pending = List(CheckRun, status.phase == Pending)
   running = List(CheckRun, status.phase == Running)
-  SetActive(len(pending), len(running))              # снимок для метрики
+  SetActive(len(pending), len(running))              # snapshot for the metric
 
-  inFlight = { r in pending : key(r) in admittedInFlight }   # диспетчеризованы, но кэш ещё
-  admittedInFlight -= ключи, которых нет среди pending       # не показал их Running (или финал)
+  inFlight = { r in pending : key(r) in admittedInFlight }   # dispatched, but the cache has not yet
+  admittedInFlight -= keys that are not in pending           # shown them Running yet (or final)
 
   budget = NewBudget(G, N)
   for r in running, IsActive(r), r not in inFlight:  budget.Add(r, T(test(r)))
   for r in inFlight:                                 budget.Add(r, T(test(r)))
 
-  candidates = [ r in pending : IsActive(r) и r not in inFlight и test(r) существует ]
-                # у кого NodeTest удалён — сразу Error/TestNotFound
-  SortPending(candidates)        # priority по убыванию, creationTimestamp по возрастанию, namespace, name
+  candidates = [ r in pending : IsActive(r) and r not in inFlight and test(r) exists ]
+                # those whose NodeTest is deleted go straight to Error/TestNotFound
+  SortPending(candidates)        # priority descending, creationTimestamp ascending, namespace, name
 
-  for c in candidates (по порядку):
-    if not budget.Fits(c.run, c.MaxConcurrent): continue     # не влез — пропускаем
-    Plugin теста не найден              -> Error/PluginNotFound, continue
-    BuildInput(...) вернул ошибку       -> Error/InvalidParams,   continue
-    adopt(run, test)                    # controller owner = NodeTest, если его нет; неудача только логируется
+  for c in candidates (in order):
+    if not budget.Fits(c.run, c.MaxConcurrent): continue     # does not fit - skipped
+    Test plugin not found               -> Error/PluginNotFound, continue
+    BuildInput(...) returned error      -> Error/InvalidParams, continue
+    adopt(run, test)                    # controller owner = NodeTest if there is none; a failure is only logged,
+                                        # and the executor repeats the patch on every pass of the run
     start(run):  Running, startedTime, queueDuration, priority, plugin, image
-                 конфликт записи        -> continue
+                 write conflict         -> continue
     budget.Reserve(c.run, c.MaxConcurrent)
     admittedInFlight += key(run);  admitted[key(run)] = run
   return admitted
 ```
 
-Свойства:
+Properties:
 
-- **Порядок.** `engine.SortPending`: `priority` по убыванию → `metadata.creationTimestamp` по возрастанию (FIFO) → `namespace` → `name`. Стабильная сортировка.
-- **Нет блокировки головы очереди.** Кандидат, не влезший в бюджет, пропускается; следующие за ним (в том числе с меньшим приоритетом) запускаются, если для них место есть.
-- **Лимиты не превышаются при параллельных reconcile.** `dispatchMu` сериализует проходы, а `admittedInFlight` заряжает в бюджет запуски, диспетчеризованные этим процессом, до того как кэш увидит их `Running`, и не даёт диспетчеризовать их повторно.
-- **Когда выполняется.** При каждом reconcile `CheckRun`, который ещё не `Running` (фаза `""` или `Pending`: событие создания/обновления и тик 2 с; reconcile `Running`-запуска диспетчер не вызывает), а также сразу после `collect`. Каждый `Pending`-запуск каждые 2 секунды провоцирует полный проход — при очень глубокой очереди это квадратичная работа по спискам (`List` + сортировка на каждый reconcile); это известная плата текущего дизайна.
-- **Метрика — снимок.** `node_health_engine_check_runs_active` публикуется в начале прохода и в `finish`; проход, который диспетчеризует все `Pending`, оставит «Pending: N» до следующего прохода.
+- **Order.** `engine.SortPending`: `priority` descending → `metadata.creationTimestamp` ascending (FIFO) → `namespace` → `name`. A stable sort.
+- **No head-of-line blocking.** A candidate that does not fit into the budget is skipped; the candidates after it (lower priority included) are started if there is room for them.
+- **The limits are not exceeded by parallel reconciles.** `dispatchMu` serializes the passes, and `admittedInFlight` charges the runs dispatched by this process to the budget before the cache sees them `Running`, and prevents dispatching them again.
+- **When it runs.** On every reconcile of a `CheckRun` that is not `Running` yet (phase `""` or `Pending`: a create/update event and the 2 s tick; the reconcile of a `Running` run does not call the dispatcher), and also right after `collect`. Every `Pending` run provokes a full pass every 2 seconds; with a very deep queue this is quadratic work over the lists (`List` + sorting on every reconcile); this is the known price of the current design.
+- **The metric is a snapshot.** `node_health_engine_check_runs_active` is published at the start of a pass and in `finish`; a pass that dispatches all `Pending` runs leaves "Pending: N" until the next pass.
 
-## 5. Планировщик
+## 5. Scheduler
 
-### 5.1 Расписание
+### 5.1 Schedule
 
-`engine.ParseSchedule` → `cron.ParseStandard` из `robfig/cron/v3`: 5 полей (минута, час, день месяца, месяц, день недели), дескрипторы `@yearly`/`@annually`, `@monthly`, `@weekly`, `@daily`/`@midnight`, `@hourly`, `@every <duration>`; необязательный префикс `CRON_TZ=<зона>` (или `TZ=`). Без префикса — локальная зона процесса менеджера. Ошибка разбора → `Ready=False` / `InvalidSchedule`, планирование останавливается, триггер-аннотация продолжает работать.
+`engine.ParseSchedule` → `cron.ParseStandard` from `robfig/cron/v3`: 5 fields (minute, hour, day of month, month, day of week), the descriptors `@yearly`/`@annually`, `@monthly`, `@weekly`, `@daily`/`@midnight`, `@hourly`, `@every <duration>`; an optional prefix `CRON_TZ=<zone>` (or `TZ=`). Without the prefix, the local zone of the manager process. A parse error → `Ready=False` / `InvalidSchedule`: scheduling stops, the trigger annotation keeps working. The same for an expression without an occurrence in the five years after now (`0 0 31 2 *`): the cron library reports the zero time for it, and without the check such a test would be retried every second.
 
-Для `@every` `Next(t) = t + interval` (robfig `ConstantDelaySchedule`): интервал отсчитывается от переданного момента, а не от сетки прошедших слотов.
+For `@every`, `Next(t) = t + interval` (robfig `ConstantDelaySchedule`): the interval is counted from the passed moment, not from the grid of past slots.
 
-### 5.2 Какой слот запускать
+### 5.2 Which slot to run
 
 ```text
 dueSlot(sched, test, status, now):
-  если test.suspend:                                          нет слота
-  если status.lastScheduleTime == nil и не test.deferFirstRun:
+  if test.suspend:                                              no slot
+  if status.lastScheduleTime == nil and not test.deferFirstRun:
       slot = MissedSlot(sched, test.creationTimestamp, now)
-      вернуть slot, если он найден, иначе now                 # новый тест запускается сразу
-  earliest = status.lastScheduleTime, иначе test.creationTimestamp
-  если test.startingDeadlineSeconds > 0:
+      return slot if one is found, else now                 # a new test runs immediately
+  earliest = status.lastScheduleTime, else test.creationTimestamp
+  if test.startingDeadlineSeconds > 0:
       earliest = max(earliest, now - startingDeadlineSeconds)
-  вернуть MissedSlot(sched, earliest, now)
+  return MissedSlot(sched, earliest, now)
 ```
 
-- Новый тест (без `deferFirstRun`) запускается при первом reconcile; если с момента создания уже прошёл слот — первым запуском становится этот слот, чтобы сохранить фазу расписания.
-- `suspend` останавливает только cron-запуски.
-- `startingDeadlineSeconds` сужает окно поиска: слоты старше дедлайна не запускаются. Для `@every` дедлайн должен быть не меньше интервала: `Next(earliest) = earliest + interval`, и при `startingDeadlineSeconds < interval` условие «слот в окне» не выполнится никогда.
+- A new test (without `deferFirstRun`) runs on the first reconcile; if a slot has already passed since its creation, that slot becomes the first run, to preserve the phase of the schedule.
+- `suspend` stops only the cron runs.
+- `startingDeadlineSeconds` narrows the search window: slots older than the deadline are not run. For `@every` the deadline must be at least the interval: `Next(earliest) = earliest + interval`, and with `startingDeadlineSeconds < interval` the "slot within the window" condition is never met.
 
-### 5.3 `MissedSlot`: бисекция
+### 5.3 `MissedSlot`: bisection
 
 ```text
-MissedSlot(sched, earliest, now) -> (slot, найден):
+MissedSlot(sched, earliest, now) -> (slot, found):
   lo, hi = trunc_to_second(earliest), trunc_to_second(now)
-  если sched.Next(lo) > now:  вернуть (найден = false)        # первый слот за earliest ещё впереди
-  пока hi - lo > 1s:
+  if sched.Next(lo) > now:  return (found = false)            # the first slot after earliest is still ahead
+  while hi - lo > 1s:
       mid = trunc_to_second(lo + (hi - lo) / 2)
-      если sched.Next(mid) > now:  hi = mid                   # после mid слотов до now нет
-      иначе:                      lo = mid                    # слот после mid существует
+      if sched.Next(mid) > now:    hi = mid                   # no slots after mid up to now
+      else:                       lo = mid                    # a slot after mid exists
   slot = sched.Next(lo)
-  вернуть (slot, найден = slot <= now)
+  return (slot, found = slot <= now)
 ```
 
-Инвариант цикла: после `lo` существует слот не позже `now`, а в `[hi, now]` слотов нет. Каждая итерация вдвое уменьшает интервал, поэтому час простоя стоит около 12 вызовов `Next`, год — около 26, вместо одного вызова на каждый пропущенный слот. Целые секунды нужны потому, что `@every` округляет от наносекундной части аргумента; итоговый `slot` проверяется против неусечённого `now`.
+Loop invariant: after `lo` a slot exists that is not later than `now`, and there are no slots in `[hi, now]`. Every iteration halves the interval, so an hour of downtime costs about 12 `Next` calls and a year about 26, instead of one call per missed slot. Whole seconds are needed because `@every` rounds from the nanosecond part of the argument; the final `slot` is checked against the untruncated `now`.
 
-Примеры:
+Examples:
 
-| Расписание | `lastScheduleTime` | `now` | Результат |
+| Schedule | `lastScheduleTime` | `now` | Result |
 |---|---|---|---|
-| `*/5 * * * *` | 12:00 | 12:43 | один запуск на слот 12:40 |
-| `*/5 * * * *`, `startingDeadlineSeconds: 120` | 12:00 | 12:43 | слота в окне нет; `nextScheduleTime` = 12:45 |
-| `@every 2m` | L | L + 10 мин | catch-up сразу (`slot ≈ now`), сетка отсчитывается заново |
-| любой, новый тест | — | — | запуск немедленно (`slot = now`), если с создания не было слота |
+| `*/5 * * * *` | 12:00 | 12:43 | one run for the 12:40 slot |
+| `*/5 * * * *`, `startingDeadlineSeconds: 120` | 12:00 | 12:43 | no slot within the window; `nextScheduleTime` = 12:45 |
+| `@every 2m` | L | L + 10 min | catch-up at once (`slot ≈ now`), the grid starts over |
+| any, new test | - | - | a run immediately (`slot = now`) if there was no slot since creation |
 
-### 5.4 Следующий слот и requeue
+### 5.4 The next slot and the requeue
 
 ```text
-base  = status.lastScheduleTime, иначе test.creationTimestamp
+base  = status.lastScheduleTime, else test.creationTimestamp
 next  = NextSlot(sched, base)
-если next <= now:  next = NextSlot(sched, now)        # пропущенные слоты не показывать как будущие
-status.nextScheduleTime = next                        # пусто при suspend или невалидном расписании
+if next <= now:    next = NextSlot(sched, now)        # do not show missed slots as future ones
+status.nextScheduleTime = next                        # empty with suspend or an invalid schedule
 requeue = clamp(next - now + 1s, 1s, 1h)
 ```
 
-Событийные watch'и (раздел 3.3) покрывают остальное: изменение нод, плагина, запусков или аннотации запускает reconcile немедленно.
+The event watches (section 3.3) cover the rest: a change of the nodes, the plugin, the runs or the annotation starts a reconcile immediately.
 
-## 6. Действия на нодах
+## 6. Node actions
 
-### 6.1 План
+### 6.1 The plan
 
 ```text
 NodePlan.AddAction(actions, namespace, name):
-  taint (если actions.taint задан):
-      value  = actions.taint.value  иначе "<namespace>.<name>"
-               (длиннее 63 символов -> первые 54 + "." + hash8)
-      effect = actions.taint.effect иначе NoSchedule
-      значение не проходит IsValidLabelValue -> план.Invalid += причина, действие пропущено
-      иначе добавить (key, value, effect), если такой пары (key, effect) ещё нет
-  label (если actions.label задан):
-      value  = actions.label.value иначе "failing"
-      значение не проходит IsValidLabelValue -> план.Invalid += причина, пропуск
-      labels[key] = value, если ключа ещё нет (первый тест выигрывает)
+  taint (if actions.taint is set):
+      value  = actions.taint.value  else "<namespace>.<name>"
+               (longer than 63 characters -> first 54 + "." + hash8)
+      effect = actions.taint.effect else NoSchedule
+      the value does not pass IsValidLabelValue -> plan.Invalid += reason, the action is skipped
+      otherwise add (key, value, effect) if there is no such (key, effect) pair yet
+  label (if actions.label is set):
+      value  = actions.label.value else "failing"
+      the value does not pass IsValidLabelValue -> plan.Invalid += reason, skip
+      labels[key] = value if the key is not there yet (the first test wins)
 ```
 
-План строится только из тестов, по которым нода **`failing`** (порог достигнут), а не просто с последним вердиктом `Fail`. Два теста с одинаковыми `key` и `effect` схлопываются в один taint. CRD дополнительно проверяет `value` паттерном корректного label value, так что `plan.Invalid` — страховка: пропущенное действие не мешает обновлять `NodeHealth` и патчить ноду, а о каждой причине выпускается Warning-Event `InvalidAction`.
+The plan is built only from the tests under which the node is **`failing`** (the threshold is reached), not merely from those with the latest verdict `Fail`. Two tests with the same `key` and `effect` collapse into one taint. The CRD additionally validates `value` against the valid label value pattern, so `plan.Invalid` is a safety net: a skipped action does not prevent updating the `NodeHealth` and patching the node, and a Warning Event `InvalidAction` is emitted for every reason.
 
-### 6.2 `PlanNode`: чужое сохраняется, своё заменяется
+### 6.2 `PlanNode`: what is not ours stays, what is ours is replaced
 
 ```text
 taints = [t in node.spec.taints : not IsOwnedKey(t.key)]  ++  plan.taints
-         отсортировать по (key, effect)
-labels = { k: v in node.labels : not IsOwnedKey(k) }  объединённые с plan.labels
+         sort by (key, effect)
+labels = { k: v in node.labels : not IsOwnedKey(k) }  merged with plan.labels
 changed = not equalTaints(node.spec.taints, taints)
-          или ownedLabels(node.labels) != ownedLabels(labels)
+          or ownedLabels(node.labels) != ownedLabels(labels)
 ```
 
-`equalTaints` сравнивает мультимножество `(key, effect, value)` без учёта порядка; `timeAdded` игнорируется — API server проставляет его для `NoExecute`-taint'ов, и сравнение с ним начинало бы бесконечный цикл патчей.
+`equalTaints` compares the multiset of `(key, effect, value)` regardless of order; `timeAdded` is ignored: the API server sets it for `NoExecute` taints, and comparing with it would start an endless loop of patches.
 
-### 6.3 Патч с optimistic lock
+### 6.3 The patch with the optimistic lock
 
 ```go
 previous := node.DeepCopy()
@@ -455,83 +456,86 @@ node.Labels = labels
 r.Patch(ctx, &node, client.MergeFromWithOptions(previous, client.MergeFromWithOptimisticLock{}))
 ```
 
-- **Merge patch** (RFC 7386) от `previous` к изменённому объекту содержит только то, что действительно поменялось: для `metadata.labels` это по-ключевое слияние (чужие ключи не упоминаются и не затираются), для `spec.taints` — атомарный список, который заменяется целиком.
-- **`MergeFromWithOptimisticLock`** добавляет в тело патча `metadata.resourceVersion` из `previous`: если `Node` успел измениться между чтением из кэша и патчем (kubelet пишет conditions каждые несколько секунд, другие контроллеры ставят свои taint'ы), API server ответит `409 Conflict`.
-- **Конфликт → requeue.** `requeueOnConflict` превращает его в повтор через миллисекунду, уже по свежим данным из кэша. Поэтому чужие taint'ы и label'ы не теряются: они читаются из той же версии объекта, на которую наложен lock, а любая гонка заканчивается конфликтом, а не потерянным обновлением.
+- **Merge patch** (RFC 7386) from `previous` to the modified object contains only what has really changed: for `metadata.labels` it is a key-by-key merge (foreign keys are neither mentioned nor overwritten), for `spec.taints` it is an atomic list that is replaced as a whole.
+- **`MergeFromWithOptimisticLock`** adds `metadata.resourceVersion` from `previous` to the patch body: if the `Node` has changed between the read from the cache and the patch (the kubelet writes conditions every few seconds, other controllers add their own taints), the API server answers `409 Conflict`.
+- **Conflict → requeue.** `requeueOnConflict` turns it into a retry a millisecond later, already with fresh data from the cache. This is why foreign taints and labels are not lost: they are read from the same version of the object that the lock is put on, and any race ends in a conflict, not in a lost update.
 
-Следствия, о которых стоит помнить:
+Consequences worth remembering:
 
-- Любой `nodehealth.io/*` на ноде, не входящий в план текущих `failing`-тестов, удаляется на следующем reconcile — в том числе добавленный вручную.
-- Ручное снятие taint'а движка бесполезно, пока тест `failing`: он вернётся.
-- Когда нода перестаёт быть `failing` или тест (или его `spec.actions`) удалён, действия снимаются сами. `suspend` их не снимает: новые запуски останавливаются, а `failing` держится до ближайшего успешного запуска.
-- Без работающего движка `nodehealth.io/*` остаётся на нодах — снимать вручную (см. [runbook](runbook.md)).
+- Any `nodehealth.io/*` on the node that is not part of the plan of the current `failing` tests is removed on the next reconcile - one added by hand included.
+- Removing an engine taint by hand is useless while the test is `failing`: it comes back.
+- When the node stops being `failing`, or the test (or its `spec.actions`) is deleted, the actions are lifted by themselves. `suspend` does not lift them: new runs stop, and `failing` holds until the next successful run.
+- Without a running engine, `nodehealth.io/*` stays on the nodes - remove it by hand (see [runbook](runbook.md)).
 
-## 7. Агрегация NodeHealth
+## 7. NodeHealth aggregation
 
-Счётчики `NodeHealth.status` по каждой паре (тест, нода) попадают ровно в одну корзину: `failing` (нода `failing` по тесту), `passing` (вердикт `Pass` и не `failing`), `errored` (вердикт `Error` и не `failing`) — либо никуда, если завершённых запусков ещё не было. Поэтому в фазе восстановления (`failing: true`, последний запуск `Pass`) тест считается `failing`, а не `passing`.
+The counters of `NodeHealth.status` for each (test, node) pair fall into exactly one bucket: `failing` (the node is `failing` under the test), `passing` (verdict `Pass` and not `failing`), `errored` (verdict `Error` and not `failing`), or into none if there were no finished runs yet. This is why in the recovery phase (`failing: true`, the latest run `Pass`) the test counts as `failing`, not as `passing`.
 
-`engine.AssessHealth` — первое совпавшее условие:
+`engine.AssessHealth` takes the first matching condition:
 
-| # | Условие | Health | Reason | Message |
+| # | Condition | Health | Reason | Message |
 |---|---|---|---|---|
-| 1 | kubelet не Ready | `Unhealthy` | `NodeNotReady` | the kubelet reports Ready=False |
-| 2 | `failing > 0` и `passing == 0` | `Unhealthy` | `FailingTests` | N of M tests failing, none passing |
-| 3 | (`failing > 0` или `errored > 0`) и `passing == 0` | `Unknown` | `TestErrors` | N of M tests erroring, none evaluated |
-| 4 | `failing > 0` (и `passing > 0`) | `Degraded` | `FailingTests` | P passing, F failing, E erroring of T tests |
-| 5 | `errored > 0` (и `passing > 0`) | `Degraded` | `TestErrors` | та же строка |
+| 1 | kubelet not Ready | `Unhealthy` | `NodeNotReady` | the kubelet reports Ready=False |
+| 2 | `failing > 0` and `passing == 0` | `Unhealthy` | `FailingTests` | N of M tests failing, none passing |
+| 3 | (`failing > 0` or `errored > 0`) and `passing == 0` | `Unknown` | `TestErrors` | N of M tests erroring, none evaluated |
+| 4 | `failing > 0` (and `passing > 0`) | `Degraded` | `FailingTests` | P passing, F failing, E erroring of T tests |
+| 5 | `errored > 0` (and `passing > 0`) | `Degraded` | `TestErrors` | the same string |
 | 6 | `passing > 0` | `Healthy` | `AllTestsPassing` | all N evaluated tests passing |
 | 7 | `tests == 0` | `Unknown` | `NoTests` | no NodeTest targets the node |
-| 8 | иначе | `Unknown` | `NotEvaluated` | no test has finished on the node yet |
+| 8 | otherwise | `Unknown` | `NotEvaluated` | no test has finished on the node yet |
 
-`engine.KubeletState` читает `Node` без запуска плагинов: `ready` (condition `Ready` равна `True`), `unschedulable` (`spec.unschedulable`), `taints` (число taint'ов), `conditions[]` — `"Type=Status"` каждой condition, которая не в норме; для `MemoryPressure`, `DiskPressure`, `PIDPressure`, `NetworkUnavailable` норма — `False`, для остальных — `True`.
+`engine.KubeletState` reads the `Node` without running any plugins: `ready` (the `Ready` condition equals `True`), `unschedulable` (`spec.unschedulable`), `taints` (the number of taints), `conditions[]` as the `"Type=Status"` of every condition that is not normal; for `MemoryPressure`, `DiskPressure`, `PIDPressure`, `NetworkUnavailable` normal is `False`, for the others `True`.
 
-## 8. Константы и тайминги
+## 8. Constants and timings
 
-| Константа | Значение | Где | Смысл |
+| Constant | Value | Where | Meaning |
 |---|---|---|---|
-| `watchInterval` | 2 s | `checkrun_controller.go` | Период пересмотра активного запуска |
-| `podGrace` | 15 s | `checkrun_controller.go` | Сколько ждать Pod после `timeoutSeconds`, прежде чем объявить `TimedOut` |
-| `logGrace` | 30 s | `checkrun_controller.go` | Сколько retry'ить чтение лога завершённого Pod'а, прежде чем объявить `LogsUnavailable` |
-| чтение лога | 15 s | `readLogs` | Дедлайн на поток логов |
-| `maxLogBytes` | 1 МиБ | `checkrun_controller.go` | Сколько вывода Pod'а читается |
-| `logTailBytes` | 4096 | `checkrun_controller.go` | Хвост вывода в `status.log` неуспешного запуска |
-| `maxPodAttempts` | 3 | `checkrun_controller.go` | Сколько Pod'ов создаётся на один запуск |
-| сообщение Event | 1000 байт | `record` | Warning на `CheckRun` обрезается по границе руны |
-| `MaxResultMetrics` | 128 | `result.go` | Максимум метрик в результате плагина |
-| `MaxMetricNameLength` | 128 | `result.go` | Максимум длины имени метрики |
-| `maxParamsFileSize` | 4 МиБ | `pkg/sdk/sdk.go` | Лимит файла `--params-file` |
-| `deadlineGrace` | 5 s | `pkg/sdk/run.go` | Сколько `sdk.Main` ждёт check после дедлайна |
-| `nameMaxLength` | 253 | `names.go` | Лимит DNS-subdomain |
-| `PodPrefix` | `nhe-` | `names.go` | Префикс имени Pod плагина |
-| `ContainerName` | `plugin` | `names.go` | Имя контейнера плагина |
-| `OwnedPrefix` | `nodehealth.io/` | `names.go` | Префикс, принадлежащий движку на нодах |
-| leader election ID | `b0f3540e.nodehealth.io` | `cmd/main.go` | — |
+| `watchInterval` | 2 s | `checkrun_controller.go` | Period of re-examining an active run |
+| `podGrace` | 15 s | `checkrun_controller.go` | How long to wait for the Pod after `timeoutSeconds` before declaring `TimedOut` |
+| `logGrace` | 30 s | `checkrun_controller.go` | How long to retry reading the log of a finished Pod before declaring `LogsUnavailable` |
+| log read | 15 s | `readLogs` | Deadline on the log stream |
+| `maxLogBytes` | 1 MiB | `checkrun_controller.go` | How much of the Pod output is read |
+| `logTailBytes` | 4096 | `checkrun_controller.go` | Output tail in `status.log` of an unsuccessful run |
+| `maxPodAttempts` | 3 | `checkrun_controller.go` | How many Pods are created per run |
+| Event message | 1000 bytes | `record` | The Warning on the `CheckRun` is cut on a rune boundary |
+| `MaxResultMetrics` | 128 | `result.go` | Maximum number of metrics in a plugin result |
+| `MaxMetricNameLength` | 128 | `result.go` | Maximum length of a metric name |
+| `MaxSummaryBytes` | 512 | `result.go` | Length the `summary` of a result is cut to |
+| `MaxResultDetails` | 32 | `result.go` | Number of `details` entries that are kept |
+| `MaxDetailBytes` | 256 | `result.go` | Length every text field of a `details` entry is cut to |
+| `maxParamsFileSize` | 4 MiB | `pkg/sdk/sdk.go` | Size limit of the `--params-file` file |
+| `deadlineGrace` | 5 s | `pkg/sdk/run.go` | How long `sdk.Main` waits for the check after the deadline |
+| `nameMaxLength` | 253 | `names.go` | DNS-subdomain limit |
+| `PodPrefix` | `nhe-` | `names.go` | Prefix of the plugin Pod name |
+| `ContainerName` | `plugin` | `names.go` | Name of the plugin container |
+| `OwnedPrefix` | `nodehealth.io/` | `names.go` | The prefix that the engine owns on nodes |
+| leader election ID | `b0f3540e.nodehealth.io` | `cmd/main.go` | - |
 
-Флаги, значения по умолчанию и их смысл — в [README](../README.md#очередь-и-конкурентность).
+The flags, their defaults and their meaning are described in the [README](../README.md#queue-and-concurrency).
 
-## 9. Сбои и рестарты
+## 9. Failures and restarts
 
-- **Рестарт менеджера.** `Pending`-запуски остаются в etcd. Для `Running`-запуска Pod ищется по детерминированному имени `nhe-<uid>`: на месте — исполнитель продолжает следить; исчез — Pod пересоздаётся (`attempts++`, не больше 3). Пропущенный слот отрабатывается одним catch-up'ом; состояние нод и план действий пересчитываются из истории.
-- **Leader election.** `--leader-elect` выключен по умолчанию в бинарнике, включён в Kustomize-манифестах и Helm chart'е; ID `b0f3540e.nodehealth.io`. Реплики без leader'а простаивают. pprof-сервер запускается на каждой реплике (`NeedLeaderElection() == false`).
-- **Ошибки API.** Возвращаются из `Reconcile` → backoff controller-runtime; `409 Conflict` → requeue через 1 мс.
-- **Терминальные ошибки Pod'а.** `Invalid`/`Forbidden`/`BadRequest` на `Create` сразу дают `Error` / `PodRejected`; фатальные waiting-причины — `Error` с именем причины; превышение `timeoutSeconds` — `TimedOut`.
-- **Нода удалена.** `NodeHealth` уходит через owner reference; если GC задержался, `NodeHealthReconciler` удаляет его сам и снимает ряды метрик.
-- **Тест удалён.** Его запланированные запуски уходят каскадом — вместе с ручными `CheckRun`, которые уже диспетчеризованы (и потому усыновлены тестом); ручной запуск, ещё стоявший в очереди, при попытке диспетчеризации получает `Error` / `TestNotFound`.
-- **Нода NotReady.** NodeHealth сразу `Unhealthy` / `NodeNotReady` независимо от тестов; запуски на ней будут ждать Pod, пока не сработает `--pod-start-timeout` (`PodStuck`) или `timeoutSeconds + 15s` (`TimedOut`).
+- **Manager restart.** `Pending` runs stay in etcd. For a `Running` run the Pod is looked up by the deterministic name `nhe-<uid>`: if it is there, the executor keeps watching it; if it is gone, the Pod is created again (`attempts++`, at most 3). The missed slot is worked off by a single catch-up; the node states and the action plan are recomputed from the history.
+- **Leader election.** `--leader-elect` is off by default in the binary and on in the Kustomize manifests and the Helm chart; ID `b0f3540e.nodehealth.io`. Replicas without the leader idle. The pprof server starts on every replica (`NeedLeaderElection() == false`).
+- **API errors.** Returned from `Reconcile` → the controller-runtime backoff; `409 Conflict` → a requeue in 1 ms.
+- **Terminal Pod errors.** `Invalid`/`Forbidden`/`BadRequest` on `Create` give `Error` / `PodRejected` at once; fatal waiting reasons give `Error` with the name of the reason; exceeding `timeoutSeconds` gives `TimedOut`.
+- **Node deleted.** `NodeHealth` goes away through the owner reference; if the GC is late, `NodeHealthReconciler` deletes it itself and drops the metric series.
+- **Test deleted.** Its scheduled runs go away in a cascade, together with the manual `CheckRun` objects that were already dispatched (and therefore adopted by the test); a manual run that was still waiting in the queue gets `Error` / `TestNotFound` when a dispatch is attempted.
+- **Node NotReady.** NodeHealth is `Unhealthy` / `NodeNotReady` at once, regardless of the tests; runs on it wait for the Pod until `--pod-start-timeout` fires (`PodStuck`) or `timeoutSeconds + 15s` (`TimedOut`).
 
-## 10. Наблюдаемость
+## 10. Observability
 
-| Метрика | Где обновляется | Когда |
+| Metric | Updated in | When |
 |---|---|---|
-| `node_health_engine_check_runs_total` | `engine.ObserveRun` | `record` — запуск достиг финальной фазы (в т. ч. решённой движком) |
-| `node_health_engine_check_run_duration_seconds` | `engine.ObserveRun` | там же |
-| `node_health_engine_check_run_queue_seconds` | `engine.ObserveDispatch` | `start` — запуск диспетчеризован |
-| `node_health_engine_check_runs_active` | `engine.SetActive` | начало прохода диспетчера и `finish` |
-| `node_health_engine_node_verdict` | `engine.SetTestStates` | конец reconcile `NodeTest` (ряды теста заменяются целиком) |
-| `node_health_engine_plugin_metric` | `engine.SetTestStates` | там же — по `status.nodes[].metrics` |
-| `node_health_engine_node_health` | `engine.SetNodeHealth` | конец reconcile `NodeHealth` |
-| `node_health_engine_dispatch_capacity` | `engine.SetDispatchCapacity` | старт контроллера `checkrun` |
+| `node_health_engine_check_runs_total` | `engine.ObserveRun` | `record`: the run reached a final phase (one decided by the engine included) |
+| `node_health_engine_check_run_duration_seconds` | `engine.ObserveRun` | same place |
+| `node_health_engine_check_run_queue_seconds` | `engine.ObserveDispatch` | `start`: a run is dispatched |
+| `node_health_engine_check_runs_active` | `engine.SetActive` | start of a dispatcher pass and `finish` |
+| `node_health_engine_node_verdict` | `engine.SetTestStates` | end of the `NodeTest` reconcile (the series of the test are replaced as a whole) |
+| `node_health_engine_plugin_metric` | `engine.SetTestStates` | same place, from `status.nodes[].metrics` |
+| `node_health_engine_node_health` | `engine.SetNodeHealth` | end of the `NodeHealth` reconcile |
+| `node_health_engine_dispatch_capacity` | `engine.SetDispatchCapacity` | start of the `checkrun` controller |
 
-`DeleteTest` и `DeleteNodeHealth` снимают ряды удалённых тестов и нод. Полная таблица метрик с лейблами и примерами PromQL — в [README](../README.md#наблюдаемость-и-метрики-prometheus); готовые алерты — `config/prometheus/alerts.yaml`.
+`DeleteTest` and `DeleteNodeHealth` drop the series of deleted tests and nodes. The full table of metrics with labels and PromQL examples is in the [README](../README.md#observability-and-prometheus-metrics); ready-made alerts are in `config/prometheus/alerts.yaml`.
 
-Логи — zap через controller-runtime; диагностические сообщения `V(1)` (`Dispatched CheckRun`, `Scheduled CheckRuns`), ошибки — `log.Error`. Events перечислены в разделе 3 и в [README](../README.md#events).
+Logs are zap through controller-runtime; diagnostic messages at `V(1)` (`Dispatched CheckRun`, `Scheduled CheckRuns`), errors through `log.Error`. Events are listed in section 3 and in the [README](../README.md#events).
