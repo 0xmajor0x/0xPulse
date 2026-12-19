@@ -22,6 +22,7 @@ helm install node-health-engine ./charts/node-health-engine \
 | `queue.maxConcurrentPerNode` | `2` | Per-node concurrent CheckRuns limit (`0` = unlimited) |
 | `queue.podStartTimeout` | `30s` | Timeout waiting for plugin Pod container start |
 | `queue.keepFailedPods` | `false` | Keep failed plugin Pods for debugging |
+| `queue.manualRunsTargetsOnly` | `false` | End a manual `CheckRun` on a node its `NodeTest` does not target as `Error`/`NodeNotTargeted` (`--manual-runs-targets-only`) |
 | `metrics.enabled` | `true` | Enable metrics endpoint & Service |
 | `metrics.secure` | `true` | Serve metrics over HTTPS with authn/authz |
 | `metrics.serviceMonitor.enabled` | `false` | Create Prometheus Operator `ServiceMonitor` |

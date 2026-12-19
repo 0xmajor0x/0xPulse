@@ -48,11 +48,12 @@ Consequences:
 
 ### 1.4 Safe status writes despite informer cache lag
 
-The controllers read objects from the controller-runtime cache and write to the API server. Between a write and the arrival of the watch event in the cache, the cache still serves the old version: a reconcile that follows right after the write may read a stale `resourceVersion`, and its write ends with `409 Conflict`. Three rules protect against this:
+The controllers read objects from the controller-runtime cache and write to the API server. Between a write and the arrival of the watch event in the cache, the cache still serves the old version: a reconcile that follows right after the write may read a stale `resourceVersion`, and its write ends with `409 Conflict`. Four rules protect against this:
 
 1. **A conflict is a requeue, not an error.** All four `Reconcile` methods wrap the inner `reconcile` in `requeueOnConflict`: `apierrors.IsConflict` turns into `ctrl.Result{RequeueAfter: time.Millisecond}`; by the next pass the cache has caught up.
 2. **After a write, work with the mutated object.** `dispatch` returns the updated objects in `admitted`, and `reconcile` continues with them without re-reading the run from the cache.
 3. **Account for your own writes that the cache does not see yet.** The dispatcher remembers the keys of the dispatched runs in `admittedInFlight` and charges them to the budget even while the cache still lists them as `Pending` (section 4).
+4. **Do not hand a stale copy a fresh `resourceVersion`.** A write that follows another write on the same object carries the version the first one returned. The refusal of `--manual-runs-targets-only` is therefore written before the owner patch of the run and not after it (section 4.3): a copy of the run from before the patch has no owner, the patch would give that copy the current version, and the refusal would be recorded a second time.
 
 The `Node` patch uses the same mechanism: the optimistic lock turns a race with the kubelet into a conflict and a requeue (section 6).
 
@@ -79,7 +80,7 @@ Ownership is expressed through owner references, and deletion cascades without a
 - `NodeTest` → `CheckRun` (controller reference through `SetControllerReference`) → the plugin Pod (controller reference to the `CheckRun`);
 - `Node` → `NodeHealth` (a plain owner reference).
 
-A manual `CheckRun` has no owner reference when it is created. At dispatch the engine makes its `NodeTest` the controller owner (`adopt`, called in the candidate loop of `dispatch` and again on every pass of the executor while the run is active), so the adopted run also goes away with the test. A run that already has a different controller is left alone; if the owner patch failed on every pass, the run outlives the test, and after the test is deleted nobody cleans it up.
+A manual `CheckRun` has no owner reference when it is created. At dispatch the engine makes its `NodeTest` the controller owner (`adopt`, called in the candidate loop of `dispatch` and again on every pass of the executor while the run is active; `setOwner` is the patch itself, a failure of it is logged and costs the run nothing), so the adopted run also goes away with the test. A run that `--manual-runs-targets-only` refuses (section 4.3) gets the same owner right after the refusal. A run that already has a different controller is left alone; if the owner patch failed on every pass, the run outlives the test, and after the test is deleted nobody cleans it up.
 
 ## 2. Components and data flow
 
@@ -207,6 +208,8 @@ It combines two roles: the **dispatcher** of the queue (`dispatch`) and the **ex
 
 While a run is active, it is re-examined every 2 seconds (`watchInterval`), so timeouts and stuck Pods are noticed without any events. After a run has finished, `collect` calls `dispatch` once more to hand over the freed slot at once. The dispatcher algorithm is in section 4.
 
+**Dispatcher.** `dispatch` ends a `Pending` run without creating a Pod when it can never run. In the candidate loop, without waiting for capacity: `Error` / `TestNotFound` (its `NodeTest` is gone) and, while the manager runs with `--manual-runs-targets-only`, `Error` / `NodeNotTargeted` (a run created by hand, `spec.trigger: Manual`, names a node its `NodeTest` does not target). When the turn of the run comes in the queue: `Error` / `PluginNotFound` and `Error` / `InvalidParams`. Each is a final phase and gets its Warning Event like any other.
+
 **Executor.** `execute` looks at the Pod named `engine.PodName(run.UID, ns, name)`:
 
 | Situation | Action |
@@ -327,21 +330,31 @@ dispatch():
   for r in running, IsActive(r), r not in inFlight:  budget.Add(r, T(test(r)))
   for r in inFlight:                                 budget.Add(r, T(test(r)))
 
-  candidates = [ r in pending : IsActive(r) and r not in inFlight and test(r) exists ]
-                # those whose NodeTest is deleted go straight to Error/TestNotFound
+  candidates = []
+  for r in pending, IsActive(r), r not in inFlight:
+    test(r) is gone                     -> Error/TestNotFound, continue     # can never run: no capacity is waited for
+    targets-only check (below)          -> Error/NodeNotTargeted, continue  # the same
+    adopt(run, test)                    # controller owner = NodeTest if there is none; a failure is only logged,
+                                        # and the executor repeats the patch on every pass of the run
+    candidates += r
   SortPending(candidates)        # priority descending, creationTimestamp ascending, namespace, name
 
   for c in candidates (in order):
     if not budget.Fits(c.run, c.MaxConcurrent): continue     # does not fit - skipped
     Test plugin not found               -> Error/PluginNotFound, continue
     BuildInput(...) returned error      -> Error/InvalidParams, continue
-    adopt(run, test)                    # controller owner = NodeTest if there is none; a failure is only logged,
-                                        # and the executor repeats the patch on every pass of the run
     start(run):  Running, startedTime, queueDuration, priority, plugin, image
                  write conflict         -> continue
     budget.Reserve(c.run, c.MaxConcurrent)
     admittedInFlight += key(run);  admitted[key(run)] = run
   return admitted
+
+  targets-only check, only while the manager runs with --manual-runs-targets-only:
+    r.spec.trigger == Manual and node(r.spec.node) is not a target of test(r)
+      (listed in excludeNodes, a control-plane node while includeControlPlane is false, or a
+      nodeSelector miss; a Node the cache does not know is not a target either)
+      -> the status write Error/NodeNotTargeted first, the owner patch after it (rule 4 in 1.4)
+    runs with another trigger, which the engine made from the target list, are not checked
 ```
 
 Properties:
@@ -349,6 +362,8 @@ Properties:
 - **Order.** `engine.SortPending`: `priority` descending → `metadata.creationTimestamp` ascending (FIFO) → `namespace` → `name`. A stable sort.
 - **No head-of-line blocking.** A candidate that does not fit into the budget is skipped; the candidates after it (lower priority included) are started if there is room for them.
 - **The limits are not exceeded by parallel reconciles.** `dispatchMu` serializes the passes, and `admittedInFlight` charges the runs dispatched by this process to the budget before the cache sees them `Running`, and prevents dispatching them again.
+- **A run that can never run takes no capacity.** `TestNotFound` and `NodeNotTargeted` are decided in the candidate loop: such a run never becomes a candidate. The refusal is a status write like any other in a pass: when it conflicts the run stays `Pending` and is refused on its next tick, and it never holds up the other candidates.
+- **The targets-only flag is not a security boundary.** `spec.trigger` is written by whoever creates the run, so a run created by hand that claims `Schedule` or `Trigger` is taken at its word and runs on any node. A run that is already `Running` is not touched either.
 - **When it runs.** On every reconcile of a `CheckRun` that is not `Running` yet (phase `""` or `Pending`: a create/update event and the 2 s tick; the reconcile of a `Running` run does not call the dispatcher), and also right after `collect`. Every `Pending` run provokes a full pass every 2 seconds; with a very deep queue this is quadratic work over the lists (`List` + sorting on every reconcile); this is the known price of the current design.
 - **The metric is a snapshot.** `node_health_engine_check_runs_active` is published at the start of a pass and in `finish`; a pass that dispatches all `Pending` runs leaves "Pending: N" until the next pass.
 
@@ -510,6 +525,7 @@ The counters of `NodeHealth.status` for each (test, node) pair fall into exactly
 | `ContainerName` | `plugin` | `names.go` | Name of the plugin container |
 | `OwnedPrefix` | `nodehealth.io/` | `names.go` | The prefix that the engine owns on nodes |
 | leader election ID | `b0f3540e.nodehealth.io` | `cmd/main.go` | - |
+| `--manual-runs-targets-only` | off | `cmd/main.go` | End a run created by hand on a node its `NodeTest` does not target as `Error` / `NodeNotTargeted` (section 4.3) |
 
 The flags, their defaults and their meaning are described in the [README](../README.md#queue-and-concurrency).
 
@@ -521,6 +537,7 @@ The flags, their defaults and their meaning are described in the [README](../REA
 - **Terminal Pod errors.** `Invalid`/`Forbidden`/`BadRequest` on `Create` give `Error` / `PodRejected` at once; fatal waiting reasons give `Error` with the name of the reason; exceeding `timeoutSeconds` gives `TimedOut`.
 - **Node deleted.** `NodeHealth` goes away through the owner reference; if the GC is late, `NodeHealthReconciler` deletes it itself and drops the metric series.
 - **Test deleted.** Its scheduled runs go away in a cascade, together with the manual `CheckRun` objects that were already dispatched (and therefore adopted by the test); a manual run that was still waiting in the queue gets `Error` / `TestNotFound` when a dispatch is attempted.
+- **Manual run outside the targets.** With `--manual-runs-targets-only` a run created by hand on a node its `NodeTest` does not target gets `Error` / `NodeNotTargeted` the first time the dispatcher sees it: no Pod is created, the run takes no capacity, and it gets its `NodeTest` as owner all the same. Runs the engine scheduled itself are not checked, and a run that is already `Running` is left to finish.
 - **Node NotReady.** NodeHealth is `Unhealthy` / `NodeNotReady` at once, regardless of the tests; runs on it wait for the Pod until `--pod-start-timeout` fires (`PodStuck`) or `timeoutSeconds + 15s` (`TimedOut`).
 
 ## 10. Observability

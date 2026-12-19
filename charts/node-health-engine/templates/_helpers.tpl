@@ -91,6 +91,7 @@ Booleans are always passed with an explicit value (--flag=true or
 - --max-concurrent-per-node={{ .Values.queue.maxConcurrentPerNode }}
 - --pod-start-timeout={{ .Values.queue.podStartTimeout }}
 - --keep-failed-pods={{ .Values.queue.keepFailedPods }}
+- --manual-runs-targets-only={{ .Values.queue.manualRunsTargetsOnly }}
 - --nodetest-concurrency={{ .Values.concurrency.nodetest }}
 - --checkrun-concurrency={{ .Values.concurrency.checkrun }}
 - --nodehealth-concurrency={{ .Values.concurrency.nodehealth }}
