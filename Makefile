@@ -77,10 +77,12 @@ KIND_CLUSTER ?= nhe
 
 .PHONY: kind-up
 kind-up: ## Create the kind cluster of hack/kind/cluster.yaml, unless it exists.
-	@case "$$($(KIND) get clusters)" in \
-		*"$(KIND_CLUSTER)"*) echo "Kind cluster '$(KIND_CLUSTER)' already exists." ;; \
-		*) $(KIND) create cluster --name $(KIND_CLUSTER) --config hack/kind/cluster.yaml ;; \
-	esac
+	@clusters="$$($(KIND) get clusters)"; \
+	if grep -qx -- "$(KIND_CLUSTER)" <<<"$$clusters"; then \
+		echo "Kind cluster '$(KIND_CLUSTER)' already exists."; \
+	else \
+		$(KIND) create cluster --name $(KIND_CLUSTER) --config hack/kind/cluster.yaml; \
+	fi
 
 .PHONY: kind-down
 kind-down: ## Delete the kind cluster.
