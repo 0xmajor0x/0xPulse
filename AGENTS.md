@@ -338,6 +338,10 @@ directory resets between calls), send long output to a file under `/tmp` and pri
 `EXIT_CODE=$?` at the end. Files are read and written with the UNC prefix
 `\\wsl.localhost\Ubuntu-24.04\home\danil\projects\node-health-engine\`.
 
+Git Bash also converts a script path given as an argument: `wsl.exe ... -- bash -l
+/tmp/x.sh` reached bash as a Windows path. Pass the script through stdin as above,
+or set `MSYS_NO_PATHCONV=1` for that call.
+
 **T10 — controller-runtime v0.25 API, as used in this tree.**
 - Merge patch with optimistic lock: `r.Patch(ctx, obj, client.MergeFromWithOptions(old, client.MergeFromWithOptimisticLock{}))`.
 - Pod logs: `clientset.CoreV1().Pods(ns).GetLogs(name, opts).Stream(ctx)`; `GetLogs`
@@ -485,6 +489,18 @@ Fix: after editing a script that way, `chmod +x` inside WSL; before every commit
 `git diff --cached --summary`, a `mode change` line is never wanted. Scripts under
 `hack/` are edited with `sed` or a script inside WSL, not with the Edit tool.
 
+**T27 — `SKIP_BUILD` used to skip the deploy as well.**
+Symptom: on a fresh cluster, which is every run of GitHub Actions, `make e2e`
+stopped with `Error from server (NotFound): namespaces "node-health-engine-system"
+not found` before the suite started.
+Cause: `make e2e` exports `SKIP_BUILD=true` for `hack/e2e.sh`, and the build block
+of the script was the only place that ran `make install` and `make deploy`. The
+developer machine never showed it: its cluster always had the engine (NHE-36).
+Fix: the deploy stands after the block and runs on every invocation; busybox goes
+through `make kind-load`. Rule: a flag that skips work must not skip a step another
+path depends on, and every "reuses the existing cluster" shortcut is a fresh
+cluster on CI.
+
 ## 6. Lint: what actually fails `make lint`
 
 `.golangci.yml` (golangci-lint v2.16, custom build with `logcheck`) enables
@@ -548,8 +564,11 @@ EOF
 - **Binaries/images:** `make build build-plugins` then
   `file bin/manager bin/plugin-taints | grep -c 'statically linked'` (must be 2).
 - **Cluster:** `make e2e` (kind up → images → deploy → integration suite). It builds
-  the images once, renders the chart and validates it with a server-side dry run (T21);
-  after `make kind-load` run `SKIP_BUILD=true ./hack/e2e.sh` instead.
+  the images once and deploys on every run (T27); the script renders the chart and
+  validates it with a server-side dry run (T21); after `make kind-load` run
+  `SKIP_BUILD=true ./hack/e2e.sh` instead. With `KIND_CLUSTER=<name>`: the script
+  trusts the current kubeconfig context (#33), so point `KUBECONFIG` at a private file
+  first, because `kind create cluster` rewrites the shared `~/.kube/config`.
 - **The lint run covers the integration suite:** `test/integration` carries the build
   tag `integration`, and `.golangci.yml` sets `run.build-tags` so `make lint` sees it.
 - **Nothing here replaces the race run.** CI's unit job runs `go test -race -count=1 ./...`;
@@ -730,10 +749,10 @@ be decided and say so. Other agents were editing `checkrun_controller.go`,
 | NHE-30 | MEDIUM | `charts/node-health-engine/templates/deployment.yaml` | FIXED the Pod security context was rendered under `podSecurityContext`, a field that does not exist: a strict API server rejects it, a lenient one drops it, so the manager installed through Helm was not `restricted`. Found by a server-side dry run of the rendered chart; `hack/e2e.sh` runs that check on every e2e run (T21) | (`charts/node-health-engine/templates/deployment.yaml`; `hack/e2e.sh`) |
 | NHE-31 | MEDIUM | `test/integration` | PARTLY FIXED the restart scenario passed on the old process, back-to-back runs failed on a Terminating namespace, unguarded Get+Update conflicted with the engine, and the first scenario tainted the node of the manager: all four are fixed. Open: the queue scenario verifies the per-test cap, not the priority order (unit-tested in `engine.SortPending`); the hot-swap has no barrier before the next trigger; two negative assertions read the Node right after the run is final | (`test/integration/scenarios_test.go`) |
 | NHE-32 | MEDIUM | `cmd/main.go`, manager Deployment | OPEN `LeaderElectionReleaseOnCancel` is set, yet a rolling restart during the e2e suite of 2026-12-20 left the cluster without a manager for about 28 s (lease attempted 21:01:01Z, acquired 21:01:29Z). Hypothesis, not measured: the old manager is terminated only after the new Pod is Ready, and the lease then expires instead of being released. Record the Pod timeline of a rollout and make the handover immediate | (`cmd/main.go`; `config/manager/manager.yaml`) |
-| NHE-33 | HIGH | `.github/workflows` | FIXED (PR #17) the repository uses SHA-256 object ids and `actions/checkout` could not clone it: every workflow, on `main` and on every pull request, failed at "Clone the code" with `couldn't find remote ref <64 hex characters>` (#14). `GIT_DEFAULT_HASH: sha256` on the four clone steps (T25) | (`.github/workflows/*.yml`; T25) |
+| NHE-33 | HIGH | `.github/workflows` | FIXED (PR #17, merged as `b6f6a89`) the repository uses SHA-256 object ids and `actions/checkout` could not clone it: every workflow, on `main` and on every pull request, failed at "Clone the code" with `couldn't find remote ref <64 hex characters>` (#14). `GIT_DEFAULT_HASH: sha256` on the four clone steps (T25) | (`.github/workflows/*.yml`; T25) |
 | NHE-34 | LOW | `hack/e2e.sh` | FIXED (PR #11) the commit that added the Helm check to the script carried `mode change 100755 => 100644`, so `make e2e` failed on a fresh clone with `Permission denied` (#15). The bit is restored inside that commit; a CI check for it is proposed in #27 | (`hack/e2e.sh`; T26) |
-| NHE-35 | LOW | `.github/workflows` | FIXED (PR #17) a push to a branch with an open pull request started every workflow twice, for `push` and for `pull_request` (#16); the push trigger is limited to `main` | (`.github/workflows/*.yml`; §11) |
-| NHE-36 | HIGH | `hack/e2e.sh`, `Makefile` | OPEN (PR #17, #18) `make e2e` exports `SKIP_BUILD=true`, and the build block of the script was the only place that installed the CRDs and deployed the manager: on a fresh cluster, which is every run of GitHub Actions, the suite never started (`namespaces "node-health-engine-system" not found`). Hidden on the developer machine by the cluster that always had the engine. Fix direction: the deploy leaves the block, busybox goes through `make kind-load` | (`hack/e2e.sh`; `Makefile`; #18) |
+| NHE-35 | LOW | `.github/workflows` | FIXED (PR #17, merged as `b6f6a89`) a push to a branch with an open pull request started every workflow twice, for `push` and for `pull_request` (#16); the push trigger is limited to `main` | (`.github/workflows/*.yml`; §11) |
+| NHE-36 | HIGH | `hack/e2e.sh`, `Makefile` | FIXED (PR #17, merged as `b6f6a89`; T27) `make e2e` exports `SKIP_BUILD=true`, and the build block of the script was the only place that installed the CRDs and deployed the manager: on a fresh cluster, which is every run of GitHub Actions, the suite never started (`namespaces "node-health-engine-system" not found`). Hidden on the developer machine by the cluster that always had the engine. The deploy now stands after the block and runs on every invocation, busybox goes through `make kind-load`; proven on a fresh cluster (`ok ... 124.909s` and, with `SKIP_BUILD=true`, `ok ... 106.973s`) | (`hack/e2e.sh`; `Makefile`; #18) |
 
 ## 11. Environment facts (2026-12-20)
 
@@ -744,7 +763,11 @@ Re-read on 2026-12-20 by reading files only. What is marked "carried over" comes
   says `go 1.26.0`); `CGO_ENABLED=1` by default and `GOPATH=/home/danil/go` (carried
   over).
 - The WSL VM has 14 cores and 7 GB of memory: two kind clusters of three nodes
-  are the limit, a parallel build is fine and a third cluster is not.
+  are the limit, a parallel build is fine and a third cluster is not. A second
+  cluster also needs `fs.inotify.max_user_instances` raised
+  (`sudo sysctl -w fs.inotify.max_user_instances=1024`; the default of 128 lets six
+  nodes crash-loop with `too many open files`, and the change does not survive a
+  restart of WSL).
 - Docker 29.10.2 with the containerd image store (T2). kind v0.33.0, kubectl client
   v1.38.0, helm v3.22.2 (tool versions carried over).
 - kind cluster `nhe`: `nhe-control-plane`, `nhe-worker`, `nhe-worker2`. The kubeconfig
@@ -757,7 +780,7 @@ Re-read on 2026-12-20 by reading files only. What is marked "carried over" comes
   still there). `kubectl` and `kind` are on PATH.
 - Images: `nodehealth-engine/manager:dev`, `nodehealth-engine/plugin-taints:dev`,
   `busybox:1.36` (used by the integration suite as a plugin image). All three must be
-  in every kind node (T2).
+  in every kind node (T2); `make kind-load` pulls and loads all three.
 - Integration suite: namespace `nhe-it`, manager in `node-health-engine-system`
   (`deploy/node-health-engine-controller-manager`), ServiceAccount `plugin-taints`
   with ClusterRole `nhe-it-plugin-taints` (`get` on nodes), created and removed by
