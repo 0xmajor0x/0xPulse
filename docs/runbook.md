@@ -298,8 +298,12 @@ kubectl -n node-health-engine-system scale deployment/node-health-engine-control
 Handover of the leader lease: on `SIGTERM` the old manager releases its lease
 at once and the new one takes it at its next poll (2 to 4.4 s), so a rolling
 restart costs a few seconds without a manager - about 28 s before the fix of
-2026-12-20. To measure it, compare the `SIGTERM` of the old Pod with the
-acquisition of the new one:
+2026-12-20. The integration scenario `TestHandoverOnRollingRestartIsBounded`
+measures the gap on every e2e run, from the `Killing` event of the old Pod to
+the new holder of the Lease, and fails above 18.8 s: 1 to 4 s on kind (three
+runs of 2026-12-20), 27 to 32 s with the manager before the fix. To measure it
+by hand, compare the `SIGTERM` of the old Pod with the acquisition of the new
+one:
 
 ```sh
 # SIGTERM time of the old Pod (the Killing event of the kubelet)
