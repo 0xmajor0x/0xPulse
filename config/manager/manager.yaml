@@ -120,4 +120,8 @@ spec:
         volumeMounts: []
       volumes: []
       serviceAccountName: controller-manager
+      # On SIGTERM the manager releases its leader lease at once and exits;
+      # client-go gives the release up to the renew deadline (10 s). The Pod
+      # must live at least that long: a manager killed before it released
+      # leaves the cluster without a manager until the lease expires.
       terminationGracePeriodSeconds: 10

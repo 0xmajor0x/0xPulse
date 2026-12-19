@@ -17,17 +17,23 @@ limitations under the License.
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"flag"
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
+	"k8s.io/apimachinery/pkg/util/yaml"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 )
 
 // The debug server is a runnable that every replica starts, not only the
@@ -251,4 +257,113 @@ func TestDebugServerFailsWhenItCannotListen(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A manager that is asked to stop releases its lease only once its runnables
+// stopped or the graceful shutdown timeout expired, whichever comes first:
+// controller-runtime v0.25.0 cancels the leader election in a deferred call
+// of engageStopProcedure (pkg/manager/internal.go), after the wait. The
+// kubelet kills the Pod terminationGracePeriodSeconds after SIGTERM. A manager
+// that is still waiting for a runnable by then dies holding its lease, and its
+// successor waits for the lease to expire instead of taking it over at once.
+func TestManagerOptionsReleaseTheLeaseWithoutWaitingForRunnables(t *testing.T) {
+	opts := managerOptions(metricsserver.Options{}, ":8081", true)
+
+	if !opts.LeaderElectionReleaseOnCancel {
+		t.Error("LeaderElectionReleaseOnCancel = false, want true: without it the lease is released only by expiry")
+	}
+	if opts.GracefulShutdownTimeout == nil {
+		t.Fatal("GracefulShutdownTimeout = nil, want set: nil leaves the default of 30 s, too long for the Pod")
+	}
+	if got := *opts.GracefulShutdownTimeout; got != gracefulShutdownTimeout {
+		t.Errorf("GracefulShutdownTimeout = %s, want %s", got, gracefulShutdownTimeout)
+	}
+	// The lease timings are left at the defaults of controller-runtime: a
+	// lease of 15 s, a renew deadline of 10 s, a poll every 2 s. The handover
+	// described in docs/architecture.md is computed from them.
+	if opts.LeaseDuration != nil || opts.RenewDeadline != nil || opts.RetryPeriod != nil {
+		t.Errorf("lease timings set in the options (LeaseDuration %v, RenewDeadline %v, RetryPeriod %v), "+
+			"want all nil: the defaults of controller-runtime are 15 s, 10 s and 2 s",
+			opts.LeaseDuration, opts.RenewDeadline, opts.RetryPeriod)
+	}
+}
+
+// The grace period of the manager Pod must cover the whole stop of the
+// manager: the graceful shutdown timeout, then the release of the lease,
+// which client-go bounds by the renew deadline (10 s, the default).
+func TestManagerPodOutlivesTheReleaseOfTheLease(t *testing.T) {
+	const releaseOfTheLease = 10 * time.Second
+	needed := gracefulShutdownTimeout + releaseOfTheLease
+
+	kustomize := managerDeployment(t, filepath.Join("..", "config", "manager", "manager.yaml"))
+	chart := chartPodGracePeriod(t, filepath.Join("..", "charts", "node-health-engine"))
+	for _, tc := range []struct {
+		name  string
+		where string
+		grace *int64
+	}{
+		{"Kustomize manifests", "config/manager/manager.yaml", kustomize.Spec.Template.Spec.TerminationGracePeriodSeconds},
+		{"Helm chart", "charts/node-health-engine/values.yaml", chart},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.grace == nil {
+				t.Fatalf("%s sets no terminationGracePeriodSeconds, want at least %s", tc.where, needed)
+			}
+			if got := time.Duration(*tc.grace) * time.Second; got < needed {
+				t.Errorf("terminationGracePeriodSeconds gives the manager Pod %s in %s, want at least %s: "+
+					"%s of graceful shutdown plus %s for the release of the lease",
+					got, tc.where, needed, gracefulShutdownTimeout, releaseOfTheLease)
+			}
+		})
+	}
+}
+
+// managerDeployment returns the Deployment of a manifest that holds one or
+// more documents.
+func managerDeployment(t *testing.T, path string) appsv1.Deployment {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("reading %s: %v", path, err)
+	}
+	decoder := yaml.NewYAMLToJSONDecoder(bytes.NewReader(data))
+	for {
+		var deploy appsv1.Deployment
+		err := decoder.Decode(&deploy)
+		if errors.Is(err, io.EOF) {
+			t.Fatalf("%s holds no Deployment", path)
+		}
+		if err != nil {
+			t.Fatalf("decoding %s: %v", path, err)
+		}
+		if deploy.Kind == "Deployment" {
+			return deploy
+		}
+	}
+}
+
+// chartPodGracePeriod returns the grace period the chart gives the manager
+// Pod with its default values, after checking that the Deployment template
+// takes it from there.
+func chartPodGracePeriod(t *testing.T, dir string) *int64 {
+	t.Helper()
+	values, err := os.ReadFile(filepath.Join(dir, "values.yaml"))
+	if err != nil {
+		t.Fatalf("reading the values of the chart: %v", err)
+	}
+	var chart struct {
+		TerminationGracePeriodSeconds *int64 `json:"terminationGracePeriodSeconds"`
+	}
+	if err := yaml.Unmarshal(values, &chart); err != nil {
+		t.Fatalf("decoding values.yaml: %v", err)
+	}
+	template, err := os.ReadFile(filepath.Join(dir, "templates", "deployment.yaml"))
+	if err != nil {
+		t.Fatalf("reading the Deployment template of the chart: %v", err)
+	}
+	const want = "terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}"
+	if !bytes.Contains(template, []byte(want)) {
+		t.Errorf("templates/deployment.yaml does not render the grace period of the Pod, want the line %q", want)
+	}
+	return chart.TerminationGracePeriodSeconds
 }
