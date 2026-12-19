@@ -374,6 +374,11 @@ func (r *CheckRunReconciler) execute(ctx context.Context, run *v1alpha1.CheckRun
 	if err != nil {
 		return err
 	}
+	// A run whose owner patch failed at dispatch gets another chance on
+	// every pass while it is active.
+	if err := r.adopt(ctx, run, test); err != nil {
+		logf.FromContext(ctx).Error(err, "Could not make the NodeTest the owner of the CheckRun", "checkRun", run.Name, "nodeTest", test.Name)
+	}
 	plugin := &v1alpha1.Plugin{}
 	err = r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: test.Spec.Plugin}, plugin)
 	if apierrors.IsNotFound(err) {

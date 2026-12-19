@@ -25,6 +25,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -33,6 +34,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/nodehealth-io/node-health-engine/api/v1alpha1"
 	"github.com/nodehealth-io/node-health-engine/internal/engine"
@@ -597,5 +599,87 @@ func TestNodeTestRejectsScheduleWithoutOccurrence(t *testing.T) {
 	}
 	if got.Status.NextScheduleTime != nil {
 		t.Errorf("NextScheduleTime = %v, want none", got.Status.NextScheduleTime)
+	}
+}
+
+// The owner patch of a manual run can fail, for example on a busy API server.
+// The run starts all the same, and the patch is repeated right away and then
+// on every pass while the run is active: the run must not stay ownerless for
+// good.
+func TestCheckRunRetriesAdoptionWhileActive(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		refusals   int
+		afterStart bool
+	}{
+		{name: "one refusal is caught up in the same pass", refusals: 1, afterStart: true},
+		{name: "two refusals are caught up in the next pass", refusals: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			test := newTest("ns", "t", nil)
+			test.UID = "test-uid"
+			refused := 0
+			c := fake.NewClientBuilder().
+				WithScheme(testScheme()).
+				WithStatusSubresource(&v1alpha1.NodeTest{}, &v1alpha1.CheckRun{}, &v1alpha1.Plugin{}, &v1alpha1.NodeHealth{}).
+				WithIndex(&v1alpha1.CheckRun{}, CheckRunTestIndex, IndexCheckRunTest).
+				WithIndex(&v1alpha1.CheckRun{}, CheckRunPhaseIndex, IndexCheckRunPhase).
+				WithIndex(&v1alpha1.NodeTest{}, NodeTestPluginIndex, IndexNodeTestPlugin).
+				WithObjects(node("w1", nil), echoPlugin("ns"), test).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+						if _, isRun := obj.(*v1alpha1.CheckRun); isRun && refused < tc.refusals {
+							refused++
+							return apierrors.NewServiceUnavailable("the server is currently unable to handle the request")
+						}
+						return c.Patch(ctx, obj, patch, opts...)
+					},
+				}).
+				Build()
+			r := newRunReconciler(c, passLine, nil)
+			run := &v1alpha1.CheckRun{
+				ObjectMeta: metav1.ObjectMeta{Name: "probe", Namespace: "ns", UID: "run-uid"},
+				Spec:       v1alpha1.CheckRunSpec{Test: "t", Node: "w1", Trigger: v1alpha1.TriggerManual},
+			}
+			if err := c.Create(ctx, run); err != nil {
+				t.Fatalf("creating CheckRun: %v", err)
+			}
+			key := client.ObjectKeyFromObject(run)
+			reconcile := func(step string) {
+				t.Helper()
+				if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+					t.Fatalf("%s: Reconcile() error = %v", step, err)
+				}
+			}
+
+			// Dispatch: the owner patch is refused and the run starts all the
+			// same. The executor repeats the patch in the same pass.
+			reconcile("dispatch")
+			got := fetch(t, ctx, c, key, &v1alpha1.CheckRun{})
+			if got.Status.Phase != v1alpha1.CheckRunRunning || refused != tc.refusals {
+				t.Fatalf("after the dispatch: phase = %s, refused patches = %d; want Running and %d", got.Status.Phase, refused, tc.refusals)
+			}
+			if owned := metav1.IsControlledBy(got, test); owned != tc.afterStart {
+				t.Fatalf("after the dispatch: owner references = %+v, want controlled by the NodeTest: %t", got.OwnerReferences, tc.afterStart)
+			}
+
+			// The next pass repeats the patch, and this time it goes through.
+			reconcile("next pass")
+			if got := fetch(t, ctx, c, key, &v1alpha1.CheckRun{}); !metav1.IsControlledBy(got, test) {
+				t.Fatalf("after the next pass: owner references = %+v, want the NodeTest as controller", got.OwnerReferences)
+			}
+
+			// The run finishes with its owner in place.
+			pod := requirePods(t, ctx, c, "ns", 1)[0]
+			done(&pod, corev1.PodSucceeded, 0)
+			if err := c.Status().Update(ctx, &pod); err != nil {
+				t.Fatalf("finishing the plugin Pod: %v", err)
+			}
+			reconcile("collect")
+			if got := fetch(t, ctx, c, key, &v1alpha1.CheckRun{}); got.Status.Phase != v1alpha1.CheckRunSucceeded || !metav1.IsControlledBy(got, test) {
+				t.Errorf("phase = %s, owner references = %+v; want Succeeded and the NodeTest as controller", got.Status.Phase, got.OwnerReferences)
+			}
+		})
 	}
 }
