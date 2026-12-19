@@ -95,7 +95,7 @@ invalid.
 | `docs/plugin-contract.md` | Plugin contract: how the engine runs a plugin, Input and Result schemas, stdout and exit codes, deadline, Pod security and RBAC, params and `DecodeParams`, Go SDK reference, shell plugins, author checklist | — | — | English only (§0.16) |
 | `README.md` | Project README: what it is, quick start (`make e2e`, Kustomize, Helm), CRD reference, scheduler, queue and manager flags, thresholds and node actions, the taints plugin, metrics, writing a plugin, dev commands | — | — | English only (§0.16) |
 | `examples/` | Five commented walkthroughs: `manual-probe`, `multi-schedule-timezones`, `priority-queue`, `shell-custom-plugin`, `taint-recovery-actions` | — | — | `taint-recovery-actions.yaml` is the worked example of T13 |
-| `.zcode/agents/` | Agent definitions of the fleet (`agent-architect`, `k8s-operator-engineer`, `integration-qa-engineer`, `flash-worker`) | — | — | Tooling configuration, not product code |
+| `.zcode/agents/` | Agent definitions of the fleet (`agent-architect`, `k8s-operator-engineer`, `integration-qa-engineer`, `flash-worker`) | — | — | Tooling configuration, not product code; every profile runs on the coding plan of the owner (`account:zai-individual-coding-plan/GLM-5.4`, the only model it offers) |
 
 Import direction, never upwards: `cmd` → `internal/controller` → `internal/engine` →
 `pkg/sdk`; `api/v1alpha1` is a leaf used by the three layers above it.
@@ -465,6 +465,26 @@ Two mechanical edits without one broke the tree on 2026-12-20: a `sed` over
 `monitor.yaml`. Run `go vet ./...` and build what you touched, and read the lines you
 just edited, before moving on.
 
+**T25 — The repository uses SHA-256 object ids.**
+Symptom: every workflow of GitHub Actions failed at "Clone the code" with
+`fatal: couldn't find remote ref <64 hex characters>`; a fetch started by hand from a
+SHA-1 repository says `fatal: mismatched algorithms: client sha1; server sha256`.
+Cause: the repository was initialized with `git init --object-format=sha256`
+(`extensions.objectformat = sha256` in `.git/config`). Anything that runs `git init` on
+its own before fetching gets a SHA-1 repository, and `actions/checkout` does.
+Fix: `GIT_DEFAULT_HASH: sha256` in the environment of every clone step of
+`.github/workflows`. `git clone` takes the format of the remote and needs nothing, and
+`go mod download` works through proxy.golang.org and with `GOPROXY=direct`.
+
+**T26 — A file rewritten through the UNC path loses its executable bit.**
+Symptom: `./hack/e2e.sh` answers `Permission denied`; `git ls-files -s hack/e2e.sh`
+shows `100644` and the commit carries `mode change 100755 => 100644` (issue #15).
+Cause: the Edit and Write tools of the agent harness write the file anew through
+`\\wsl.localhost\Ubuntu-24.04\...`, and the new file is not executable.
+Fix: after editing a script that way, `chmod +x` inside WSL; before every commit read
+`git diff --cached --summary`, a `mode change` line is never wanted. Scripts under
+`hack/` are edited with `sed` or a script inside WSL, not with the Edit tool.
+
 ## 6. Lint: what actually fails `make lint`
 
 `.golangci.yml` (golangci-lint v2.16, custom build with `logcheck`) enables
@@ -516,6 +536,11 @@ go test -race -count=1 ./...                      # unit tests with the race det
 EOF
 ```
 
+- **The `cd` above names the main tree.** A worker in a worktree of its own (§9)
+  changes into that directory and uses the tools of the main tree: lint with
+  `/home/danil/projects/node-health-engine/bin/golangci-lint run ./...`, generate with
+  `make manifests generate LOCALBIN=/home/danil/projects/node-health-engine/bin`. Never
+  let make download a second copy of a tool.
 - **API or RBAC markers changed:** `make manifests generate`, then the drift block
   below (it writes to `/tmp`, never into the tree), then sync `charts/` (T17).
 - **Binaries/images:** `make build build-plugins` then
@@ -574,6 +599,8 @@ go test -tags=integration -v -count=1 -timeout=10m ./test/integration/...
 - [ ] Each target file was read right before every edit (the tree changes under you).
 - [ ] New files carry the license header from `hack/boilerplate.go.txt`.
 - [ ] `gofmt -l` prints nothing for the touched files; `go vet` is clean.
+- [ ] `git diff --cached --summary` shows no `mode change` (T26), and
+  `git diff --cached --stat` only the files of the task.
 - [ ] `./bin/golangci-lint run ./...` reports no new finding in the touched files
   (count before and after when the tree is not at zero).
 - [ ] `go test -race -count=1 ./...` output pasted verbatim into the report, not
@@ -624,6 +651,17 @@ go test -tags=integration -v -count=1 -timeout=10m ./test/integration/...
 
 - **One file, one owner at a time.** Files outside the ownership named in your brief
   are read-only; when they are broken, report it instead of fixing it.
+- **One issue, one branch, one worktree.** Every worker gets
+  `git worktree add /home/danil/projects/nhe-wt/<name> -b <branch> <base>` and works
+  there; the main tree belongs to the architect. The branch is pushed and becomes one
+  pull request (`Fixes #N`, based on the branch it was cut from). The architect reviews
+  it; requested changes go back to the same worker, the cluster proof is run by the
+  architect.
+- **The cluster is used by one worker at a time.** The integration suite and anything
+  that deploys run against `nhe` only when the brief says so. A worker that has to prove
+  something on a fresh cluster creates its own
+  (`kind create cluster --name nhe-<name> --config hack/kind/cluster.yaml`) and deletes
+  it afterwards.
 - **Re-read before every edit.** Another agent may have changed the file since your
   last read; an edit applied to stale content corrupts the file silently.
 - **Never leave the tree broken.** A file that does not compile blocks every other
@@ -631,7 +669,8 @@ go test -tags=integration -v -count=1 -timeout=10m ./test/integration/...
   package before anything else.
 - **Shared resources:** `bin/` (build output; only static binaries), the kind cluster
   `nhe` (never `make kind-down`; name your objects `nhe-<agent>-...` and delete them),
-  `/tmp` (prefix your files with `nhe-`).
+  `/tmp` (prefix your files with `nhe-`), and `/home/danil/projects/nhe-wt/` (one
+  directory per worker, removed with `git worktree remove` after the merge).
 - **Reporting:** end with status (`DONE`, `DONE_WITH_CONCERNS`, `BLOCKED`), files
   changed, commands and their real output, choices made, what is not verified, and
   findings outside your scope. An unverified claim is a defect.
@@ -719,7 +758,8 @@ Re-read on 2026-12-20 by reading files only. What is marked "carried over" comes
   `values.yaml` (`queue.podStartTimeout: 30s`, `queue.keepFailedPods: false`,
   `leaderElection.enabled: true`).
 - Repository: `github.com/0xmajor0x/0xPulse` (public), default branch `main`, project
-  name 0xPulse (T16).
+  name 0xPulse (T16). It is a SHA-256 repository (T25): object ids have 64 hex
+  characters.
 - Manager Pod: tolerations `node.kubernetes.io/not-ready` and `unreachable` with
   `tolerationSeconds: 300`, then a keyless `Exists`/`NoExecute` (NHE-29, T19), both in
   the Kustomize manifests and as the chart default; `LeaderElectionReleaseOnCancel` is
@@ -729,4 +769,6 @@ Re-read on 2026-12-20 by reading files only. What is marked "carried over" comes
   `helm lint charts/node-health-engine`; `test.yml` runs `go test -race -count=1 ./...`
   directly (no `go mod tidy`, no `make test`; the integration suite stays out through
   its build tag); `test-e2e.yml` installs kind v0.33.0 and runs `make e2e` (NHE-10,
-  fixed), exporting the kind logs on failure.
+  fixed), exporting the kind logs on failure. The workflows run on `pull_request` and
+  on `push` to `main` only (issue #16). A push to the base branch or a retarget does
+  not re-run the checks of a pull request; a rebase and push of its head branch does.
