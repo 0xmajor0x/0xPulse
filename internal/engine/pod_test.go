@@ -17,7 +17,9 @@ limitations under the License.
 package engine
 
 import (
+	"bytes"
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -102,7 +104,7 @@ func TestBuildInput(t *testing.T) {
 
 func TestBuildInputRejectsParamsThatAreNotAnObject(t *testing.T) {
 	run, test, plugin := fixture()
-	for _, raw := range []string{`[1,2]`, `"text"`, `not json`} {
+	for _, raw := range []string{`[1,2]`, `"text"`, `not json`, `{"a":1} trailing`} {
 		test.Spec.Params = &runtime.RawExtension{Raw: []byte(raw)}
 		if _, err := BuildInput(run, test, plugin, time.Now()); err == nil || !strings.Contains(err.Error(), ReasonInvalidParams) {
 			t.Errorf("params %q: BuildInput() error = %v, want %s", raw, err, ReasonInvalidParams)
@@ -112,6 +114,140 @@ func TestBuildInputRejectsParamsThatAreNotAnObject(t *testing.T) {
 	test.Spec.Params = &runtime.RawExtension{Raw: []byte(`null`)}
 	if _, err := BuildInput(run, test, plugin, time.Now()); err != nil {
 		t.Errorf("null params: BuildInput() unexpected error %v", err)
+	}
+}
+
+func TestBuildInputRejectsNumbersNoFloat64CanHold(t *testing.T) {
+	// Older than json.Number and kept on purpose: plugin metrics are float64,
+	// such a number is a typo, and it must fail at dispatch instead of inside
+	// the plugin. internal/controller pins the same input on the dispatch path.
+	run, test, plugin := fixture()
+	for _, raw := range []string{`{"n":1e999}`, `{"n":-1e999}`, `{"n":[1e999]}`, `{"n":{"deep":1e999}}`} {
+		test.Spec.Params = &runtime.RawExtension{Raw: []byte(raw)}
+		if _, err := BuildInput(run, test, plugin, time.Now()); err == nil || !strings.Contains(err.Error(), ReasonInvalidParams) {
+			t.Errorf("params %q: BuildInput() error = %v, want %s", raw, err, ReasonInvalidParams)
+		}
+	}
+}
+
+func TestParseParams(t *testing.T) {
+	cases := []struct {
+		name    string
+		raw     []byte
+		want    map[string]any
+		wantErr string
+	}{
+		{name: "nil", raw: nil, wantErr: "unexpected end of JSON input"},
+		{name: "empty", raw: []byte{}, wantErr: "unexpected end of JSON input"},
+		{name: "whitespace only", raw: []byte(" \n\t"), wantErr: "unexpected end of JSON input"},
+		{name: "not JSON", raw: []byte(`not json`), wantErr: "invalid character"},
+		{name: "an array", raw: []byte(`[1,2]`), wantErr: "cannot unmarshal array"},
+		{name: "a string", raw: []byte(`"text"`), wantErr: "cannot unmarshal string"},
+		{name: "a number", raw: []byte(`42`), wantErr: "cannot unmarshal number"},
+		{name: "data after the object", raw: []byte(`{"a":1} trailing`), wantErr: "after top-level value"},
+		{name: "a second object", raw: []byte(`{"a":1}{"b":2}`), wantErr: "after top-level value"},
+		{name: "a number beyond float64", raw: []byte(`{"n":1e999}`), wantErr: "1e999"},
+		{name: "null", raw: []byte(`null`)},
+		{name: "an empty object", raw: []byte(`{}`), want: map[string]any{}},
+		{name: "numbers as written", raw: []byte(`{"a":9007199254740993,"b":[1.5,{"c":18446744073709551615}]}`),
+			want: map[string]any{
+				"a": json.Number("9007199254740993"),
+				"b": []any{json.Number("1.5"), map[string]any{"c": json.Number("18446744073709551615")}},
+			}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseParams(tc.raw)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("parseParams(%q) error = %v, want it to mention %q", tc.raw, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("parseParams(%q) = %#v, %v; want %#v", tc.raw, got, err, tc.want)
+			}
+		})
+	}
+}
+
+// numberAt returns the number at path inside a decoded JSON tree, where a
+// string step is a key of an object and an int step is the index of an array.
+func numberAt(t *testing.T, tree any, path ...any) json.Number {
+	t.Helper()
+	for _, step := range path {
+		switch step := step.(type) {
+		case string:
+			object, ok := tree.(map[string]any)
+			if !ok {
+				t.Fatalf("%v: %v is not an object (%T)", path, tree, tree)
+			}
+			tree = object[step]
+		case int:
+			array, ok := tree.([]any)
+			if !ok || step >= len(array) {
+				t.Fatalf("%v: %v is not an array that long (%T)", path, tree, tree)
+			}
+			tree = array[step]
+		}
+	}
+	number, ok := tree.(json.Number)
+	if !ok {
+		t.Fatalf("%v: value = %v (%T), want a json.Number", path, tree, tree)
+	}
+	return number
+}
+
+func TestBuildInputKeepsNumbersExact(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		path []any
+		want string
+	}{
+		{"integer above 2^53", `{"id":9007199254740993}`, []any{"id"}, "9007199254740993"},
+		{"largest int64", `{"max":9223372036854775807}`, []any{"max"}, "9223372036854775807"},
+		{"largest uint64", `{"huge":18446744073709551615}`, []any{"huge"}, "18446744073709551615"},
+		{"negative integer", `{"n":-9007199254740993}`, []any{"n"}, "-9007199254740993"},
+		{"fraction", `{"ratio":1.5}`, []any{"ratio"}, "1.5"},
+		{"exponent notation", `{"e":1.5e3}`, []any{"e"}, "1.5e3"},
+		{"nested object", `{"limits":{"min":9007199254740993,"ratio":0.5}}`, []any{"limits", "min"}, "9007199254740993"},
+		{"array of objects", `{"items":[{"id":9223372036854775807},{"id":18446744073709551615}]}`, []any{"items", 1, "id"},
+			"18446744073709551615"},
+		{"array of numbers", `{"ids":[9007199254740993,1.5]}`, []any{"ids", 0}, "9007199254740993"},
+		{"zero", `{"n":0}`, []any{"n"}, "0"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			run, test, plugin := fixture()
+			test.Spec.Params = &runtime.RawExtension{Raw: []byte(tc.raw)}
+			in, err := BuildInput(run, test, plugin, time.Now())
+			if err != nil {
+				t.Fatalf("BuildInput() error = %v", err)
+			}
+			raw, err := in.JSON()
+			if err != nil {
+				t.Fatalf("Input.JSON() error = %v", err)
+			}
+			var travelled struct {
+				Params map[string]any `json:"params"`
+			}
+			dec := json.NewDecoder(bytes.NewReader(raw))
+			dec.UseNumber()
+			if err := dec.Decode(&travelled); err != nil {
+				t.Fatalf("Input.JSON() = %s, which does not decode: %v", raw, err)
+			}
+			// On the engine side the number is a json.Number; after the trip
+			// through NHE_INPUT it still is, with the same digits.
+			for _, tree := range []struct {
+				name string
+				root any
+			}{{"in.Params", in.Params}, {"Input.JSON()", travelled.Params}} {
+				if got := numberAt(t, tree.root, tc.path...); got != json.Number(tc.want) {
+					t.Errorf("%s: %v = %s, want %s", tree.name, tc.path, got, tc.want)
+				}
+			}
+		})
 	}
 }
 

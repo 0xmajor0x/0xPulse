@@ -17,6 +17,7 @@ limitations under the License.
 package engine
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -89,11 +90,34 @@ func BuildInput(run *v1alpha1.CheckRun, test *v1alpha1.NodeTest, plugin *v1alpha
 		Deadline: &deadline,
 	}
 	if test.Spec.Params != nil && len(test.Spec.Params.Raw) > 0 {
-		if err := json.Unmarshal(test.Spec.Params.Raw, &in.Params); err != nil {
+		params, err := parseParams(test.Spec.Params.Raw)
+		if err != nil {
 			return nil, fmt.Errorf("%s: params must be a JSON object: %w", ReasonInvalidParams, err)
 		}
+		in.Params = params
 	}
 	return in, nil
+}
+
+// parseParams decodes the params of a NodeTest as a generic JSON object in
+// which every number is a json.Number, that is the digits it was written with:
+// an integer above 2^53 must reach the plugin as it is, and no float64 holds
+// it. json.Unmarshal makes a float64 of every number, so it only validates
+// (one object, nothing after it, no number outside the range of a float64,
+// exactly what it rejected before) and a decoder with UseNumber reads the same
+// bytes a second time for the values.
+func parseParams(raw []byte) (map[string]any, error) {
+	var probe map[string]any
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return nil, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var params map[string]any
+	if err := dec.Decode(&params); err != nil {
+		return nil, err
+	}
+	return params, nil
 }
 
 // BuildPod returns the plugin Pod of a run, pinned to the node under test.

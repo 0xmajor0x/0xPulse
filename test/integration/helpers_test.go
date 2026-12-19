@@ -44,6 +44,7 @@ import (
 const (
 	defaultNamespace       = "nhe-it"
 	defaultTaintsImage     = "nodehealth-engine/plugin-taints:dev"
+	defaultParamsImage     = "nodehealth-engine/plugin-params:dev"
 	defaultBusyboxImage    = "busybox:1.36"
 	defaultSystemNamespace = "node-health-engine-system"
 	pollInterval           = 500 * time.Millisecond
@@ -58,6 +59,7 @@ var (
 	k8sClient       client.Client
 	testNamespace   string
 	taintsImage     string
+	paramsImage     string
 	busyboxImage    string
 	systemNamespace string
 	clusterRoleName string
@@ -73,6 +75,7 @@ func envOr(key, fallback string) string {
 func TestMain(m *testing.M) {
 	testNamespace = envOr("INTEGRATION_NAMESPACE", defaultNamespace)
 	taintsImage = envOr("TAINTS_PLUGIN_IMAGE", defaultTaintsImage)
+	paramsImage = envOr("PARAMS_PLUGIN_IMAGE", defaultParamsImage)
 	busyboxImage = envOr("BUSYBOX_IMAGE", defaultBusyboxImage)
 	systemNamespace = envOr("SYSTEM_NAMESPACE", defaultSystemNamespace)
 	clusterRoleName = testNamespace + "-plugin-taints"

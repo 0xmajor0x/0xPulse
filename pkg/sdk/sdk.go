@@ -147,7 +147,9 @@ type Input struct {
 	Node string `json:"node"`
 	// Deadline is when the engine kills the Pod; nil for local runs.
 	Deadline *time.Time `json:"deadline,omitempty"`
-	// Params are the NodeTest params, decoded as a generic JSON object.
+	// Params are the NodeTest params, decoded as a generic JSON object. A
+	// number is a json.Number that keeps the digits it was written with;
+	// DecodeParams hands it to the fields of a struct.
 	Params map[string]any `json:"params,omitempty"`
 }
 
@@ -157,6 +159,10 @@ type Input struct {
 // Keys are matched exactly: an unknown key, in any nested object, is an
 // error. encoding/json alone is not enough for that, because it accepts
 // case-insensitive matches and thus turns "maxtaints" into "maxTaints".
+//
+// Numbers are exact: an integer goes into an int, int64 or uint64 field with
+// the digits it was written with, a fraction into a float64 field, and a value
+// that does not fit the field is an error, never a rounded one.
 func (in *Input) DecodeParams(out any) error {
 	if len(in.Params) == 0 {
 		return nil
@@ -278,17 +284,34 @@ func (in *Input) JSON() ([]byte, error) {
 	return json.Marshal(in)
 }
 
+// decodeJSON decodes raw into v, a pointer, with every number kept as it is
+// written, a json.Number: json.Unmarshal would make a float64 of it and lose
+// an integer above 2^53. json.Unmarshal still validates the input first, into
+// a throwaway of the same type, because a json.Decoder on its own accepts what
+// must stay an error: anything but whitespace after the value, and a number
+// outside the range of a float64.
+func decodeJSON(raw []byte, v any) error {
+	probe := reflect.New(reflect.TypeOf(v).Elem()).Interface()
+	if err := json.Unmarshal(raw, probe); err != nil {
+		return err
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	return dec.Decode(v)
+}
+
 // ReadInput returns the Input the plugin must work on. It parses the
 // command line flags unless that already happened, then reads the Input from
 // the NHE_INPUT environment variable. The --node and --params (or
 // --params-file) flags override it, which is how plugins are run by hand.
+// A number in params keeps the digits it was written with, see Input.Params.
 func ReadInput() (*Input, error) {
 	if !flag.Parsed() {
 		flag.Parse()
 	}
 	in := &Input{}
 	if raw := os.Getenv(EnvInput); raw != "" {
-		if err := json.Unmarshal([]byte(raw), in); err != nil {
+		if err := decodeJSON([]byte(raw), in); err != nil {
 			return nil, fmt.Errorf("parsing %s: %w", EnvInput, err)
 		}
 	}
@@ -312,7 +335,7 @@ func ReadInput() (*Input, error) {
 	}
 	if flagParams != "" {
 		in.Params = nil
-		if err := json.Unmarshal([]byte(flagParams), &in.Params); err != nil {
+		if err := decodeJSON([]byte(flagParams), &in.Params); err != nil {
 			return nil, fmt.Errorf("parsing --params: %w", err)
 		}
 	}

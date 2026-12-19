@@ -67,7 +67,7 @@ Rules:
 | `run.trigger` | string | yes in a Pod | `Schedule`, `Trigger` or `Manual`. |
 | `node` | string | yes | Name of the node under test. |
 | `deadline` | string, RFC 3339 | yes in a Pod | The Pod deadline as a guideline (`activeDeadlineSeconds`): Pod creation time plus `timeoutSeconds` (section 6). Absent in a local run without `NHE_INPUT`. |
-| `params` | object | no | `spec.params` of the `NodeTest` as is; absent when there are no parameters. |
+| `params` | object | no | `spec.params` of the `NodeTest` as the API server serves it, digits included; absent when there are no parameters. |
 
 An example `NHE_INPUT` (expanded for readability; in the variable it is one line):
 
@@ -198,7 +198,7 @@ The label value is set only when it is valid as a label value (at most 63 charac
 
 ## 8. Parameters and DecodeParams
 
-`NodeTest.spec.params` is an arbitrary JSON object. The engine passes it to `Input.params` as is and performs only one check: the parameters must be an object (otherwise the run ends as `Error` / `InvalidParams` right at dispatch). The schema of the parameters is defined by each plugin itself and declared in the description of the `Plugin`.
+`NodeTest.spec.params` is an arbitrary JSON object. The engine passes it to `Input.params` as the API server serves it and performs only one check: the parameters must be exactly one JSON object, and no number may lie beyond the range of a `float64` (otherwise the run ends as `Error` / `InvalidParams` right at dispatch). The schema of the parameters is defined by each plugin itself and declared in the description of the `Plugin`.
 
 `(*sdk.Input).DecodeParams(out)` in Go:
 
@@ -206,7 +206,12 @@ The label value is set only when it is valid as a label value (at most 63 charac
 - Keys are compared **exactly and case-sensitively**: an unknown key is an error wherever it occurs: at the top level, in a nested object, in an array of objects. A typo (`maxtaints` instead of `maxTaints`) leads to an `Error` run, not to a silent default.
 - The keys of maps are data: inside a `map[string]T` any key is accepted. Only structs, and slices and arrays of them, are checked.
 - If there are no parameters (`params` is absent or empty), `DecodeParams` does nothing.
-- Numbers pass through `float64`: integers above 2^53 lose precision.
+- Numbers keep the digits the API server serves: an integer arrives in an `int`, `int64` or `uint64` field without passing through a `float64`; a fraction goes into a `float64` field. A number that does not fit the field is an error, never a rounded value.
+- The API server keeps an integer exactly up to 2^63-1. Beyond that it stores the nearest `float64` and serves its shortest decimal: `18446744073709551615` comes back as `18446744073709552000`. The engine and the SDK pass that on as it is and cannot bring the digits back, so keep integer params within `int64`.
+- A number read directly from `Input.Params` is a `json.Number`, no longer a `float64`, so a type assertion to `float64` no longer works. Three lines are enough:
+  - `n, ok := in.Params["id"].(json.Number)`
+  - `id, err := n.Int64()` - `n.Float64()` for a fraction
+  - `if !ok || err != nil { return nil, fmt.Errorf("params.id must be an integer, got %v", in.Params["id"]) }` - a missing parameter, or one that does not fit
 
 In other languages the same rule should be followed by hand: parse `params` from `NHE_INPUT` and fail with a non-zero code on unknown keys.
 
@@ -317,6 +322,7 @@ Rules for the shell:
 - The result line is a single-line `echo`; escape the quotes in JSON; numbers (for example, `${UPTIME}`) must be valid JSON numbers.
 - Diagnostics go to stderr: `echo "..." >&2`; when the check is impossible - `echo "reason" >&2; exit 1`.
 - The node name is in `$NHE_NODE`; the other `Input` fields come from parsing `$NHE_INPUT` (for example, with `sed`/`jq`, if the image has it).
+- A number in `NHE_INPUT` is text. A tool that parses it as a double loses the digits of an integer above 2^53: with `jq` 1.7, `.params.id` keeps `9007199254740993`, and `.params.id + 0` turns it into `9007199254740992`.
 - `hostPath` volumes require a namespace at the `baseline` or `privileged` level (section 7).
 
 ## 11. Local testing

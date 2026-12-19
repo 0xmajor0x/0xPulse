@@ -26,6 +26,7 @@ cd "$ROOT_DIR"
 
 IMG="${IMG:-nodehealth-engine/manager:dev}"
 PLUGIN_TAINTS_IMG="${PLUGIN_TAINTS_IMG:-nodehealth-engine/plugin-taints:dev}"
+PLUGIN_PARAMS_IMG="${PLUGIN_PARAMS_IMG:-nodehealth-engine/plugin-params:dev}"
 BUSYBOX_IMG="${BUSYBOX_IMG:-busybox:1.36}"
 KIND_CLUSTER="${KIND_CLUSTER:-nhe}"
 INTEGRATION_NAMESPACE="${INTEGRATION_NAMESPACE:-nhe-it}"
@@ -63,17 +64,19 @@ if [[ "$SKIP_BUILD" != "true" ]]; then
   echo "==> Building static binaries"
   CGO_ENABLED=0 go build -trimpath -o bin/manager ./cmd
   CGO_ENABLED=0 go build -trimpath -o bin/plugin-taints ./plugins/taints
+  CGO_ENABLED=0 go build -trimpath -o bin/plugin-params ./test/plugins/params
 
   echo "==> Building container images"
   docker build -q -t "$IMG" . >/dev/null
   docker build -q -f plugins/taints/Dockerfile -t "$PLUGIN_TAINTS_IMG" . >/dev/null
+  docker build -q -f test/plugins/params/Dockerfile -t "$PLUGIN_PARAMS_IMG" . >/dev/null
 
   if ! docker image inspect "$BUSYBOX_IMG" >/dev/null 2>&1; then
     docker pull -q "$BUSYBOX_IMG" >/dev/null
   fi
 
   echo "==> Loading images into kind cluster '$KIND_CLUSTER'"
-  ./hack/kind-load.sh --cluster "$KIND_CLUSTER" "$IMG" "$PLUGIN_TAINTS_IMG" "$BUSYBOX_IMG"
+  ./hack/kind-load.sh --cluster "$KIND_CLUSTER" "$IMG" "$PLUGIN_TAINTS_IMG" "$PLUGIN_PARAMS_IMG" "$BUSYBOX_IMG"
 fi
 # Runs on every invocation, whatever SKIP_BUILD is: a fresh cluster has neither
 # the CRDs nor the manager, and a changed manifest must reach an existing one.
@@ -99,6 +102,7 @@ echo "==> Running integration test suite"
 set +e
 INTEGRATION_NAMESPACE="$INTEGRATION_NAMESPACE" \
 TAINTS_PLUGIN_IMAGE="$PLUGIN_TAINTS_IMG" \
+PARAMS_PLUGIN_IMAGE="$PLUGIN_PARAMS_IMG" \
 BUSYBOX_IMAGE="$BUSYBOX_IMG" \
 go test -tags=integration -v -count=1 -timeout=10m ./test/integration/...
 rc=$?

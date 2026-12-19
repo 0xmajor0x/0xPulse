@@ -25,6 +25,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 
 	"github.com/nodehealth-io/node-health-engine/api/v1alpha1"
 	"github.com/nodehealth-io/node-health-engine/pkg/sdk"
@@ -180,5 +181,51 @@ func TestBuildPodEngineEnvWinsOverPluginEnv(t *testing.T) {
 	}
 	if env["CUSTOM"] != "ok" {
 		t.Fatalf("CUSTOM env lost: %q", env["CUSTOM"])
+	}
+}
+
+// Issue #9: a number in NodeTest.spec.params became a float64 twice, first in
+// the engine (BuildInput) and then again in the plugin (sdk.ReadInput), so an
+// integer above 2^53 reached the plugin rounded. Either half alone leaves the
+// plugin with the wrong value, so this walks the whole way.
+func TestParamsReachThePluginStructUnchanged(t *testing.T) {
+	run, test, plugin := fixture()
+	test.Spec.Params = &runtime.RawExtension{Raw: []byte(
+		`{"id":9007199254740993,"max":9223372036854775807,"huge":18446744073709551615,"ratio":1.5}`)}
+	input, err := BuildInput(run, test, plugin, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pod, err := BuildPod(run, test, plugin, input, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var nheInput string
+	for _, e := range pod.Spec.Containers[0].Env {
+		if e.Name == sdk.EnvInput {
+			nheInput = e.Value
+		}
+	}
+	if nheInput == "" {
+		t.Fatal("the plugin Pod carries no NHE_INPUT")
+	}
+
+	// The plugin reads exactly what the engine wrote.
+	t.Setenv(sdk.EnvInput, nheInput)
+	in, err := sdk.ReadInput()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p struct {
+		ID    int64   `json:"id"`
+		Max   int64   `json:"max"`
+		Huge  uint64  `json:"huge"`
+		Ratio float64 `json:"ratio"`
+	}
+	if err := in.DecodeParams(&p); err != nil {
+		t.Fatalf("DecodeParams() error = %v", err)
+	}
+	if p.ID != 9007199254740993 || p.Max != 9223372036854775807 || p.Huge != 18446744073709551615 || p.Ratio != 1.5 {
+		t.Errorf("the plugin received %+v, want id 9007199254740993, max 9223372036854775807, huge 18446744073709551615, ratio 1.5", p)
 	}
 }
