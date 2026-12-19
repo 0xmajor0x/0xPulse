@@ -71,8 +71,8 @@ func TestReadInputFlagsOverrideTheEnvironment(t *testing.T) {
 	if in.Node != "from-flag" {
 		t.Errorf("Node = %q, want the flag to win", in.Node)
 	}
-	if _, has := in.Params["a"]; has || in.Params["b"] != float64(2) {
-		t.Errorf("Params = %v, want them replaced by the flag", in.Params)
+	if _, has := in.Params["a"]; has || in.Params["b"] != json.Number("2") {
+		t.Errorf("Params = %v, want them replaced by the flag, numbers as json.Number", in.Params)
 	}
 }
 
@@ -86,8 +86,8 @@ func TestReadInputParamsFile(t *testing.T) {
 	flagParamsFile = path
 
 	in, err := ReadInput()
-	if err != nil || in.Params["maxTaints"] != float64(3) {
-		t.Errorf("ReadInput() = %+v, %v", in, err)
+	if err != nil || in.Params["maxTaints"] != json.Number("3") {
+		t.Errorf("ReadInput() = %+v, %v, want the number as it was written", in, err)
 	}
 }
 
