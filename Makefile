@@ -154,11 +154,20 @@ kind-load: docker-build docker-build-plugins ## Build the images, pull busybox w
 	./hack/kind-load.sh --cluster $(KIND_CLUSTER) $(IMG) $(PLUGIN_TAINTS_IMG) $(PLUGIN_PARAMS_IMG) $(BUSYBOX_IMG)
 
 
+# `kustomize edit set image` rewrites the file it is given, and an image other
+# than the default must not be left in the tree. The image is therefore set on
+# a copy of config/ in a temporary directory, which is removed when the recipe
+# ends. The argument is the image; the macro prints config/default with it.
+# The macro is one line on purpose: make runs every line of a multi-line
+# variable as a recipe line of its own, in a shell of its own.
+define render_with_image
+tmp="$$(mktemp -d)" && trap 'rm -rf "$$tmp"' EXIT && cp -R config "$$tmp/" && ( cd "$$tmp/config/manager" && "$(KUSTOMIZE)" edit set image controller=$(1) ) && "$(KUSTOMIZE)" build "$$tmp/config/default"
+endef
+
 .PHONY: build-installer
 build-installer: manifests generate kustomize ## Generate a consolidated YAML with CRDs and deployment.
 	mkdir -p dist
-	cd config/manager && "$(KUSTOMIZE)" edit set image controller=${IMG}
-	"$(KUSTOMIZE)" build config/default > dist/install.yaml
+	$(call render_with_image,$(IMG)) > dist/install.yaml
 
 ##@ Deployment
 
@@ -178,8 +187,7 @@ uninstall: manifests kustomize ## Uninstall CRDs from the K8s cluster specified 
 
 .PHONY: deploy
 deploy: manifests kustomize ## Deploy controller to the K8s cluster specified in ~/.kube/config.
-	cd config/manager && "$(KUSTOMIZE)" edit set image controller=${IMG}
-	"$(KUSTOMIZE)" build config/default | "$(KUBECTL)" apply -f -
+	$(call render_with_image,$(IMG)) | "$(KUBECTL)" apply -f -
 
 .PHONY: undeploy
 undeploy: kustomize ## Undeploy controller from the K8s cluster specified in ~/.kube/config. Call with ignore-not-found=true to ignore resource not found errors during deletion.
