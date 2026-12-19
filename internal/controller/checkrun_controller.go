@@ -82,6 +82,10 @@ type CheckRunReconciler struct {
 	// KeepFailedPods leaves the plugin Pod of runs that did not succeed in
 	// place for debugging.
 	KeepFailedPods bool
+	// ManualTargetsOnly ends a run created by hand whose node is not a
+	// target of its NodeTest, instead of running the Plugin there. It is
+	// the manager flag --manual-runs-targets-only.
+	ManualTargetsOnly bool
 	// LogReader reads the output of a plugin Pod. It defaults to the
 	// Kubernetes API and is replaced in unit tests.
 	LogReader func(ctx context.Context, namespace, name string, opts *corev1.PodLogOptions) (io.ReadCloser, error)
@@ -98,6 +102,7 @@ type CheckRunReconciler struct {
 // +kubebuilder:rbac:groups=nodehealth.io,resources=plugins,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups="",resources=pods/log,verbs=get
+// +kubebuilder:rbac:groups="",resources=nodes,verbs=get
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 
 // Reconcile is part of the main Kubernetes reconciliation loop.
@@ -144,9 +149,11 @@ func (r *CheckRunReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 }
 
 // dispatch moves Pending runs to Running while the concurrency limits allow
-// it and returns the keys of the runs it dispatched. Pending runs whose
-// NodeTest or Plugin is gone fail right away instead of waiting for capacity.
-// The map holds the runs that were dispatched, with their updated status.
+// it and returns the keys of the runs it dispatched. Pending runs that can
+// never be dispatched, because their NodeTest or Plugin is gone or because
+// refuseUntargeted turns them down, fail right away instead of waiting for
+// capacity. The map holds the runs that were dispatched, with their updated
+// status.
 func (r *CheckRunReconciler) dispatch(ctx context.Context) (map[types.NamespacedName]*v1alpha1.CheckRun, error) {
 	r.dispatchMu.Lock()
 	defer r.dispatchMu.Unlock()
@@ -236,10 +243,15 @@ func (r *CheckRunReconciler) dispatch(ctx context.Context) (map[types.Namespaced
 				fmt.Sprintf("NodeTest %q was deleted before the run was dispatched", run.Spec.Test))
 			continue
 		}
-		// Best effort: without it the run only outlives its NodeTest.
-		if err := r.adopt(ctx, run, test); err != nil {
-			log.Error(err, "Could not make the NodeTest the owner of the CheckRun", "checkRun", run.Name, "nodeTest", test.Name)
+		held, err := r.refuseUntargeted(ctx, run, test)
+		if err != nil {
+			return nil, err
 		}
+		if held {
+			continue
+		}
+		// Best effort: without it the run only outlives its NodeTest.
+		r.adopt(ctx, run, test)
 		settings := engine.SettingsOf(test)
 		candidates = append(candidates, engine.Candidate{Run: run, Priority: settings.Priority, MaxConcurrent: settings.MaxConcurrent})
 	}
@@ -267,9 +279,7 @@ func (r *CheckRunReconciler) dispatch(ctx context.Context) (map[types.Namespaced
 			continue
 		}
 		if err := r.start(ctx, run, test, plugin); err != nil {
-			if !apierrors.IsConflict(err) {
-				log.Error(err, "Could not dispatch CheckRun", "checkRun", run.Name)
-			}
+			logWriteFailure(ctx, err, "Could not dispatch CheckRun", run.Name)
 			continue
 		}
 		budget.Reserve(run, candidate.MaxConcurrent)
@@ -345,11 +355,20 @@ func (r *CheckRunReconciler) start(ctx context.Context, run *v1alpha1.CheckRun, 
 // the engine schedules get their owner at creation; a run created by hand
 // does not, so it would outlive its NodeTest and count as history for a test
 // created later under the same name. A run another controller owns is left
-// to it.
-func (r *CheckRunReconciler) adopt(ctx context.Context, run *v1alpha1.CheckRun, test *v1alpha1.NodeTest) error {
+// to it. The patch is best effort: when it fails the error is logged and the
+// run goes on all the same; while the run is active, the executor repeats
+// the patch on every pass.
+func (r *CheckRunReconciler) adopt(ctx context.Context, run *v1alpha1.CheckRun, test *v1alpha1.NodeTest) {
 	if metav1.GetControllerOf(run) != nil {
-		return nil
+		return
 	}
+	if err := r.setOwner(ctx, run, test); err != nil {
+		logf.FromContext(ctx).Error(err, "Could not make the NodeTest the owner of the CheckRun", "checkRun", run.Name, "nodeTest", test.Name)
+	}
+}
+
+// setOwner patches the NodeTest in as the controller owner of the run.
+func (r *CheckRunReconciler) setOwner(ctx context.Context, run *v1alpha1.CheckRun, test *v1alpha1.NodeTest) error {
 	patched := run.DeepCopy()
 	if err := controllerutil.SetControllerReference(test, patched, r.Scheme); err != nil {
 		return err
@@ -361,6 +380,59 @@ func (r *CheckRunReconciler) adopt(ctx context.Context, run *v1alpha1.CheckRun, 
 	run.OwnerReferences = patched.OwnerReferences
 	run.ResourceVersion = patched.ResourceVersion
 	return nil
+}
+
+// refuseUntargeted ends a run created by hand whose node its NodeTest does
+// not target and reports whether the run is out of this dispatch pass: it
+// was refused, or the refusal could not be recorded and it waits for its
+// next tick. Either way it is never a candidate and never takes capacity.
+// Nothing happens while ManualTargetsOnly is off, and runs the engine
+// scheduled itself are not checked: they come from the target list.
+//
+// The refusal is written before the run gets its NodeTest as owner. The
+// informer cache lags behind the writes, so a pass may still list the run as
+// Pending. That copy carries the version from before the refusal, and its
+// write ends in a conflict instead of a second event; an owner patch first
+// would hand the copy the current version.
+//
+// The node is read from the informer cache, and a node the engine does not
+// know is not a target either. The returned error kept the engine from
+// deciding, that is the node could not be read.
+func (r *CheckRunReconciler) refuseUntargeted(ctx context.Context, run *v1alpha1.CheckRun, test *v1alpha1.NodeTest) (bool, error) {
+	if !r.ManualTargetsOnly || run.Spec.Trigger != v1alpha1.TriggerManual {
+		return false, nil
+	}
+	node := &corev1.Node{}
+	err := r.Get(ctx, types.NamespacedName{Name: run.Spec.Node}, node)
+	note := ""
+	switch {
+	case apierrors.IsNotFound(err):
+		note = " (the engine does not know the node)"
+	case err != nil:
+		return false, err
+	case engine.Targets(node, &test.Spec):
+		return false, nil
+	}
+	message := fmt.Sprintf("Node %q is not a target of NodeTest %q%s, so the manual run was refused", run.Spec.Node, test.Name, note)
+	if err := r.finish(ctx, run, v1alpha1.CheckRunError, engine.ReasonNodeNotTargeted, message); err != nil {
+		logWriteFailure(ctx, err, "Could not refuse the CheckRun", run.Name)
+		return true, nil
+	}
+	// A refused run is a record of its NodeTest all the same: with the test
+	// as owner it is deleted together with it.
+	r.adopt(ctx, run, test)
+	return true, nil
+}
+
+// logWriteFailure reports an error of a status write made during a dispatch
+// pass. Such a run stays Pending and is looked at again on its next tick. A
+// conflict is not reported: the informer cache lags behind the writes, so a
+// run that was just started or refused may be listed as Pending once more,
+// and the stale write is all that is left of it.
+func logWriteFailure(ctx context.Context, err error, what, name string) {
+	if !apierrors.IsConflict(err) {
+		logf.FromContext(ctx).Error(err, what, "checkRun", name)
+	}
 }
 
 // execute drives the plugin Pod of a Running run.
@@ -376,9 +448,7 @@ func (r *CheckRunReconciler) execute(ctx context.Context, run *v1alpha1.CheckRun
 	}
 	// A run whose owner patch failed at dispatch gets another chance on
 	// every pass while it is active.
-	if err := r.adopt(ctx, run, test); err != nil {
-		logf.FromContext(ctx).Error(err, "Could not make the NodeTest the owner of the CheckRun", "checkRun", run.Name, "nodeTest", test.Name)
-	}
+	r.adopt(ctx, run, test)
 	plugin := &v1alpha1.Plugin{}
 	err = r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: test.Spec.Plugin}, plugin)
 	if apierrors.IsNotFound(err) {

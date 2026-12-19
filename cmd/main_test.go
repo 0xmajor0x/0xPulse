@@ -19,6 +19,7 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"io"
 	"net"
 	"net/http"
@@ -92,6 +93,33 @@ func getRoute(t *testing.T, client *http.Client, url string) (int, string, strin
 		t.Fatalf("reading GET %s: %v", url, err)
 	}
 	return response.StatusCode, response.Header.Get("Content-Type"), string(body)
+}
+
+// The flag that keeps runs created by hand on the nodes their NodeTest
+// targets is off unless it is named: an upgrade changes nothing until the
+// installation opts in.
+func TestManualRunsTargetsOnlyFlagIsOffByDefault(t *testing.T) {
+	var manualRunsTargetsOnly bool
+	flags := flag.NewFlagSet("manager", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	registerManualRunsTargetsOnly(flags, &manualRunsTargetsOnly)
+
+	def := flags.Lookup(flagManualRunsTargetsOnly)
+	if def == nil || def.DefValue != "false" {
+		t.Fatalf("--%s = %+v, want a flag that defaults to false", flagManualRunsTargetsOnly, def)
+	}
+	if err := flags.Parse(nil); err != nil {
+		t.Fatalf("Parse() without arguments: %v", err)
+	}
+	if manualRunsTargetsOnly {
+		t.Errorf("manual runs are kept to the targets without --%s", flagManualRunsTargetsOnly)
+	}
+	if err := flags.Parse([]string{"--" + flagManualRunsTargetsOnly}); err != nil {
+		t.Fatalf("Parse(--%s): %v", flagManualRunsTargetsOnly, err)
+	}
+	if !manualRunsTargetsOnly {
+		t.Errorf("--%s did not keep manual runs to the targets", flagManualRunsTargetsOnly)
+	}
 }
 
 func TestDebugServerRunsOnEveryReplica(t *testing.T) {

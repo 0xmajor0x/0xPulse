@@ -170,8 +170,9 @@ run/evaluated; `TimedOut` = it did not meet the deadline.
 | `TestNotFound` | Error | The NodeTest from `spec.test` does not exist/was deleted (relevant for manual CheckRuns) | `kubectl get nhtest <test> -n <ns>` | Create the NodeTest or delete the CheckRun that is no longer needed |
 | `PluginNotFound` | Error | The Plugin referenced by the NodeTest is missing | `kubectl get nhplug -n <ns>`; the test will be `Ready=False` | Restore the Plugin (or fix `spec.plugin` in the NodeTest) |
 | `InvalidParams` | Error | `spec.params` did not pass the build/validation of the plugin input | `.status.message` - the error text | Compare the NodeTest `params` with the plugin contract |
+| `NodeNotTargeted` | Error | A manual CheckRun names a node that its NodeTest does not target: it is in `spec.excludeNodes`, it is a control-plane node while `includeControlPlane` is `false`, its labels do not match `spec.nodeSelector`, or the engine does not know the node. Only with `--manual-runs-targets-only` | `.status.message` names the node and the NodeTest; `kubectl get nhtest <test> -n <ns> -o yaml` | Point the run at a target node, widen the targets of the NodeTest, or start the manager without the flag |
 
-The reasons `TestNotFound` / `PluginNotFound` / `InvalidParams` are set right at
+The reasons `TestNotFound` / `NodeNotTargeted` / `PluginNotFound` / `InvalidParams` are set right at
 dispatch - no Pod is created at all in this case.
 
 ### 2.2 NodeHealth reasons
@@ -230,7 +231,9 @@ kubectl -n node-health-engine-system edit deployment node-health-engine-controll
 
 The manager also accepts: `--pod-start-timeout` (default 30s - the
 threshold for `PodStuck`), `--keep-failed-pods` (keep the Pods of unsuccessful runs
-for debugging, §1.4), `--pprof-bind-address` (profiling), the worker pool
+for debugging, §1.4), `--manual-runs-targets-only` (off by default; with it a
+manual CheckRun on a node its NodeTest does not target ends as `Error`/`NodeNotTargeted`,
+§2.1), `--pprof-bind-address` (profiling), the worker pool
 `--nodetest-concurrency` / `--checkrun-concurrency` / `--nodehealth-concurrency`.
 
 Check after the change:

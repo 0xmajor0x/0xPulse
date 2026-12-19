@@ -72,6 +72,7 @@ func main() {
 	var maxConcurrentPerNode int
 	var podStartTimeout time.Duration
 	var keepFailedPods bool
+	var manualRunsTargetsOnly bool
 	var testConcurrency, runConcurrency, healthConcurrency int
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
@@ -101,6 +102,7 @@ func main() {
 		"How long a plugin Pod may take to start its container before the CheckRun fails as stuck.")
 	flag.BoolVar(&keepFailedPods, "keep-failed-pods", false,
 		"Keep the plugin Pods of CheckRuns that did not succeed, for debugging. They are removed with the CheckRun.")
+	registerManualRunsTargetsOnly(flag.CommandLine, &manualRunsTargetsOnly)
 	flag.IntVar(&testConcurrency, "nodetest-concurrency", 4, "Number of NodeTests reconciled in parallel.")
 	flag.IntVar(&runConcurrency, "checkrun-concurrency", 8, "Number of CheckRuns reconciled in parallel.")
 	flag.IntVar(&healthConcurrency, "nodehealth-concurrency", 4, "Number of NodeHealths reconciled in parallel.")
@@ -221,6 +223,7 @@ func main() {
 		MaxConcurrentPerNode: maxConcurrentPerNode,
 		PodStartTimeout:      podStartTimeout,
 		KeepFailedPods:       keepFailedPods,
+		ManualTargetsOnly:    manualRunsTargetsOnly,
 	}).SetupWithManager(mgr, runConcurrency); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "CheckRun")
 		os.Exit(1)
@@ -253,6 +256,20 @@ func main() {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)
 	}
+}
+
+// flagManualRunsTargetsOnly is the flag that keeps runs created by hand on
+// the nodes their NodeTest targets.
+const flagManualRunsTargetsOnly = "manual-runs-targets-only"
+
+// registerManualRunsTargetsOnly registers the flag on fs. It is off by
+// default: an installation keeps the right to probe any node with a manual
+// CheckRun until it opts in.
+func registerManualRunsTargetsOnly(fs *flag.FlagSet, target *bool) {
+	fs.BoolVar(target, flagManualRunsTargetsOnly, false,
+		"End a manually created CheckRun as Error/NodeNotTargeted when its node is not a target of its NodeTest "+
+			"(excludeNodes, a control-plane node with includeControlPlane false, or a nodeSelector miss), "+
+			"instead of running the plugin there.")
 }
 
 // newDebugServer serves pprof on addr. It runs on every replica, not only

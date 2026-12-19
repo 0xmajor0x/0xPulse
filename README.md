@@ -490,7 +490,7 @@ Namespaced, shortName `nhrun`. Columns: `Test`, `Node`, `Phase`, `Summary`, `Age
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `spec.test` | string, 1-253, **required** | - | Name of the `NodeTest` in the same namespace. |
-| `spec.node` | string, 1-253, **required** | - | Name of the node. It does not have to be a target of the `NodeTest`: a manual `CheckRun` is a way to check any node on demand. |
+| `spec.node` | string, 1-253, **required** | - | Name of the node. It does not have to be a target of the `NodeTest`: a manual `CheckRun` is a way to check any node on demand. With the flag `--manual-runs-targets-only` a manual `CheckRun` on a node that is not a target ends as `Error`/`NodeNotTargeted`. |
 | `spec.trigger` | `Schedule` \| `Trigger` \| `Manual` | `Manual` | How the run came to be. |
 | `spec.scheduledTime` | time | - | Cron slot the run belongs to; filled only for scheduled runs (`trigger: Schedule`). |
 
@@ -683,9 +683,10 @@ The label value is validated as a label value (≤63 characters, valid character
 | `TestNotFound` | `Error` | The `NodeTest` from `spec.test` is deleted. |
 | `PluginNotFound` | `Error` | The `Plugin` the test refers to does not exist. |
 | `InvalidParams` | `Error` | `spec.params` could not be parsed as an object. |
+| `NodeNotTargeted` | `Error` | Only with `--manual-runs-targets-only`: a manual `CheckRun` names a node its `NodeTest` does not target (`excludeNodes`, a control-plane node while `includeControlPlane` is `false`, a `nodeSelector` miss) or a node the engine does not know. |
 | `ImagePullBackOff`, `InvalidImageName`, `ErrImageNeverPull`, `CreateContainerConfigError`, `CreateContainerError` | `Error` | The container is in one of these waiting states: they do not resolve on their own, so the run fails immediately instead of waiting for the timeout. |
 
-`TestNotFound`, `PluginNotFound` and `InvalidParams` are detected at dispatch - in these cases no Pod is created at all. `InvalidOutput` also occurs when the plugin returned more than 128 metrics or a metric name longer than 128 characters. Longer text is cut instead of rejected: `summary` to 512 bytes, `details` to the first 32 entries with every text field cut at 256 bytes. The explanation of the reasons and what to do is in [docs/runbook.md](docs/runbook.md).
+`TestNotFound`, `NodeNotTargeted`, `PluginNotFound` and `InvalidParams` are detected at dispatch - in these cases no Pod is created at all. `InvalidOutput` also occurs when the plugin returned more than 128 metrics or a metric name longer than 128 characters. Longer text is cut instead of rejected: `summary` to 512 bytes, `details` to the first 32 entries with every text field cut at 256 bytes. The explanation of the reasons and what to do is in [docs/runbook.md](docs/runbook.md).
 
 ## Scheduler
 
@@ -748,7 +749,9 @@ Run names are always deterministic: the scheduled run of a slot is called `<test
 What is important to know about manual `CheckRun`s:
 
 - at creation it has no owner reference; the engine makes the `NodeTest` its owner when it dispatches the run, and repeats the write while the run is active if it failed, so the run is deleted together with the test. Without an owner stays the run whose test was deleted before dispatch (it ends with `Error`/`TestNotFound`) - delete such runs yourself;
-- the engine does not check that the node is a target of the test: a manual `CheckRun` runs the plugin on any node, the control plane included. The right to create `checkruns` in a namespace is therefore the right to run every `Plugin` of that namespace on every node - hand out `config/rbac/checkrun_editor_role.yaml` accordingly;
+- by default the engine does not check that the node is a target of the test: a manual `CheckRun` runs the plugin on any node, the control plane included. The right to create `checkruns` in a namespace is therefore the right to run every `Plugin` of that namespace on every node - hand out `config/rbac/checkrun_editor_role.yaml` accordingly;
+- `--manual-runs-targets-only` (default `false`) changes that: a manual `CheckRun` on a node the test does not target ends as `Error`/`NodeNotTargeted` when the engine dispatches it, before any Pod is created. A node is not a target when it is listed in `excludeNodes`, when it is a control-plane node and `includeControlPlane` is `false`, or when its labels do not match `nodeSelector`; a node the engine does not know is not a target either. Scheduled runs and the runs of the trigger annotation come from the target list and are not checked, and a run that is already `Running` is left to finish. Helm: `--set 'extraArgs[0]=--manual-runs-targets-only'`;
+- the flag is not a security boundary: the engine takes `spec.trigger` at its word, so a `CheckRun` created by hand with `spec.trigger: Schedule` or `Trigger` still runs on any node. Whoever must not run a `Plugin` on a given node must not get the right to create `checkruns`; for rules of your own use a validating admission policy;
 - the result takes part in the node history on equal terms with scheduled runs - it affects `verdict`, streaks and `failing` if the node is a target of the test;
 - it is counted in `status.active` and with `concurrencyPolicy: Forbid` blocks the scheduled runs of this test on the same node (and with `Replace` it will be replaced);
 - as long as the test exists, finished manual runs are deleted by the GC like all the others.
@@ -775,7 +778,7 @@ Final phases do not change. Active runs (without `deletionTimestamp`) occupy the
 The dispatcher is part of `CheckRunReconciler`. It runs on every reconcile of a waiting (`Pending`) run - every 2 s while that run waits in the queue - and right after another run finishes:
 
 1. Counts the runs that are already `Running` and fills the budget with them.
-2. Collects the `Pending` runs; those whose `NodeTest` is deleted get `Error`/`TestNotFound` right away. Sorts the candidates: `priority` descending → `metadata.creationTimestamp` ascending (FIFO) → namespace → name.
+2. Collects the `Pending` runs; those whose `NodeTest` is deleted get `Error`/`TestNotFound` right away, and with `--manual-runs-targets-only` so do manual runs on a node the test does not target (`Error`/`NodeNotTargeted`). Sorts the candidates: `priority` descending → `metadata.creationTimestamp` ascending (FIFO) → namespace → name.
 3. Walks the list and starts those for which all three conditions hold:
 
 ```text
@@ -796,6 +799,7 @@ The queue is exactly the set of `Pending` runs: `kubectl get nhrun -A` or the me
 | `--max-concurrent-per-node` | `2` | Limit on `Running` runs per node. `0` - no limit. |
 | `--pod-start-timeout` | `30s` | How long the plugin Pod may be starting; longer - `Error`/`PodStuck`. |
 | `--keep-failed-pods` | `false` | Do not delete the Pods of unsuccessful runs (for debugging); they are deleted together with the `CheckRun`. |
+| `--manual-runs-targets-only` | `false` | End a manual `CheckRun` on a node its `NodeTest` does not target as `Error`/`NodeNotTargeted` instead of running the plugin there ([Manual runs](#manual-runs)). |
 | `--nodetest-concurrency` | `4` | How many `NodeTest`s are processed in parallel. |
 | `--checkrun-concurrency` | `8` | How many `CheckRun`s are processed in parallel. |
 | `--nodehealth-concurrency` | `4` | How many `NodeHealth`s are processed in parallel. |
