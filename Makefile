@@ -75,6 +75,12 @@ test: manifests generate fmt vet ## Run unit tests.
 
 KIND_CLUSTER ?= nhe
 
+# `kind create cluster` also writes the kubeconfig that kubectl uses by default
+# and makes the new cluster its current context. That is how kind works, and it
+# is accepted here, for a cluster that is created on purpose. Nothing else
+# depends on it: hack/e2e.sh exports the kubeconfig of KIND_CLUSTER into a
+# private file before it deploys anything, so an existing cluster is used
+# without a write to the kubeconfig of the user.
 .PHONY: kind-up
 kind-up: ## Create the kind cluster of hack/kind/cluster.yaml, unless it exists.
 	@clusters="$$($(KIND) get clusters)"; \
@@ -94,7 +100,7 @@ e2e: kind-up kind-load test-integration ## Build everything, deploy it to kind a
 e2e: export SKIP_BUILD = true
 
 .PHONY: test-integration
-test-integration: ## Run the integration tests against the kind cluster; deploys the engine first.
+test-integration: ## Run the integration tests against the kind cluster (make kind-up first); deploys the engine first.
 	IMG=$(IMG) PLUGIN_TAINTS_IMG=$(PLUGIN_TAINTS_IMG) PLUGIN_PARAMS_IMG=$(PLUGIN_PARAMS_IMG) BUSYBOX_IMG=$(BUSYBOX_IMG) KIND_CLUSTER=$(KIND_CLUSTER) SKIP_BUILD=$(SKIP_BUILD) ./hack/e2e.sh
 
 .PHONY: lint

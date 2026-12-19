@@ -13,7 +13,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# End-to-end test runner for node-health-engine against a kind cluster.
+# End-to-end test runner for node-health-engine against a kind cluster that
+# already exists (`make kind-up` creates it).
+#
+# The kubeconfig of the user is neither trusted nor changed here. After the
+# cluster check the kubeconfig of KIND_CLUSTER is exported into a private file
+# and KUBECONFIG points at it for the rest of the script, so that everything
+# this script runs (make install, make deploy, kubectl, the integration suite)
+# reaches that cluster and nothing else, whatever the current context is.
 #
 #   IMG=nodehealth-engine/manager:dev \
 #   PLUGIN_TAINTS_IMG=nodehealth-engine/plugin-taints:dev \
@@ -51,15 +58,31 @@ dump_diagnostics() {
   echo "================================================================="
 }
 
-if ! kind get clusters 2>/dev/null | grep -qx "$KIND_CLUSTER"; then
-  echo "==> Creating kind cluster '$KIND_CLUSTER'"
-  kind create cluster --name "$KIND_CLUSTER" --config hack/kind/cluster.yaml
-else
-  echo "==> Reusing existing kind cluster '$KIND_CLUSTER'"
+# `kind get clusters` prints one name per line, and only a whole line counts:
+# a cluster whose name contains KIND_CLUSTER (nhe-fresh for nhe) is another
+# cluster. Without the cluster the script stops here: `make kind-up` creates
+# it, this script never does, and nothing below may reach the cluster of the
+# current context instead.
+clusters="$(kind get clusters)"
+if ! grep -qx -- "$KIND_CLUSTER" <<<"$clusters"; then
+  echo "kind cluster '$KIND_CLUSTER' does not exist. Create it first: make kind-up KIND_CLUSTER=$KIND_CLUSTER" >&2
+  exit 1
 fi
 
+# kind writes the kubeconfig of the cluster into the private file and nowhere
+# else: the "Set kubectl context" line it prints refers to that file, not to
+# the kubeconfig of the user. The file holds the credentials of the cluster: it
+# is removed when the script exits, however it exits.
+echo "==> Using kind cluster '$KIND_CLUSTER' through a private kubeconfig"
+KUBECONFIG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/nhe-e2e.XXXXXX")"
+trap 'rm -rf "$KUBECONFIG_DIR"' EXIT
+KUBECONFIG="$KUBECONFIG_DIR/config"
+kind export kubeconfig --name "$KIND_CLUSTER" --kubeconfig "$KUBECONFIG"
+chmod 600 "$KUBECONFIG"
+export KUBECONFIG
+
 # SKIP_BUILD=true skips this block only. The images must then already be in the
-# kind nodes: `make kind-load` builds them and puts them there.
+# kind nodes: `make kind-load` builds and puts them there.
 if [[ "$SKIP_BUILD" != "true" ]]; then
   echo "==> Building static binaries"
   CGO_ENABLED=0 go build -trimpath -o bin/manager ./cmd
