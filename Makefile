@@ -2,6 +2,9 @@
 IMG ?= nodehealth-engine/manager:dev
 # Image of the plugins under plugins/; one variable per plugin.
 PLUGIN_TAINTS_IMG ?= nodehealth-engine/plugin-taints:dev
+# BUSYBOX_IMG is the image the integration suite runs as a shell plugin. It is
+# not built here: kind-load pulls it when the host does not have it.
+BUSYBOX_IMG ?= busybox:1.36
 # Kind cluster used by kind-up, kind-load and test-integration.
 KIND_CLUSTER ?= nhe
 # YEAR defines the year value used for substituting the YEAR placeholder in the boilerplate header.
@@ -88,7 +91,7 @@ e2e: export SKIP_BUILD = true
 
 .PHONY: test-integration
 test-integration: ## Run the integration tests against the kind cluster; deploys the engine first.
-	IMG=$(IMG) PLUGIN_TAINTS_IMG=$(PLUGIN_TAINTS_IMG) KIND_CLUSTER=$(KIND_CLUSTER) SKIP_BUILD=$(SKIP_BUILD) ./hack/e2e.sh
+	IMG=$(IMG) PLUGIN_TAINTS_IMG=$(PLUGIN_TAINTS_IMG) BUSYBOX_IMG=$(BUSYBOX_IMG) KIND_CLUSTER=$(KIND_CLUSTER) SKIP_BUILD=$(SKIP_BUILD) ./hack/e2e.sh
 
 .PHONY: lint
 lint: golangci-lint ## Run golangci-lint linter
@@ -132,8 +135,11 @@ docker-build-plugins: build-plugins ## Build the plugin images.
 	$(CONTAINER_TOOL) build -f plugins/taints/Dockerfile -t ${PLUGIN_TAINTS_IMG} .
 
 .PHONY: kind-load
-kind-load: docker-build docker-build-plugins ## Build the images and load them into the kind cluster.
-	./hack/kind-load.sh --cluster $(KIND_CLUSTER) $(IMG) $(PLUGIN_TAINTS_IMG)
+kind-load: docker-build docker-build-plugins ## Build the images, pull busybox when it is missing and load them into the kind cluster.
+	@if ! $(CONTAINER_TOOL) image inspect $(BUSYBOX_IMG) >/dev/null 2>&1; then \
+		$(CONTAINER_TOOL) pull -q $(BUSYBOX_IMG) >/dev/null; \
+	fi
+	./hack/kind-load.sh --cluster $(KIND_CLUSTER) $(IMG) $(PLUGIN_TAINTS_IMG) $(BUSYBOX_IMG)
 
 
 .PHONY: build-installer
