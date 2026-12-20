@@ -25,6 +25,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -258,5 +259,56 @@ func TestCheckRunConfirmsAMissOfTheCacheWithTheAPIServer(t *testing.T) {
 		requirePhase(t, ctx, underlying, client.ObjectKeyFromObject(second), v1alpha1.CheckRunRunning, "")
 		requirePods(t, ctx, underlying, "ns", 1)
 		requireEvents(t, r.Recorder)
+	})
+}
+
+// A final run without a controller owner is adopted once more by the
+// reconcile that the status write woke (adoptFinal). The NodeTest is read
+// through the same confirming read as at dispatch: a test that only the API
+// server has adopts the run all the same, and only a test that is gone on
+// both ends leaves the run ownerless, without a write.
+func TestAdoptFinalConfirmsAMissOfTheCacheWithTheAPIServer(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("the NodeTest that only the API reader has adopts the run", func(t *testing.T) {
+		run := finishedRun("ns", "final", "w1", time.Now(), v1alpha1.CheckRunSucceeded)
+		// The cache does not have the NodeTest; the API server the reader
+		// stands for does.
+		underlying := newClient(t, echoPlugin("ns"), run)
+		c, counted := countWritesOf(underlying, "final")
+		test := newTest("ns", "t", nil)
+		test.UID = "uid-test"
+		r := newRunReconciler(c, passLine, func(r *CheckRunReconciler) {
+			r.APIReader = newClient(t, node("w1", nil), test)
+		})
+
+		expectReconcile(t, ctx, r, req("ns", "final"), ctrl.Result{}, nil)
+
+		got := fetch(t, ctx, underlying, client.ObjectKeyFromObject(run), &v1alpha1.CheckRun{})
+		if !metav1.IsControlledBy(got, test) {
+			t.Errorf("ownerReferences of the final run = %+v, want the NodeTest as controller", got.OwnerReferences)
+		}
+		if want := (writes{patch: 1, status: 0}); *counted != want {
+			t.Errorf("writes = %+v, want %+v: the adoption is one owner patch, the status is never touched", *counted, want)
+		}
+	})
+
+	t.Run("a NodeTest that is gone on both ends leaves the run ownerless", func(t *testing.T) {
+		run := finishedRun("ns", "final", "w1", time.Now(), v1alpha1.CheckRunSucceeded)
+		underlying := newClient(t, echoPlugin("ns"), run)
+		c, counted := countWritesOf(underlying, "final")
+		r := newRunReconciler(c, passLine, func(r *CheckRunReconciler) {
+			r.APIReader = newClient(t, node("w1", nil))
+		})
+
+		expectReconcile(t, ctx, r, req("ns", "final"), ctrl.Result{}, nil)
+
+		got := fetch(t, ctx, underlying, client.ObjectKeyFromObject(run), &v1alpha1.CheckRun{})
+		if len(got.OwnerReferences) != 0 {
+			t.Errorf("ownerReferences = %+v, want none: nothing can adopt the run", got.OwnerReferences)
+		}
+		if *counted != (writes{}) {
+			t.Errorf("writes = %+v, want none", *counted)
+		}
 	})
 }

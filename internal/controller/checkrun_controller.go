@@ -490,14 +490,16 @@ func (r *CheckRunReconciler) adopt(ctx context.Context, run *v1alpha1.CheckRun, 
 // of the refusal or of the outcome woke is the last chance, and a failed
 // patch is retried with the backoff of the controller — a conflict requeues
 // at once (requeueOnConflict). A run whose NodeTest is gone can never be
-// adopted: nothing is written and no error is returned, a retry could never
-// succeed. The status of the run is never touched here.
+// adopted: the miss of the cache is confirmed with the API server first
+// (getConfirmed), and only a NotFound of both ends the pass without a write
+// and without an error, because a retry could never succeed. The status of
+// the run is never touched here.
 func (r *CheckRunReconciler) adoptFinal(ctx context.Context, run *v1alpha1.CheckRun) error {
 	if metav1.GetControllerOf(run) != nil {
 		return nil
 	}
 	test := &v1alpha1.NodeTest{}
-	err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.Test}, test)
+	err := r.getConfirmed(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.Test}, test)
 	if apierrors.IsNotFound(err) {
 		return nil
 	}
