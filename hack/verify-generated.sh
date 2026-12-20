@@ -15,7 +15,7 @@
 
 # Compares the generated files of the tree with what the kubebuilder markers
 # produce: the CRDs of config/crd/bases/, their manual copies under
-# charts/node-health-engine/crds/, the RBAC role and the DeepCopy methods of
+# charts/0xpulse/crds/, the RBAC role and the DeepCopy methods of
 # api/v1alpha1. controller-gen runs against a temporary directory; the tree
 # is never written. `make verify-generated` runs this, and the job
 # "Generated files" of .github/workflows/lint.yml runs it on every pull
@@ -82,13 +82,13 @@ done
 # The manual copies of the CRDs under the chart, against the same output. A
 # copy without a generated counterpart, and a generated CRD without a copy,
 # are drift as well.
-for path in charts/node-health-engine/crds/*.yaml; do
+for path in charts/0xpulse/crds/*.yaml; do
   [[ -e "$path" ]] || continue
   base="$(basename "$path")"
   if [[ ! -e "$tmp/crd/$base" ]]; then
     drifted=$((drifted + 1))
     echo "drift: $path is not what the markers generate"
-    echo "the markers generate no CRD of this name; delete it from charts/node-health-engine/crds/"
+    echo "the markers generate no CRD of this name; delete it from charts/0xpulse/crds/"
     continue
   fi
   check_file "$path" "$tmp/crd/$base"
@@ -96,10 +96,10 @@ done
 for generated in "$tmp/crd"/*.yaml; do
   [[ -e "$generated" ]] || continue
   base="$(basename "$generated")"
-  if [[ ! -e "charts/node-health-engine/crds/$base" ]]; then
+  if [[ ! -e "charts/0xpulse/crds/$base" ]]; then
     drifted=$((drifted + 1))
-    echo "drift: charts/node-health-engine/crds/$base is not what the markers generate"
-    echo "the markers generate this CRD; copy it to charts/node-health-engine/crds/"
+    echo "drift: charts/0xpulse/crds/$base is not what the markers generate"
+    echo "the markers generate this CRD; copy it to charts/0xpulse/crds/"
   fi
 done
 
@@ -110,6 +110,6 @@ check_file config/rbac/role.yaml "$tmp/rbac/role.yaml"
 check_file api/v1alpha1/zz_generated.deepcopy.go "$tmp/obj/zz_generated.deepcopy.go"
 
 if [[ "$drifted" -gt 0 ]]; then
-  echo "::error::${drifted} generated file(s) differ from their markers: run make manifests generate, then copy the CRDs to charts/node-health-engine/crds/ and the rules to charts/node-health-engine/templates/clusterrole.yaml"
+  echo "::error::${drifted} generated file(s) differ from their markers: run make manifests generate, then copy the CRDs to charts/0xpulse/crds/ and the rules to charts/0xpulse/templates/clusterrole.yaml"
   exit 1
 fi

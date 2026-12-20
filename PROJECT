@@ -6,7 +6,7 @@ cliVersion: 4.16.0
 domain: io
 layout:
 - go.kubebuilder.io/v4
-projectName: node-health-engine
+projectName: 0xpulse
 repo: github.com/0xmajor0x/0xPulse
 resources:
 - api:

@@ -313,14 +313,14 @@ func TestManagerPodOutlivesTheLease(t *testing.T) {
 	needed := gracefulShutdownTimeout + releaseOfTheLease + headroom
 
 	kustomize := managerDeployment(t, filepath.Join("..", "config", "manager", "manager.yaml"))
-	chart := chartPodGracePeriod(t, filepath.Join("..", "charts", "node-health-engine"))
+	chart := chartPodGracePeriod(t, filepath.Join("..", "charts", "0xpulse"))
 	for _, tc := range []struct {
 		name  string
 		where string
 		grace *int64
 	}{
 		{"Kustomize manifests", "config/manager/manager.yaml", kustomize.Spec.Template.Spec.TerminationGracePeriodSeconds},
-		{"Helm chart", "charts/node-health-engine/values.yaml", chart},
+		{"Helm chart", "charts/0xpulse/values.yaml", chart},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.grace == nil {
@@ -432,7 +432,7 @@ func managerContainer(t *testing.T, deploy appsv1.Deployment) *corev1.Container 
 
 // parseManagerContainerArgs turns the args of the manager container into
 // flag/value pairs. It rejects what the helper
-// node-health-engine.managerArgs promises never to produce: an argument that
+// 0xpulse.managerArgs promises never to produce: an argument that
 // is not a flag, a flag passed twice, and a boolean flag without an explicit
 // value. flagDefaults carries the default of every registered flag, so a
 // boolean is recognised by its default of true or false.
@@ -494,7 +494,7 @@ func TestChartRendersEveryManagerFlag(t *testing.T) {
 		"zap-stacktrace-level": "the chart moves no stack traces: --zap-devel chooses Error or Warn",
 	}
 
-	chart := filepath.Join("..", "charts", "node-health-engine")
+	chart := filepath.Join("..", "charts", "0xpulse")
 	renders := []struct {
 		name string
 		sets []string
@@ -508,7 +508,7 @@ func TestChartRendersEveryManagerFlag(t *testing.T) {
 
 	rendered := make(map[string]map[string]string, len(renders))
 	for _, render := range renders {
-		out, err := exec.Command("helm", append([]string{"template", "node-health-engine", chart}, render.sets...)...).
+		out, err := exec.Command("helm", append([]string{"template", "0xpulse", chart}, render.sets...)...).
 			CombinedOutput()
 		if err != nil {
 			t.Fatalf("helm template, %s: %v\n%s", render.name, err, out)

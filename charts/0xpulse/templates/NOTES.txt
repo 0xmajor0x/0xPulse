@@ -1,8 +1,8 @@
-node-health-engine has been deployed!
+0xPulse has been deployed!
 
 1. Verify the controller manager is running:
 
-   kubectl -n {{ .Release.Namespace }} get pods -l "app.kubernetes.io/name={{ include "node-health-engine.name" . }},app.kubernetes.io/instance={{ .Release.Name }}"
+   kubectl -n {{ .Release.Namespace }} get pods -l "app.kubernetes.io/name={{ include "0xpulse.name" . }},app.kubernetes.io/instance={{ .Release.Name }}"
 
 2. Inspect cluster resources using short names:
 
@@ -11,6 +11,6 @@ node-health-engine has been deployed!
    kubectl get nhrun -A      # CheckRuns
    kubectl get nhnode        # NodeHealth (cluster-wide summary)
 
-3. Deploy the sample taints plugin & RBAC (after loading nodehealth-engine/plugin-taints:dev):
+3. Deploy the sample taints plugin & RBAC (after loading 0xpulse/plugin-taints:dev):
 
    kubectl apply -k config/samples

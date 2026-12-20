@@ -74,7 +74,7 @@ const (
 	// metricsServiceName is the Service that exposes the metrics endpoint of
 	// the manager: config/default/metrics_service.yaml under the namePrefix
 	// of config/default/kustomization.yaml.
-	metricsServiceName = "node-health-engine-controller-manager-metrics-service"
+	metricsServiceName = "0xpulse-controller-manager-metrics-service"
 	// metricsPath is the path of the metrics endpoint within its Service.
 	metricsPath = "/metrics"
 	// metricsTokenTTL bounds the life of the scraper token: both samples of

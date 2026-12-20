@@ -155,7 +155,7 @@ func main() {
 	}
 
 	//nolint:staticcheck // client-go EventRecorder matches record.NewFakeRecorder in unit tests
-	recorder := mgr.GetEventRecorderFor("node-health-engine")
+	recorder := mgr.GetEventRecorderFor("0xpulse")
 
 	if err := (&controller.PluginReconciler{
 		Client:   mgr.GetClient(),

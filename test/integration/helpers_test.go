@@ -45,10 +45,10 @@ import (
 
 const (
 	defaultNamespace       = "nhe-it"
-	defaultTaintsImage     = "nodehealth-engine/plugin-taints:dev"
-	defaultParamsImage     = "nodehealth-engine/plugin-params:dev"
+	defaultTaintsImage     = "0xpulse/plugin-taints:dev"
+	defaultParamsImage     = "0xpulse/plugin-params:dev"
 	defaultBusyboxImage    = "busybox:1.36"
-	defaultSystemNamespace = "node-health-engine-system"
+	defaultSystemNamespace = "0xpulse-system"
 	pollInterval           = 500 * time.Millisecond
 	defaultWaitTimeout     = 90 * time.Second
 	defaultLoadTestCount   = 300
@@ -64,7 +64,7 @@ const (
 
 // managerDeploymentName is the name of the Deployment of the engine in the
 // system namespace.
-const managerDeploymentName = "node-health-engine-controller-manager"
+const managerDeploymentName = "0xpulse-controller-manager"
 
 var (
 	k8sClient       client.WithWatch

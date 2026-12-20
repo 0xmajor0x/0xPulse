@@ -1,5 +1,5 @@
 apiVersion: v2
-name: node-health-engine
+name: 0xpulse
 description: Kubernetes operator that checks node health by launching plugin Pods on nodes
 type: application
 # The chart version: bump it for every change to the chart (templates, values, crds/).
@@ -10,7 +10,7 @@ appVersion: "0.1.0"
 home: https://github.com/0xmajor0x/0xPulse
 license: Apache-2.0
 sources:
-  - https://github.com/nodehealth-io/node-health-engine
+  - https://github.com/0xmajor0x/0xPulse
 keywords:
   - kubernetes
   - operator

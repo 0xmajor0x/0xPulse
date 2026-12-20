@@ -67,7 +67,7 @@ spec:
   displayName: Taints
   description: Counts the taints of a node and reports them as metrics.
   pod:
-    image: nodehealth-engine/plugin-taints:dev
+    image: 0xpulse/plugin-taints:dev
     # The plugin reads the Node object, so it needs an identity and a token.
     serviceAccountName: plugin-taints
     automountServiceAccountToken: true

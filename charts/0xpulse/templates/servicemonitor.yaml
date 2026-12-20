@@ -12,10 +12,10 @@ ServiceAccount is sent, and that ServiceAccount must be bound to the
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
-  name: {{ include "node-health-engine.fullname" . }}-metrics-monitor
+  name: {{ include "0xpulse.fullname" . }}-metrics-monitor
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "node-health-engine.labels" . | nindent 4 }}
+    {{- include "0xpulse.labels" . | nindent 4 }}
     {{- with .Values.metrics.serviceMonitor.labels }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
@@ -26,11 +26,11 @@ metadata:
 spec:
   selector:
     matchLabels:
-      {{- include "node-health-engine.selectorLabels" . | nindent 6 }}
+      {{- include "0xpulse.selectorLabels" . | nindent 6 }}
   endpoints:
-    - port: {{ include "node-health-engine.metricsPortName" . }}
+    - port: {{ include "0xpulse.metricsPortName" . }}
       path: /metrics
-      scheme: {{ include "node-health-engine.metricsPortName" . }}
+      scheme: {{ include "0xpulse.metricsPortName" . }}
       interval: {{ .Values.metrics.serviceMonitor.interval }}
       {{- if .Values.metrics.secure }}
       bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token

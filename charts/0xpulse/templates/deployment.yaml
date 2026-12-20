@@ -1,24 +1,24 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "node-health-engine.fullname" . }}
+  name: {{ include "0xpulse.fullname" . }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "node-health-engine.labels" . | nindent 4 }}
+    {{- include "0xpulse.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.replicaCount }}
   selector:
     matchLabels:
-      {{- include "node-health-engine.selectorLabels" . | nindent 6 }}
+      {{- include "0xpulse.selectorLabels" . | nindent 6 }}
   template:
     metadata:
       {{- /* Annotations of the Pod; the ones from podAnnotations win. */ -}}
-      {{- $annotations := dict "kubectl.kubernetes.io/default-container" "manager" "checksum/config" (include "node-health-engine.managerArgs" . | sha256sum) }}
+      {{- $annotations := dict "kubectl.kubernetes.io/default-container" "manager" "checksum/config" (include "0xpulse.managerArgs" . | sha256sum) }}
       {{- with .Values.podAnnotations }}
       {{- $annotations = mustMergeOverwrite $annotations . }}
       {{- end }}
       {{- /* Labels of the Pod. The selector labels win over podLabels: without them the Pod would not belong to this Deployment. */ -}}
-      {{- $labels := mustMergeOverwrite (dict) (include "node-health-engine.labels" . | fromYaml) .Values.podLabels (include "node-health-engine.selectorLabels" . | fromYaml) }}
+      {{- $labels := mustMergeOverwrite (dict) (include "0xpulse.labels" . | fromYaml) .Values.podLabels (include "0xpulse.selectorLabels" . | fromYaml) }}
       annotations:
         {{- toYaml $annotations | nindent 8 }}
       labels:
@@ -28,7 +28,7 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      serviceAccountName: {{ include "node-health-engine.serviceAccountName" . }}
+      serviceAccountName: {{ include "0xpulse.serviceAccountName" . }}
       {{- /* The Pod security context: its API field is securityContext; the value is named podSecurityContext to tell it from the container's. */}}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
@@ -57,7 +57,7 @@ spec:
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
-            {{- include "node-health-engine.managerArgs" . | nindent 12 }}
+            {{- include "0xpulse.managerArgs" . | nindent 12 }}
           {{- with .Values.extraEnv }}
           env:
             {{- toYaml . | nindent 12 }}
@@ -67,7 +67,7 @@ spec:
               containerPort: {{ .Values.healthProbePort }}
               protocol: TCP
             {{- if .Values.metrics.enabled }}
-            - name: {{ include "node-health-engine.metricsPortName" . }}
+            - name: {{ include "0xpulse.metricsPortName" . }}
               containerPort: {{ .Values.metrics.port }}
               protocol: TCP
             {{- end }}

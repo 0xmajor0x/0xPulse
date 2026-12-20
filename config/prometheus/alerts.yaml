@@ -1,4 +1,4 @@
-# Alerting rules for node-health-engine.
+# Alerting rules for 0xPulse.
 #
 # They use the metrics the engine exports on its metrics endpoint, which
 # config/prometheus/monitor.yaml tells the Prometheus Operator to scrape:
@@ -27,7 +27,7 @@
 #
 # The kustomize component config/prometheus includes this file (enable the
 # PROMETHEUS sections of config/default/kustomization.yaml). The Helm chart
-# ships the same rules as a mirror, charts/node-health-engine/files/
+# ships the same rules as a mirror, charts/0xpulse/files/
 # prometheus-rules.yaml, behind metrics.prometheusRule.enabled.
 #
 # A Prometheus picks rules by namespace and by label: the rule has to live in
@@ -38,14 +38,14 @@ apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
   name: alerts
-  namespace: node-health-engine-system
+  namespace: 0xpulse-system
   labels:
     control-plane: controller-manager
-    app.kubernetes.io/name: node-health-engine
+    app.kubernetes.io/name: 0xpulse
     app.kubernetes.io/managed-by: kustomize
 spec:
   groups:
-    - name: node-health-engine.node
+    - name: 0xpulse.node
       rules:
         - alert: NodeHealthUnhealthy
           expr: node_health_engine_node_health{health="Unhealthy"} == 1
@@ -75,7 +75,7 @@ spec:
               Tests not passing: {{ range $i, $s := . }}{{ if $i }}, {{ end }}{{ $s.Labels.namespace }}/{{ $s.Labels.test }} ({{ $s.Labels.verdict }}){{ end }}.{{ end }}
               Inspect with `kubectl get nodehealth {{ $labels.node }} -o yaml`.
 
-    - name: node-health-engine.check-runs
+    - name: 0xpulse.check-runs
       rules:
         # Error and TimedOut mean that a check could not be executed, as
         # opposed to Failed, which is the check finding a problem. Such runs
@@ -167,7 +167,7 @@ spec:
               --max-concurrent-per-node), lower maxConcurrentRuns of the tests that
               hog the queue, or give this test a higher priority.
 
-    - name: node-health-engine.engine
+    - name: 0xpulse.engine
       rules:
         # Without the metrics none of the rules above can fire: an engine that
         # is down, or is no longer scraped, is otherwise silent.
@@ -177,9 +177,9 @@ spec:
           labels:
             severity: critical
           annotations:
-            summary: "node-health-engine is not scraped by Prometheus"
+            summary: "0xPulse is not scraped by Prometheus"
             description: >-
-              The metrics of node-health-engine have been missing for more than
+              The metrics of 0xPulse have been missing for more than
               10 minutes. Either the engine is down and no node is being checked,
               or the scrape is broken (ServiceMonitor, metrics RBAC, network).
               Check the Deployment of the engine in the namespace it was

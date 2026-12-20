@@ -7,10 +7,10 @@ enabled; the rules are the ones of config/rbac/leader_election_role.yaml.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: {{ include "node-health-engine.fullname" . }}-leader-election-role
+  name: {{ include "0xpulse.fullname" . }}-leader-election-role
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "node-health-engine.labels" . | nindent 4 }}
+    {{- include "0xpulse.labels" . | nindent 4 }}
 rules:
 - apiGroups:
   - ""

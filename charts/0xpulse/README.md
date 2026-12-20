@@ -1,22 +1,22 @@
-# node-health-engine Helm Chart
+# 0xPulse Helm Chart
 
-Installs the `node-health-engine` Kubernetes operator, its four CRDs (`Plugin`, `NodeTest`, `CheckRun`, `NodeHealth`), RBAC, metrics service, and optional Prometheus `ServiceMonitor`, Prometheus alerting rules (`PrometheusRule`) and `taints` plugin RBAC.
+Installs the `0xPulse` Kubernetes operator, its four CRDs (`Plugin`, `NodeTest`, `CheckRun`, `NodeHealth`), RBAC, metrics service, and optional Prometheus `ServiceMonitor`, Prometheus alerting rules (`PrometheusRule`) and `taints` plugin RBAC.
 
 ## Install
 
 ```sh
-helm install node-health-engine ./charts/node-health-engine \
-  --namespace node-health-engine-system \
+helm install 0xpulse ./charts/0xpulse \
+  --namespace 0xpulse-system \
   --create-namespace
 ```
 
-The Pods of the release carry the labels `app.kubernetes.io/name=node-health-engine` and `app.kubernetes.io/instance=<release>`; the notes printed after an install select them by these labels.
+The Pods of the release carry the labels `app.kubernetes.io/name=0xpulse` and `app.kubernetes.io/instance=<release>`; the notes printed after an install select them by these labels.
 
 ## Key Values
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `image.repository` | `nodehealth-engine/manager` | Operator container image repository |
+| `image.repository` | `0xpulse/manager` | Operator container image repository |
 | `image.tag` | `dev` | Operator image tag |
 | `replicaCount` | `1` | Controller manager replicas |
 | `leaderElection.enabled` | `true` | Enable leader election |
@@ -45,8 +45,8 @@ The Pods of the release carry the labels `app.kubernetes.io/name=node-health-eng
 With `metrics.prometheusRule.enabled=true` the chart installs the alerting rules of the engine as a `PrometheusRule`: a node that is `Unhealthy` or `Degraded`, a high share of runs ending in `Error` or `TimedOut`, a queue backlog, slow runs, and metrics that stopped arriving. Prometheus loads only the rules that carry the labels of its `ruleSelector`, and scrapes only the ServiceMonitors of its `serviceMonitorSelector`, so set both:
 
 ```sh
-helm upgrade --install node-health-engine ./charts/node-health-engine \
-  --namespace node-health-engine-system --create-namespace \
+helm upgrade --install 0xpulse ./charts/0xpulse \
+  --namespace 0xpulse-system --create-namespace \
   --set metrics.serviceMonitor.enabled=true \
   --set metrics.prometheusRule.enabled=true \
   --set-json 'metrics.serviceMonitor.labels={"release":"kube-prometheus-stack"}' \
@@ -58,7 +58,7 @@ The rules are the ones of `config/prometheus/alerts.yaml` (the kustomize deploym
 ## Uninstall
 
 ```sh
-helm uninstall node-health-engine --namespace node-health-engine-system
+helm uninstall 0xpulse --namespace 0xpulse-system
 ```
 
 Note: Helm does not delete CRDs automatically on uninstall. Any `nodehealth.io/*` labels or taints placed on nodes while tests are failing are automatically removed if you delete the `NodeTest`s (or set `spec.suspend: true` after recovery) before uninstalling the operator.

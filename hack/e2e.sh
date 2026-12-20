@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# End-to-end test runner for node-health-engine against a kind cluster that
+# End-to-end test runner for 0xPulse against a kind cluster that
 # already exists (`make kind-up` creates it).
 #
 # The kubeconfig of the user is neither trusted nor changed here. After the
@@ -22,8 +22,8 @@
 # this script runs (make install, make deploy, kubectl, the integration suite)
 # reaches that cluster and nothing else, whatever the current context is.
 #
-#   IMG=nodehealth-engine/manager:dev \
-#   PLUGIN_TAINTS_IMG=nodehealth-engine/plugin-taints:dev \
+#   IMG=0xpulse/manager:dev \
+#   PLUGIN_TAINTS_IMG=0xpulse/plugin-taints:dev \
 #   KIND_CLUSTER=nhe \
 #   ./hack/e2e.sh
 set -euo pipefail
@@ -31,20 +31,20 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-IMG="${IMG:-nodehealth-engine/manager:dev}"
-PLUGIN_TAINTS_IMG="${PLUGIN_TAINTS_IMG:-nodehealth-engine/plugin-taints:dev}"
-PLUGIN_PARAMS_IMG="${PLUGIN_PARAMS_IMG:-nodehealth-engine/plugin-params:dev}"
+IMG="${IMG:-0xpulse/manager:dev}"
+PLUGIN_TAINTS_IMG="${PLUGIN_TAINTS_IMG:-0xpulse/plugin-taints:dev}"
+PLUGIN_PARAMS_IMG="${PLUGIN_PARAMS_IMG:-0xpulse/plugin-params:dev}"
 BUSYBOX_IMG="${BUSYBOX_IMG:-busybox:1.36}"
 KIND_CLUSTER="${KIND_CLUSTER:-nhe}"
 INTEGRATION_NAMESPACE="${INTEGRATION_NAMESPACE:-nhe-it}"
-SYSTEM_NAMESPACE="${SYSTEM_NAMESPACE:-node-health-engine-system}"
+SYSTEM_NAMESPACE="${SYSTEM_NAMESPACE:-0xpulse-system}"
 SKIP_BUILD="${SKIP_BUILD:-false}"
 
 dump_diagnostics() {
   echo ""
   echo "==================== E2E FAILURE DIAGNOSTICS ===================="
   echo "--- Controller manager logs (last 80 lines) ---"
-  kubectl -n "$SYSTEM_NAMESPACE" logs deploy/node-health-engine-controller-manager --tail=80 2>&1 || true
+  kubectl -n "$SYSTEM_NAMESPACE" logs deploy/0xpulse-controller-manager --tail=80 2>&1 || true
   echo "--- Pods in $INTEGRATION_NAMESPACE ---"
   kubectl -n "$INTEGRATION_NAMESPACE" get pods -o wide 2>&1 || true
   echo "--- NodeTests in $INTEGRATION_NAMESPACE ---"
@@ -120,9 +120,9 @@ echo "==> Installing CRDs and deploying controller manager"
 make install
 make deploy IMG="$IMG"
 # Re-trigger a rollout so mutable tags like :dev pick up the freshly loaded image.
-kubectl -n "$SYSTEM_NAMESPACE" rollout restart deploy/node-health-engine-controller-manager >/dev/null
+kubectl -n "$SYSTEM_NAMESPACE" rollout restart deploy/0xpulse-controller-manager >/dev/null
 
-kubectl -n "$SYSTEM_NAMESPACE" patch deploy/node-health-engine-controller-manager --type=json -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--zap-devel"}]'
+kubectl -n "$SYSTEM_NAMESPACE" patch deploy/0xpulse-controller-manager --type=json -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--zap-devel"}]'
 
 # helm lint cannot tell a Kubernetes field from a typo: the rendered chart is
 # validated by the API server, with strict field validation. HELM_CHART_DIR
@@ -131,14 +131,14 @@ kubectl -n "$SYSTEM_NAMESPACE" patch deploy/node-health-engine-controller-manage
 HELM_CHART_DIR=""
 if command -v helm >/dev/null 2>&1; then
   echo "==> Validating the rendered Helm chart against the API server"
-  helm template node-health-engine charts/node-health-engine | kubectl apply --dry-run=server -f - >/dev/null
-  HELM_CHART_DIR="$ROOT_DIR/charts/node-health-engine"
+  helm template 0xpulse charts/0xpulse | kubectl apply --dry-run=server -f - >/dev/null
+  HELM_CHART_DIR="$ROOT_DIR/charts/0xpulse"
 else
   echo "==> helm not found: the rendered chart is neither validated nor installed by the suite"
 fi
 
 echo "==> Waiting for controller manager rollout in $SYSTEM_NAMESPACE"
-kubectl -n "$SYSTEM_NAMESPACE" rollout status deploy/node-health-engine-controller-manager --timeout=120s
+kubectl -n "$SYSTEM_NAMESPACE" rollout status deploy/0xpulse-controller-manager --timeout=120s
 
 # The examples and the samples are the YAML a user copies: a field the API
 # server does not know must fail this script, with the file named, not the

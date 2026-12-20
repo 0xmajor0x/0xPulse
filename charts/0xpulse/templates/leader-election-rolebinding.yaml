@@ -2,16 +2,16 @@
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: {{ include "node-health-engine.fullname" . }}-leader-election-rolebinding
+  name: {{ include "0xpulse.fullname" . }}-leader-election-rolebinding
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "node-health-engine.labels" . | nindent 4 }}
+    {{- include "0xpulse.labels" . | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: {{ include "node-health-engine.fullname" . }}-leader-election-role
+  name: {{ include "0xpulse.fullname" . }}-leader-election-role
 subjects:
 - kind: ServiceAccount
-  name: {{ include "node-health-engine.serviceAccountName" . }}
+  name: {{ include "0xpulse.serviceAccountName" . }}
   namespace: {{ .Release.Namespace }}
 {{- end }}

@@ -158,7 +158,7 @@ func BuildPod(run *v1alpha1.CheckRun, test *v1alpha1.NodeTest, plugin *v1alpha1.
 			Name:      PodName(run.UID, run.Namespace, run.Name),
 			Namespace: run.Namespace,
 			Labels: map[string]string{
-				"app.kubernetes.io/managed-by": "node-health-engine",
+				"app.kubernetes.io/managed-by": "0xpulse",
 				v1alpha1.LabelManaged:          "true",
 				v1alpha1.LabelTrigger:          string(TriggerOf(run)),
 			},
