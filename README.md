@@ -1015,7 +1015,7 @@ pprof (`/debug/pprof/`) works on every replica, not only on the leader, and has 
 
 ## Writing your own plugin
 
-The full description of the contract is in [docs/plugin-contract.md](docs/plugin-contract.md). In short: the engine starts a Pod with the plugin image on the node, passes the input through the environment variable `NHE_INPUT` (plus `NHE_NODE`, `NHE_RUN`, `NHE_TEST`, `NHE_PLUGIN`, `NHE_TRIGGER`), reads the container output and takes the **last** stdout line that is a JSON object with `status: Pass` or `Fail`. Exit code `0` - the result is accepted (even if it is `Fail`); any other - `Error`. Write everything that is not the result to stderr.
+The full description of the contract is in [docs/plugin-contract.md](docs/plugin-contract.md). In short: the engine starts a Pod with the plugin image on the node, passes the input through the environment variable `NHE_INPUT` (plus `NHE_NODE`, `NHE_RUN`, `NHE_TEST`, `NHE_PLUGIN`, `NHE_TRIGGER`), reads the container output and takes the **last** stdout line that is a JSON object with `status: Pass` or `Fail`. Exit code `0` - the result is accepted (even if it is `Fail`); any other - `Error`. Write everything that is not the result to stderr. A step-by-step walkthrough that takes a Go plugin from zero to its first CheckRun - the check function, the unit test, the Dockerfile, the manifests, local and in-cluster runs - is in [docs/writing-a-go-plugin.md](docs/writing-a-go-plugin.md).
 
 ### In Go with pkg/sdk
 
