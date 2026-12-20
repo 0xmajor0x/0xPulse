@@ -1169,32 +1169,35 @@ Before you change anything, read [CONTRIBUTING.md](CONTRIBUTING.md): how a defec
 
 ### Environment
 
-- Go 1.26+ (`go.mod`: `go 1.26.0`); CI installs Go from `go.mod`.
-- **golangci-lint v2.16.0** - the version for the Go 1.27 toolchain. It is pinned in the `Makefile` (`GOLANGCI_LINT_VERSION ?= v2.16.0`) and in `.custom-gcl.yml`; on the first run `make lint` downloads it to `bin/` and rebuilds it as a custom build with the `logcheck` plugin (`sigs.k8s.io/logtools/logcheck/gclplugin`), which checks logging calls against the Kubernetes logging conventions. The set of linters is `.golangci.yml`.
-- Docker, kind, kubectl - for e2e.
+- Go 1.26+ (`go.mod`: `go 1.26.0`, toolchain `go1.27.5`); CI installs Go from `go.mod`.
+- **golangci-lint v2.16.0** - the version is pinned in the `Makefile` (`GOLANGCI_LINT_VERSION ?= v2.16.0`) and in `.custom-gcl.yml`; on the first run `make lint` downloads it to `bin/` and rebuilds it as a custom build with the `logcheck` plugin, which checks logging calls against the Kubernetes logging conventions. The set of linters is `.golangci.yml`.
+- Docker, kind and kubectl - for e2e. `helm` is optional: without it the rendered chart is not validated by the e2e script and the Helm scenario of the suite skips itself.
 
 ### Commands
 
 | Command | What it does |
 |---|---|
+| `make help` | The list of all targets. |
 | `make build` | `manifests generate fmt vet`, then `bin/manager` (`CGO_ENABLED=0`). |
-| `make build-plugins` | `bin/plugin-taints`. |
-| `make test` | `manifests generate fmt vet`, then `go test ./... -coverprofile cover.out` - unit tests. |
+| `make build-plugins` | `fmt vet`, then the plugin binaries `bin/plugin-taints` and `bin/plugin-params`. |
+| `make test` | `manifests generate fmt vet`, then the unit tests with a coverage profile (`cover.out`) - it rewrites the generated files, so on a shared tree run `go test ./...` directly. |
+| `make fmt`, `make vet` | `go fmt` and `go vet` over the tree. |
 | `make lint`, `make lint-fix`, `make lint-config` | golangci-lint: check, fix, check the configuration. |
-| `make e2e` | `kind-up kind-load test-integration`: cluster, images, deploy, integration tests. |
-| `make test-integration` | Only `hack/e2e.sh` against a ready kind cluster. |
-| `make kind-up`, `make kind-down`, `make kind-load` | Create / delete the kind cluster `nhe`, build the images and load them into it. |
+| `make e2e` | `kind-up kind-load test-integration`: cluster (created when missing), images, deploy, integration tests. |
+| `make test-integration` | `hack/e2e.sh` against the ready kind cluster named by `KIND_CLUSTER`; deploys the engine first. |
+| `make kind-up`, `make kind-down` | Create / delete the kind cluster of `hack/kind/cluster.yaml` (`KIND_NODE_IMAGE` picks the node image). |
+| `make kind-load` | Build the images, pull `busybox` when it is missing, load all of them into every node of the cluster. |
 | `make docker-build`, `make docker-push`, `make docker-build-plugins` | Manager and plugin images. |
 | `make deploy`, `make undeploy`, `make install`, `make uninstall` | Kustomize deploy and removal; CRDs only. |
 | `make build-installer` | One `dist/install.yaml` with the CRDs and the Deployment. |
 | `make run` | Run the manager from the host against the current kubeconfig. |
 | `make manifests`, `make generate` | CRDs and RBAC from the markers; DeepCopy. |
-| `make help` | The list of all targets. |
+| `make kustomize`, `make controller-gen`, `make golangci-lint` | Download the pinned tools into `bin/` when they are missing. |
 
 ### Tests
 
-- **Unit** - `make test`; no cluster needed. The core logic is covered in `internal/engine/*_test.go`, the controllers are tested through the controller-runtime fake client (`internal/controller/reconciler_test.go`, `reconciler_extra_test.go`).
-- **Integration** - `test/integration/`, behind the `integration` build tag; a cluster with the deployed engine and the loaded images `nodehealth-engine/plugin-taints:dev` and `busybox:1.36` is needed.
+- **Unit** - `go test -race -count=1 ./...` (what CI runs; `make test` wraps it with the generated files and a coverage profile). No cluster needed. The core logic is covered in `internal/engine/*_test.go`, the controllers are tested through the controller-runtime fake client (`internal/controller/reconciler_test.go`, `reconciler_extra_test.go`).
+- **Integration** - `test/integration/`, behind the `integration` build tag. Needs an existing kind cluster with the engine deployed and the images `nodehealth-engine/plugin-taints:dev`, `nodehealth-engine/plugin-params:dev` and `busybox:1.36` loaded into its nodes - `make e2e` does all of it, or `make kind-up kind-load` first and then `make test-integration`.
 
 ```sh
 make e2e                                    # everything at once
@@ -1202,29 +1205,31 @@ make kind-load deploy                       # or prepare the cluster separately,
 go test -tags=integration -v -count=1 -timeout=10m ./test/integration/...
 ```
 
-Integration test variables: `INTEGRATION_NAMESPACE` (`nhe-it`), `TAINTS_PLUGIN_IMAGE` (`nodehealth-engine/plugin-taints:dev`), `BUSYBOX_IMAGE` (`busybox:1.36`), `SYSTEM_NAMESPACE` (`node-health-engine-system`), `KUBECONFIG`. Scenarios: `TestDynamicTaintsPluginLifecycle`, `TestExpectationsThresholdsActionsAndRecovery`, `TestQueuePriorityAndConcurrencyLimits`, `TestFailureModesTimeoutBadImageExitCodeAndInvalidOutput`, `TestManualRunTriggerIdempotencyHistoryGCAndPluginHotSwap`, `TestCRDValidationAndImmutability`, `TestControllerRestartPreservesState`.
+`hack/e2e.sh` (what `make test-integration` runs) creates no cluster: `KIND_CLUSTER` (default `nhe`) must name one, and the kubeconfig of that cluster is exported into a private file for the duration of the run - the kubeconfig of the user is neither read nor changed. `SKIP_BUILD=true` skips the build and the image load; the CRDs and the manager are (re)deployed on every invocation.
 
-CI (`.github/workflows/`): `test.yml` - `go test -race -count=1 ./...`; `lint.yml` - building golangci-lint, `make lint-config`, `make lint` and `helm lint charts/node-health-engine`; `test-e2e.yml` - `make e2e` on kind.
+Integration test variables (read by `TestMain` in `test/integration/helpers_test.go`): `INTEGRATION_NAMESPACE` (`nhe-it`), `TAINTS_PLUGIN_IMAGE` (`nodehealth-engine/plugin-taints:dev`), `PARAMS_PLUGIN_IMAGE` (`nodehealth-engine/plugin-params:dev`), `BUSYBOX_IMAGE` (`busybox:1.36`), `SYSTEM_NAMESPACE` (`node-health-engine-system`), `KUBECONFIG`. `HELM_CHART_DIR` points at the Helm chart and switches the Helm scenario on (`hack/e2e.sh` sets it when `helm` is on the host). The load scenario is opt-in: `LOAD_TEST=true` enables it and `LOAD_TESTS` sets how many NodeTests it creates (300 by default); it loads the cluster on purpose, so `make e2e` never sets either variable.
+
+CI (`.github/workflows/`): `test.yml` - `go test -race -count=1 ./...`, then `govulncheck`; `lint.yml` - building golangci-lint, `make lint-config`, `make lint` and `helm lint charts/node-health-engine`; `test-e2e.yml` - one `Run on kind (<minor>)` job per minor of `hack/k8s-versions.txt` (see [Supported Kubernetes versions](#supported-kubernetes-versions)). Dependabot opens dependency pull requests weekly, one ecosystem for the Go module and one for the actions (`.github/dependabot.yml`).
 
 ### Code generation
 
 After editing `api/v1alpha1/*_types.go` or the RBAC markers in the controllers - `make manifests generate`. Generated files are not edited by hand: `config/crd/bases/`, `config/rbac/role.yaml`, `zz_generated.deepcopy.go`, `PROJECT`. The CRD copies in `charts/node-health-engine/crds/` and the manager rules in `charts/node-health-engine/templates/clusterrole.yaml` are synced with `config/` by hand.
-
 ## Repository layout
 
 ```text
 api/v1alpha1/                 CRD types with kubebuilder markers (+ zz_generated.deepcopy.go)
-cmd/main.go                   manager: flags, field indexes, controller registration, pprof
-docs/                         architecture, plugin contract, runbook for SRE
-internal/engine/              core without API calls: names, cron, queue budget, result parsing, Pod
-internal/controller/          four controllers and field indexes
-pkg/sdk/                      Go SDK for plugins
-plugins/taints/               built-in taints plugin and its manifests
-examples/                     ready-made examples: manual runs, priorities, schedules, actions, shell plugin
+cmd/main.go                   manager: flags, field indexes, controller registration, probes
+docs/                         architecture, plugin contract, writing-a-go-plugin, runbook for SRE
+internal/engine/              core without API calls: names, cron, queue budget, result parsing, Pod builder
+internal/controller/          the four reconcilers and the field indexes
+pkg/sdk/                      Go SDK for plugin authors
+plugins/taints/               the built-in taints plugin and its Dockerfile
+examples/                     commented walkthroughs: manual runs, priorities, schedules, actions, shell plugin
 config/                       Kustomize: crd/, rbac/, manager/, default/, prometheus/, network-policy/, samples/
 charts/node-health-engine/    Helm chart: crds/, templates/, files/, values.yaml
-test/integration/             integration tests (build tag `integration`)
-hack/                         e2e.sh, kind-load.sh, kind/cluster.yaml
+test/integration/             integration suite (build tag `integration`)
+test/plugins/params/          params plugin (`package main`): reports every param with the Go type it was read as
+hack/                         e2e.sh, kind-load.sh, k8s-versions.sh, kind/cluster.yaml
 ```
 
 More about how the controllers, the queue and the scheduler are designed is in [docs/architecture.md](docs/architecture.md).
