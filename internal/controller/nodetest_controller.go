@@ -146,7 +146,7 @@ func (r *NodeTestReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 		status.NextScheduleTime = nil
 	} else {
 		if slot, due := dueSlot(sched, &test, &status, now); due {
-			if _, err := r.createRuns(ctx, &test, targets, runs.Items, slot, v1alpha1.TriggerSchedule, nil); err != nil {
+			if _, err := r.createRuns(ctx, &test, targets, runs.Items, slot, v1alpha1.TriggerSchedule, "", nil); err != nil {
 				return ctrl.Result{}, err
 			}
 			log.V(1).Info("Scheduled CheckRuns", "slot", slot.Format(time.RFC3339), "nodes", len(targets))
@@ -168,7 +168,7 @@ func (r *NodeTestReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 	// The trigger annotation fires a run on every target node; the nonce
 	// makes run names deterministic, so a retried reconcile adds nothing.
 	if nonce := test.Annotations[v1alpha1.AnnotationTrigger]; nonce != "" && nonce != status.LastTrigger {
-		created, err := r.createRuns(ctx, &test, targets, runs.Items, now, v1alpha1.TriggerByEvent, func(node string) string {
+		created, err := r.createRuns(ctx, &test, targets, runs.Items, now, v1alpha1.TriggerByEvent, nonce, func(node string) string {
 			return engine.TriggerRunName(test.Name, node, nonce)
 		})
 		if err != nil {
@@ -247,13 +247,22 @@ func clamp(d, min, max time.Duration) time.Duration {
 }
 
 // createRuns creates one CheckRun per target node for slot. nameFor overrides
-// the run name; nil means the name of a scheduled run. runs are the runs of
-// the test that already exist. The concurrency policy decides what happens
-// when a node still has an active run. The returned error is nil when every
-// run either exists or was created.
-func (r *NodeTestReconciler) createRuns(ctx context.Context, test *v1alpha1.NodeTest, targets []string, runs []v1alpha1.CheckRun, slot time.Time, trigger v1alpha1.Trigger, nameFor func(string) string) (int, error) {
+// the run name; nil means the name of a scheduled run. nonce is the trigger
+// annotation the runs were fired with: it is stamped on every trigger run, so
+// that the dispatcher can hold the name of a run created by hand against it
+// (#31) even when the annotation on the NodeTest has moved on. runs are the
+// runs of the test that already exist. The concurrency policy decides what
+// happens when a node still has an active run. The returned error is nil when
+// every run either exists or was created.
+func (r *NodeTestReconciler) createRuns(ctx context.Context, test *v1alpha1.NodeTest, targets []string, runs []v1alpha1.CheckRun, slot time.Time, trigger v1alpha1.Trigger, nonce string, nameFor func(string) string) (int, error) {
 	if nameFor == nil {
 		nameFor = func(node string) string { return engine.RunName(test.Name, node, slot) }
+	}
+	// The nonce the run was made from. The annotation on the NodeTest holds
+	// only the latest trigger; a run that waits in the queue outlives it.
+	var annotations map[string]string
+	if nonce != "" {
+		annotations = map[string]string{v1alpha1.AnnotationTrigger: nonce}
 	}
 	active := map[string][]*v1alpha1.CheckRun{}
 	for i := range runs {
@@ -295,6 +304,7 @@ func (r *NodeTestReconciler) createRuns(ctx context.Context, test *v1alpha1.Node
 					v1alpha1.LabelTest:    labelValue(test.Name),
 					v1alpha1.LabelNode:    labelValue(node),
 				},
+				Annotations: annotations,
 			},
 			Spec: v1alpha1.CheckRunSpec{Test: test.Name, Node: node, Trigger: trigger},
 		}

@@ -2547,26 +2547,64 @@ func manualRunOf(name, test, node string) *v1alpha1.CheckRun {
 	return run
 }
 
+// engineScheduledRun is the CheckRun the engine schedules for a cron slot of
+// the test t: the name of the slot, the slot itself and the trigger.
+func engineScheduledRun(node string, slot time.Time) *v1alpha1.CheckRun {
+	return &v1alpha1.CheckRun{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      engine.RunName("t", node, slot),
+			Namespace: "ns",
+			UID:       types.UID("uid-sched-" + node),
+		},
+		Spec: v1alpha1.CheckRunSpec{
+			Test: "t", Node: node, Trigger: v1alpha1.TriggerSchedule, ScheduledTime: &metav1.Time{Time: slot},
+		},
+	}
+}
+
+// engineTriggerRun is the CheckRun the engine fires through the trigger
+// annotation of the test t: the name of the nonce and the nonce itself, which
+// the engine stamps on every trigger run it makes.
+func engineTriggerRun(node, nonce string) *v1alpha1.CheckRun {
+	return &v1alpha1.CheckRun{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        engine.TriggerRunName("t", node, nonce),
+			Namespace:   "ns",
+			UID:         types.UID("uid-trg-" + node),
+			Annotations: map[string]string{v1alpha1.AnnotationTrigger: nonce},
+		},
+		Spec: v1alpha1.CheckRunSpec{Test: "t", Node: node, Trigger: v1alpha1.TriggerByEvent},
+	}
+}
+
 // With --manual-runs-targets-only a run created by hand only starts on a node
-// its NodeTest targets. Anything else ends as Error/NodeNotTargeted when it
-// is dispatched, before a Pod exists, with the Warning every final run gets.
-// The node is judged by engine.Targets, so excludeNodes, the control plane
-// and nodeSelector are all honored. Without the flag nothing changes.
+// its NodeTest targets, and a run that claims the trigger of the engine is
+// refused unless it is shaped like one the engine makes: the name, the slot
+// and the nonce included. A manual run outside the targets ends as
+// Error/NodeNotTargeted when it is dispatched, a forged one as
+// Error/NotEngineMade, both before a Pod exists, with the Warning every final
+// run gets. The node is judged by engine.Targets, so excludeNodes, the
+// control plane and nodeSelector are all honored. Without the flag nothing
+// changes.
 //
-// Runs the engine scheduled itself are not looked at. They were made from
-// the target list, so one of them can be on an excluded node only because the
-// node was excluded after the run was created, and the engine runs it as
-// before.
+// Runs the engine made itself are not checked against the targets. They were
+// made from the target list, so one of them can be on an excluded node only
+// because the node was excluded after the run was created, and the engine
+// runs it as before - the identity check they do face, name, slot and nonce,
+// they pass by construction.
 func TestCheckRunRefusesManualRunsOutsideTheTargetsOfTheirNodeTest(t *testing.T) {
 	ctx := context.Background()
 	worker := node("w1", map[string]string{"role": "worker"})
+	slot := time.Unix(1797695207, 0)
 	for _, tc := range []struct {
 		name        string
 		targetsOnly bool
 		trigger     v1alpha1.Trigger
 		nodeName    string
 		test        func(*v1alpha1.NodeTest)
+		run         func() *v1alpha1.CheckRun
 		wantRefused bool
+		wantReason  string
 		wantMessage string
 	}{
 		{
@@ -2601,14 +2639,51 @@ func TestCheckRunRefusesManualRunsOutsideTheTargetsOfTheirNodeTest(t *testing.T)
 			wantMessage: `Node "gone" is not a target of NodeTest "t" (the engine does not know the node), so the manual run was refused`,
 		},
 		{
-			name: "a scheduled run on an excluded node", targetsOnly: true, trigger: v1alpha1.TriggerSchedule,
+			// The engine does not hold its own scheduled run against the
+			// targets, also when the node was excluded after the run was
+			// made: the run carries the name and the slot of the slot.
+			name: "a scheduled run on an excluded node", targetsOnly: true,
 			nodeName: "w1",
 			test:     func(test *v1alpha1.NodeTest) { test.Spec.ExcludeNodes = []string{"w1"} },
+			run:      func() *v1alpha1.CheckRun { return engineScheduledRun("w1", slot) },
 		},
 		{
-			name: "a run of the trigger annotation on an excluded node", targetsOnly: true, trigger: v1alpha1.TriggerByEvent,
+			// The same for the run of a trigger: the name and the nonce of a
+			// trigger the engine fired.
+			name: "a run of the trigger annotation on an excluded node", targetsOnly: true,
 			nodeName: "w1",
 			test:     func(test *v1alpha1.NodeTest) { test.Spec.ExcludeNodes = []string{"w1"} },
+			run:      func() *v1alpha1.CheckRun { return engineTriggerRun("w1", "nonce-1") },
+		},
+		{
+			name: "a run that claims the schedule without its slot", targetsOnly: true, trigger: v1alpha1.TriggerSchedule,
+			nodeName:    "w1",
+			wantRefused: true,
+			wantReason:  engine.ReasonNotEngineMade,
+			wantMessage: `CheckRun claims trigger "Schedule", but the engine would have named it ""`,
+		},
+		{
+			name: "a run that claims the schedule with a name of its own", targetsOnly: true,
+			nodeName:    "w1",
+			wantRefused: true,
+			wantReason:  engine.ReasonNotEngineMade,
+			wantMessage: fmt.Sprintf(`CheckRun claims trigger %q, but the engine would have named it %q`,
+				v1alpha1.TriggerSchedule, engine.RunName("t", "w1", slot)),
+			run: func() *v1alpha1.CheckRun {
+				probe := manualRun("probe", "w1", v1alpha1.TriggerSchedule)
+				probe.Spec.ScheduledTime = &metav1.Time{Time: slot}
+				return probe
+			},
+		},
+		{
+			// The nonce lives on the run the engine stamps it on; a run that
+			// claims the trigger without it is not one the engine made.
+			name: "a run that claims a trigger without the nonce", targetsOnly: true, trigger: v1alpha1.TriggerByEvent,
+			nodeName:    "w1",
+			wantRefused: true,
+			wantReason:  engine.ReasonNotEngineMade,
+			wantMessage: fmt.Sprintf(`CheckRun claims trigger %q, but the engine would have named it %q`,
+				v1alpha1.TriggerByEvent, engine.TriggerRunName("t", "w1", "")),
 		},
 		{
 			// Today's behaviour, which stays the default.
@@ -2624,13 +2699,20 @@ func TestCheckRunRefusesManualRunsOutsideTheTargetsOfTheirNodeTest(t *testing.T)
 			test := newTest("ns", "t", tc.test)
 			test.UID = "test-uid"
 			run := manualRun("probe", tc.nodeName, tc.trigger)
+			if tc.run != nil {
+				run = tc.run()
+			}
 			c := newClient(t, controlPlane(), worker.DeepCopy(), echoPlugin("ns"), test, run)
 			r := newRunReconciler(c, passLine, func(r *CheckRunReconciler) { r.ManualTargetsOnly = tc.targetsOnly })
 			key := client.ObjectKeyFromObject(run)
+			wantReason := tc.wantReason
+			if wantReason == "" {
+				wantReason = engine.ReasonNodeNotTargeted
+			}
 
 			// A refused run is not among the admitted ones, so its reconcile
 			// asks to be looked at again; a dispatched one starts its Pod at once.
-			expectReconcile(t, ctx, r, req("ns", "probe"), ctrl.Result{RequeueAfter: watchInterval}, nil)
+			expectReconcile(t, ctx, r, req("ns", run.Name), ctrl.Result{RequeueAfter: watchInterval}, nil)
 
 			if !tc.wantRefused {
 				requirePhase(t, ctx, c, key, v1alpha1.CheckRunRunning, "")
@@ -2641,7 +2723,7 @@ func TestCheckRunRefusesManualRunsOutsideTheTargetsOfTheirNodeTest(t *testing.T)
 				requireEvents(t, r.Recorder)
 				return
 			}
-			got := requirePhase(t, ctx, c, key, v1alpha1.CheckRunError, engine.ReasonNodeNotTargeted)
+			got := requirePhase(t, ctx, c, key, v1alpha1.CheckRunError, wantReason)
 			if got.Status.Message != tc.wantMessage {
 				t.Errorf("message = %q, want %q", got.Status.Message, tc.wantMessage)
 			}
@@ -2653,7 +2735,7 @@ func TestCheckRunRefusesManualRunsOutsideTheTargetsOfTheirNodeTest(t *testing.T)
 			if !metav1.IsControlledBy(got, test) {
 				t.Errorf("owner references = %+v, want the NodeTest", got.OwnerReferences)
 			}
-			requireEvents(t, r.Recorder, "Warning "+engine.ReasonNodeNotTargeted+" "+tc.wantMessage)
+			requireEvents(t, r.Recorder, "Warning "+wantReason+" "+tc.wantMessage)
 			requirePods(t, ctx, c, "ns", 0)
 		})
 	}
@@ -2833,6 +2915,28 @@ func TestCheckRunCountsARunRefusedAtDispatch(t *testing.T) {
 				"phase": string(v1alpha1.CheckRunError), "reason": engine.ReasonInvalidParams,
 			},
 		},
+		{
+			// With --manual-runs-targets-only a run that claims the trigger of
+			// the engine is refused as well, unless it is shaped like one the
+			// engine makes (#31). This one carries a slot, but the name of a
+			// run created by hand.
+			name:   "a run the engine would not have made",
+			mutate: withTargetsOnly,
+			objects: func() []client.Object {
+				return []client.Object{node("w1", nil), echoPlugin("ns"), newTest("ns", "t", nil)}
+			},
+			probe: func() *v1alpha1.CheckRun {
+				run := manualRun("probe", "w1", v1alpha1.TriggerSchedule)
+				run.Spec.ScheduledTime = &metav1.Time{Time: time.Now().Add(time.Hour)}
+				return run
+			},
+			next:       func() *v1alpha1.CheckRun { return manualRun("next", "w1", v1alpha1.TriggerManual) },
+			wantReason: engine.ReasonNotEngineMade,
+			series: map[string]string{
+				"namespace": "ns", "test": "t", "node": "w1", "trigger": string(v1alpha1.TriggerSchedule),
+				"phase": string(v1alpha1.CheckRunError), "reason": engine.ReasonNotEngineMade,
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			probe := tc.probe()
@@ -2876,6 +2980,77 @@ func TestCheckRunCountsARunRefusedAtDispatch(t *testing.T) {
 			requirePhase(t, ctx, underlying, client.ObjectKeyFromObject(next), v1alpha1.CheckRunRunning, "")
 		})
 	}
+}
+
+// Under --manual-runs-targets-only the identity check lets every run the
+// engine makes through, by name, slot and nonce, and refuses the ones that
+// claim its triggers without its shape: they get no Pod and take no capacity.
+func TestCheckRunTellsEngineRunsFromForgedOnes(t *testing.T) {
+	ctx := context.Background()
+	ticked := ctrl.Result{RequeueAfter: watchInterval}
+	slot := time.Unix(1797695207, 0)
+
+	t.Run("the scheduled run of a slot passes", func(t *testing.T) {
+		run := engineScheduledRun("w1", slot)
+		c := newClient(t, node("w1", nil), echoPlugin("ns"), newTest("ns", "t", nil), run)
+		r := newRunReconciler(c, passLine, withTargetsOnly)
+
+		expectReconcile(t, ctx, r, req("ns", run.Name), ticked, nil)
+		requirePhase(t, ctx, c, client.ObjectKeyFromObject(run), v1alpha1.CheckRunRunning, "")
+		requirePods(t, ctx, c, "ns", 1)
+		requireEvents(t, r.Recorder)
+	})
+
+	t.Run("the run of a trigger nonce passes", func(t *testing.T) {
+		run := engineTriggerRun("w1", "nonce-1")
+		c := newClient(t, node("w1", nil), echoPlugin("ns"), newTest("ns", "t", nil), run)
+		r := newRunReconciler(c, passLine, withTargetsOnly)
+
+		expectReconcile(t, ctx, r, req("ns", run.Name), ticked, nil)
+		requirePhase(t, ctx, c, client.ObjectKeyFromObject(run), v1alpha1.CheckRunRunning, "")
+		requirePods(t, ctx, c, "ns", 1)
+		requireEvents(t, r.Recorder)
+	})
+
+	t.Run("a forged scheduled run is refused and takes no capacity", func(t *testing.T) {
+		// The forged run is the older one of the pass, so it would have had
+		// the only slot; the run the engine made for the same slot takes it.
+		forged := manualRun("forged", "w1", v1alpha1.TriggerSchedule)
+		forged.Spec.ScheduledTime = &metav1.Time{Time: slot}
+		forged.CreationTimestamp = metav1.Time{Time: slot.Add(-time.Hour)}
+		engineRun := engineScheduledRun("w1", slot)
+		engineRun.CreationTimestamp = metav1.Time{Time: slot}
+		c := newClient(t, node("w1", nil), echoPlugin("ns"), newTest("ns", "t", nil), forged, engineRun)
+		r := newRunReconciler(c, passLine, func(r *CheckRunReconciler) {
+			withTargetsOnly(r)
+			r.MaxConcurrentRuns = 1
+		})
+
+		expectReconcile(t, ctx, r, req("ns", "forged"), ticked, nil)
+		refused := requirePhase(t, ctx, c, client.ObjectKeyFromObject(forged), v1alpha1.CheckRunError, engine.ReasonNotEngineMade)
+		if !strings.Contains(refused.Status.Message, engine.RunName("t", "w1", slot)) {
+			t.Errorf("message = %q, want it to name the run the engine would have made", refused.Status.Message)
+		}
+		// The engine run took the only slot while the forged one was refused;
+		// its own pass gives it the Pod the forged one never gets.
+		requirePhase(t, ctx, c, client.ObjectKeyFromObject(engineRun), v1alpha1.CheckRunRunning, "")
+		expectReconcile(t, ctx, r, req("ns", engineRun.Name), ticked, nil)
+		// The one Pod is the engine run's, not the forged one's.
+		requirePods(t, ctx, c, "ns", 1)
+		requireEvents(t, r.Recorder, "Warning "+engine.ReasonNotEngineMade)
+		requirePhase(t, ctx, c, client.ObjectKeyFromObject(engineRun), v1alpha1.CheckRunRunning, "")
+	})
+
+	t.Run("a forged trigger run is refused", func(t *testing.T) {
+		forged := manualRun("forged", "w1", v1alpha1.TriggerByEvent)
+		c := newClient(t, node("w1", nil), echoPlugin("ns"), newTest("ns", "t", nil), forged)
+		r := newRunReconciler(c, passLine, withTargetsOnly)
+
+		expectReconcile(t, ctx, r, req("ns", "forged"), ticked, nil)
+		requirePhase(t, ctx, c, client.ObjectKeyFromObject(forged), v1alpha1.CheckRunError, engine.ReasonNotEngineMade)
+		requirePods(t, ctx, c, "ns", 0)
+		requireEvents(t, r.Recorder, "Warning "+engine.ReasonNotEngineMade)
+	})
 }
 
 // A refusal that follows the owner patch can be written twice: the patch

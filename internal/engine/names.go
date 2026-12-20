@@ -54,6 +54,27 @@ func TriggerRunName(test, node, nonce string) string {
 	return buildName(test, node, "trg-"+shortHash(nonce))
 }
 
+// NameOfEngineRun returns the name the engine gives the CheckRun of a spec,
+// and reports whether the spec is shaped like a run the engine makes. A run
+// created by hand never is (the engine names none of them), and a scheduled
+// run without the cron slot it belongs to is not: the engine always knows
+// the slot it named. A trigger run is named by the nonce the engine stamps
+// on it under AnnotationTrigger; with no nonce on the run the name is
+// derived from the empty nonce, which the engine never hands out, so such a
+// run does not match either. The empty name pairs with ok == false.
+func NameOfEngineRun(spec v1alpha1.CheckRunSpec, annotations map[string]string) (string, bool) {
+	switch spec.Trigger {
+	case v1alpha1.TriggerSchedule:
+		if spec.ScheduledTime == nil {
+			return "", false
+		}
+		return RunName(spec.Test, spec.Node, spec.ScheduledTime.Time), true
+	case v1alpha1.TriggerByEvent:
+		return TriggerRunName(spec.Test, spec.Node, annotations[v1alpha1.AnnotationTrigger]), true
+	}
+	return "", false
+}
+
 func buildName(parts ...string) string {
 	clean := make([]string, len(parts))
 	lossy := false

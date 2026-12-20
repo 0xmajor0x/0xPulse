@@ -66,8 +66,13 @@ var errNotYet = errors.New("not yet")
 //     Error/NodeNotTargeted, with the Warning on the CheckRun and without a
 //     plugin Pod;
 //   - a manual CheckRun on a node that is still a target runs as before;
-//   - a run the engine scheduled itself is not touched by the check, also
-//     when its node stops being a target while the run waits in the queue.
+//   - a hand-made run that claims spec.trigger Schedule or Trigger is refused
+//     as Error/NotEngineMade, with the Warning and without a plugin Pod,
+//     unless it carries the name (and slot or nonce) the engine gives its own
+//     runs;
+//   - the runs the engine fired itself - the scheduled run of a slot and the
+//     run of a trigger nonce - carry that shape and run as before, also when
+//     their node stops being a target while the run waits in the queue.
 //
 // The manager is changed the way the restart scenario changes it: the Pod
 // template of its Deployment is replaced. Its args are restored at the end
@@ -248,7 +253,9 @@ func TestManualRunTargetsOnly(t *testing.T) {
 	}
 
 	// The run the engine scheduled for the node before it was excluded is
-	// not refused by the check: it was made from the target list.
+	// not refused by the check: it was made from the target list, and it
+	// carries the name and the slot the engine gave it, so it passes the
+	// identity check as well.
 	scheduled := waitForRunFinal(t, waiting, defaultWaitTimeout)
 	if scheduled.Spec.Trigger != nodehealthv1alpha1.TriggerSchedule {
 		t.Fatalf("run %s of the first slot has trigger %q, want %q",
@@ -258,6 +265,66 @@ func TestManualRunTargetsOnly(t *testing.T) {
 		t.Fatalf("the scheduled run %s on %s, excluded while the run was queued: %s/%s (message %q), want Succeeded: "+
 			"the check leaves alone the runs the engine scheduled itself",
 			waiting, excluded, scheduled.Status.Phase, scheduled.Status.Reason, scheduled.Status.Message)
+	}
+
+	// A hand-made run that claims the schedule of the engine is refused: it
+	// carries a slot, but a name the engine would never have given the slot.
+	// Against a manager without the identity check the run is dispatched and
+	// succeeds - this and the refusal below are the assertions that fail
+	// there.
+	forgedScheduledName := test + "-forged-scheduled"
+	forgedSlot := metav1.NewTime(time.Now().Add(time.Hour).Truncate(time.Second))
+	createCheckRun(t, &nodehealthv1alpha1.CheckRun{
+		ObjectMeta: metav1.ObjectMeta{Name: forgedScheduledName},
+		Spec: nodehealthv1alpha1.CheckRunSpec{
+			Test: test, Node: excluded, Trigger: nodehealthv1alpha1.TriggerSchedule,
+			ScheduledTime: &forgedSlot,
+		},
+	})
+	forgedScheduled := waitForRunFinal(t, forgedScheduledName, defaultWaitTimeout)
+	if got := forgedScheduled.Status; got.Phase != nodehealthv1alpha1.CheckRunError ||
+		got.Reason != engine.ReasonNotEngineMade {
+		t.Fatalf("the run that claims the schedule of the engine with a name of its own: %s/%s (message %q), want Error/%s",
+			got.Phase, got.Reason, got.Message, engine.ReasonNotEngineMade)
+	}
+	if forgedScheduled.Status.StartedTime != nil {
+		t.Errorf("the forged scheduled run was dispatched: startedTime %s", forgedScheduled.Status.StartedTime)
+	}
+	requireNoPluginPod(t, forgedScheduled)
+	requireRunEvent(t, forgedScheduled, engine.ReasonNotEngineMade)
+
+	// The same for a run that claims a trigger without carrying the nonce and
+	// the name of one.
+	forgedTriggerName := test + "-forged-trigger"
+	createCheckRun(t, &nodehealthv1alpha1.CheckRun{
+		ObjectMeta: metav1.ObjectMeta{Name: forgedTriggerName},
+		Spec:       nodehealthv1alpha1.CheckRunSpec{Test: test, Node: excluded, Trigger: nodehealthv1alpha1.TriggerByEvent},
+	})
+	forgedTrigger := waitForRunFinal(t, forgedTriggerName, defaultWaitTimeout)
+	if got := forgedTrigger.Status; got.Phase != nodehealthv1alpha1.CheckRunError ||
+		got.Reason != engine.ReasonNotEngineMade {
+		t.Fatalf("the run that claims a trigger of the engine without its nonce: %s/%s (message %q), want Error/%s",
+			got.Phase, got.Reason, got.Message, engine.ReasonNotEngineMade)
+	}
+	requireNoPluginPod(t, forgedTrigger)
+	requireRunEvent(t, forgedTrigger, engine.ReasonNotEngineMade)
+
+	// The run the engine fires itself through a fresh nonce passes the
+	// identity check: it carries the nonce and the name the engine gives it.
+	// This is the assertion that keeps the check from refusing the runs of
+	// the engine.
+	nonce := fmt.Sprintf("scenario-%d", time.Now().UnixNano())
+	triggeredName := engine.TriggerRunName(test, stillTarget, nonce)
+	triggerTest(t, test, nonce)
+	triggered := waitForRunFinal(t, triggeredName, defaultWaitTimeout)
+	if triggered.Status.Phase != nodehealthv1alpha1.CheckRunSucceeded {
+		t.Fatalf("the run the engine fired itself for the nonce %q: %s/%s (message %q), want Succeeded: "+
+			"the identity check must not refuse the runs of the engine",
+			nonce, triggered.Status.Phase, triggered.Status.Reason, triggered.Status.Message)
+	}
+	if triggered.Annotations[nodehealthv1alpha1.AnnotationTrigger] != nonce {
+		t.Errorf("the triggered run carries the annotation %q, want the nonce %q",
+			triggered.Annotations[nodehealthv1alpha1.AnnotationTrigger], nonce)
 	}
 
 	// The manager gets its args back, without the flag. This is the last

@@ -159,8 +159,6 @@ func (r *CheckRunReconciler) dispatch(ctx context.Context) (map[types.Namespaced
 	r.dispatchMu.Lock()
 	defer r.dispatchMu.Unlock()
 
-	log := logf.FromContext(ctx)
-
 	var pending, running v1alpha1.CheckRunList
 	if err := r.List(ctx, &pending, client.MatchingFields{CheckRunPhaseIndex: string(v1alpha1.CheckRunPending)}); err != nil {
 		return nil, err
@@ -224,10 +222,47 @@ func (r *CheckRunReconciler) dispatch(ctx context.Context) (map[types.Namespaced
 		budget.Add(run, limit)
 	}
 
-	candidates := make([]engine.Candidate, 0, len(pending.Items))
 	admitted := map[types.NamespacedName]*v1alpha1.CheckRun{}
-	for i := range pending.Items {
-		run := &pending.Items[i]
+	candidates, err := r.candidatesOf(ctx, pending.Items, inFlight, tests, plugins)
+	if err != nil {
+		return nil, err
+	}
+	engine.SortPending(candidates)
+
+	for _, candidate := range candidates {
+		run := candidate.Run
+		if !budget.Fits(run, candidate.MaxConcurrent) {
+			continue
+		}
+		test := tests[types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.Test}]
+		plugin := plugins[types.NamespacedName{Namespace: run.Namespace, Name: test.Spec.Plugin}]
+		if err := r.start(ctx, run, test, plugin); err != nil {
+			logWriteFailure(ctx, err, "Could not dispatch CheckRun", run.Name)
+			continue
+		}
+		budget.Reserve(run, candidate.MaxConcurrent)
+		key := client.ObjectKeyFromObject(run)
+		if r.admittedInFlight == nil {
+			r.admittedInFlight = map[types.NamespacedName]struct{}{}
+		}
+		r.admittedInFlight[key] = struct{}{}
+		admitted[key] = run
+	}
+	return admitted, nil
+}
+
+// candidatesOf decides about every Pending run of a dispatch pass. A run that
+// can never be dispatched is refused here — its NodeTest is gone, its node is
+// not a target of the test, its shape is not one the engine makes, its Plugin
+// is gone or its params can never reach a plugin — and the others are adopted
+// and returned as candidates for the capacity check. tests and plugins are
+// the caches of the pass: the lookups fill them, and the admission loop of
+// dispatch reads the same entries back.
+func (r *CheckRunReconciler) candidatesOf(ctx context.Context, pending []v1alpha1.CheckRun, inFlight map[types.NamespacedName]*v1alpha1.CheckRun, tests map[types.NamespacedName]*v1alpha1.NodeTest, plugins map[types.NamespacedName]*v1alpha1.Plugin) ([]engine.Candidate, error) {
+	log := logf.FromContext(ctx)
+	candidates := make([]engine.Candidate, 0, len(pending))
+	for i := range pending {
+		run := &pending[i]
 		if !engine.IsActive(run) {
 			continue
 		}
@@ -253,6 +288,9 @@ func (r *CheckRunReconciler) dispatch(ctx context.Context) (map[types.Namespaced
 		if held {
 			continue
 		}
+		if r.refuseNotEngineMade(ctx, run, test) {
+			continue
+		}
 		plugin, err := r.lookupPlugin(ctx, run.Namespace, test.Spec.Plugin, plugins)
 		if err != nil {
 			return nil, err
@@ -265,28 +303,7 @@ func (r *CheckRunReconciler) dispatch(ctx context.Context) (map[types.Namespaced
 		settings := engine.SettingsOf(test)
 		candidates = append(candidates, engine.Candidate{Run: run, Priority: settings.Priority, MaxConcurrent: settings.MaxConcurrent})
 	}
-	engine.SortPending(candidates)
-
-	for _, candidate := range candidates {
-		run := candidate.Run
-		if !budget.Fits(run, candidate.MaxConcurrent) {
-			continue
-		}
-		test := tests[types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.Test}]
-		plugin := plugins[types.NamespacedName{Namespace: run.Namespace, Name: test.Spec.Plugin}]
-		if err := r.start(ctx, run, test, plugin); err != nil {
-			logWriteFailure(ctx, err, "Could not dispatch CheckRun", run.Name)
-			continue
-		}
-		budget.Reserve(run, candidate.MaxConcurrent)
-		key := client.ObjectKeyFromObject(run)
-		if r.admittedInFlight == nil {
-			r.admittedInFlight = map[types.NamespacedName]struct{}{}
-		}
-		r.admittedInFlight[key] = struct{}{}
-		admitted[key] = run
-	}
-	return admitted, nil
+	return candidates, nil
 }
 
 // lookupPlugin returns the Plugin of a test, or nil when it does not exist.
@@ -447,6 +464,27 @@ func (r *CheckRunReconciler) refuseUndispatchable(ctx context.Context, run *v1al
 		return true
 	}
 	return false
+}
+
+// refuseNotEngineMade ends a run that claims a trigger the engine uses but is
+// not shaped like a run the engine makes: a scheduled run without the slot it
+// was named from, or any run whose name is not what the engine would have
+// computed from its spec and, for a trigger run, from the nonce it stamps on
+// the runs it makes (#31). It only runs when --manual-runs-targets-only is
+// on; manual runs are the business of refuseUntargeted. A run that carries no
+// trigger at all is refused the same way: the API server defaults the field
+// to Manual, so a Pending run without one was not made by the engine either.
+func (r *CheckRunReconciler) refuseNotEngineMade(ctx context.Context, run *v1alpha1.CheckRun, test *v1alpha1.NodeTest) bool {
+	if !r.ManualTargetsOnly || run.Spec.Trigger == v1alpha1.TriggerManual {
+		return false
+	}
+	name, ok := engine.NameOfEngineRun(run.Spec, run.Annotations)
+	if ok && name == run.Name {
+		return false
+	}
+	r.refuse(ctx, run, test, engine.ReasonNotEngineMade,
+		fmt.Sprintf("CheckRun claims trigger %q, but the engine would have named it %q", run.Spec.Trigger, name))
+	return true
 }
 
 // logWriteFailure reports an error of a status write made during a dispatch
