@@ -209,7 +209,7 @@ Useful values (`helm install ... --set key=value`):
 | `queue.maxConcurrentPerNode` | `2` | `--max-concurrent-per-node` |
 | `queue.podStartTimeout` | `30s` | `--pod-start-timeout` (Go duration: `30s`, `2m`) |
 | `queue.keepFailedPods` | `false` | `--keep-failed-pods` |
-| `queue.manualRunsTargetsOnly` | `false` | `--manual-runs-targets-only`: end a manual `CheckRun` on a node its `NodeTest` does not target as `Error`/`NodeNotTargeted` ([Manual runs](#manual-runs)) |
+| `queue.manualRunsTargetsOnly` | `false` | `--manual-runs-targets-only`: end a manual `CheckRun` on a node its `NodeTest` does not target as `Error`/`NodeNotTargeted`, and refuse a run that claims `Schedule` or `Trigger` without the shape the engine gives its own runs as `Error`/`NotEngineMade` ([Manual runs](#manual-runs)) |
 | `concurrency.nodetest`, `concurrency.checkrun`, `concurrency.nodehealth` | `4`, `8`, `4` | `--nodetest-concurrency`, `--checkrun-concurrency`, `--nodehealth-concurrency` |
 | `metrics.enabled`, `metrics.secure`, `metrics.port` | `true`, `true`, `8443` | Metrics endpoint: HTTPS with authn/authz or plain HTTP |
 | `metrics.serviceMonitor.enabled` | `false` | `ServiceMonitor` for Prometheus Operator (needs the `monitoring.coreos.com` CRD) |
@@ -805,7 +805,7 @@ The manager logs JSON at `Info` with stack traces from `Error` (the production s
 | `--max-concurrent-per-node` | `2` | Limit on `Running` runs per node. `0` - no limit. |
 | `--pod-start-timeout` | `30s` | How long the plugin Pod may be starting; longer - `Error`/`PodStuck`. |
 | `--keep-failed-pods` | `false` | Do not delete the Pods of unsuccessful runs (for debugging); they are deleted together with the `CheckRun`. |
-| `--manual-runs-targets-only` | `false` | End a manual `CheckRun` on a node its `NodeTest` does not target as `Error`/`NodeNotTargeted` instead of running the plugin there ([Manual runs](#manual-runs)). |
+| `--manual-runs-targets-only` | `false` | End a manual `CheckRun` on a node its `NodeTest` does not target as `Error`/`NodeNotTargeted` instead of running the plugin there, and refuse a run that claims `Schedule` or `Trigger` without the shape the engine gives its own runs as `Error`/`NotEngineMade` ([Manual runs](#manual-runs)). |
 | `--nodetest-concurrency` | `4` | How many `NodeTest`s are processed in parallel. |
 | `--checkrun-concurrency` | `8` | How many `CheckRun`s are processed in parallel. |
 | `--nodehealth-concurrency` | `4` | How many `NodeHealth`s are processed in parallel. |

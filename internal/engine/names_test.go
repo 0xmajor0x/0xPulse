@@ -143,14 +143,12 @@ func TestNameOfEngineRun(t *testing.T) {
 			wantOK:   true,
 		},
 		{
-			// The engine stamps the nonce on every trigger run it makes; a
-			// run without it is named from the empty nonce, which the engine
-			// never hands out, so it does not match a run of a real trigger.
+			// The engine fires only on a non-empty annotation and stamps the
+			// nonce on every trigger run it makes: a trigger run without one
+			// is not shaped like a run of the engine.
 			name:        "a trigger run without the nonce on it",
 			spec:        v1alpha1.CheckRunSpec{Test: "t", Node: "w1", Trigger: v1alpha1.TriggerByEvent},
 			annotations: nil,
-			wantName:    TriggerRunName("t", "w1", ""),
-			wantOK:      true,
 		},
 		{
 			name:        "empty test and node are named like the engine names them",

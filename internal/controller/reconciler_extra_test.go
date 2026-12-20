@@ -2660,7 +2660,7 @@ func TestCheckRunRefusesManualRunsOutsideTheTargetsOfTheirNodeTest(t *testing.T)
 			nodeName:    "w1",
 			wantRefused: true,
 			wantReason:  engine.ReasonNotEngineMade,
-			wantMessage: `CheckRun claims trigger "Schedule", but the engine would have named it ""`,
+			wantMessage: fmt.Sprintf(`CheckRun claims trigger %q, but the engine names a scheduled run from its slot`, v1alpha1.TriggerSchedule),
 		},
 		{
 			name: "a run that claims the schedule with a name of its own", targetsOnly: true,
@@ -2682,8 +2682,7 @@ func TestCheckRunRefusesManualRunsOutsideTheTargetsOfTheirNodeTest(t *testing.T)
 			nodeName:    "w1",
 			wantRefused: true,
 			wantReason:  engine.ReasonNotEngineMade,
-			wantMessage: fmt.Sprintf(`CheckRun claims trigger %q, but the engine would have named it %q`,
-				v1alpha1.TriggerByEvent, engine.TriggerRunName("t", "w1", "")),
+			wantMessage: fmt.Sprintf(`CheckRun claims trigger %q, but the engine stamps the nonce of the trigger on every run it makes`, v1alpha1.TriggerByEvent),
 		},
 		{
 			// Today's behaviour, which stays the default.
