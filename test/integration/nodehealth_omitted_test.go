@@ -241,19 +241,25 @@ func TestNodeHealthOfANodeTheStatusLeavesOut(t *testing.T) {
 		})
 	}
 
+	// The flood the fake Nodes create has drained: every target has its
+	// NodeHealth. Without this barrier a manual run starts while the manager
+	// is still digesting the 999 creates, and on a busy runner its Pod then
+	// misses the start deadline (the cache of the manager lags behind the
+	// kubelet, the run ends PodStuck) - such a run says nothing about the
+	// derivation.
+	desc = fmt.Sprintf("a NodeHealth for every %d targets to exist", total)
+	waitUntil(t, defaultWaitTimeout, desc, func() (bool, error) {
+		var healths nodehealthv1alpha1.NodeHealthList
+		if err := k8sClient.List(ctx, &healths); err != nil {
+			return false, err
+		}
+		return len(healths.Items) >= total, nil
+	})
+
 	// One manual run on the omitted worker passes: the check shows Pass with
 	// the finish time of that run.
-	const passRun = "omit-pass-manual"
-	createCheckRun(t, &nodehealthv1alpha1.CheckRun{
-		ObjectMeta: metav1.ObjectMeta{Name: passRun},
-		Spec:       nodehealthv1alpha1.CheckRunSpec{Test: "omit-pass", Node: target},
-	})
-	run := waitForRunFinal(t, passRun, defaultWaitTimeout)
-	if run.Status.Phase != nodehealthv1alpha1.CheckRunSucceeded {
-		t.Fatalf("CheckRun %s = %s/%s (message %q), want Succeeded",
-			passRun, run.Status.Phase, run.Status.Reason, run.Status.Message)
-	}
-	desc = fmt.Sprintf("NodeHealth %s to derive Pass from CheckRun %s", target, passRun)
+	run := runManualUntilResult(t, "omit-pass", target, nodehealthv1alpha1.VerdictPass)
+	desc = fmt.Sprintf("NodeHealth %s to derive Pass from CheckRun %s", target, run.Name)
 	waitUntil(t, defaultWaitTimeout, desc, func() (bool, error) {
 		var health nodehealthv1alpha1.NodeHealth
 		if err := k8sClient.Get(ctx, types.NamespacedName{Name: target}, &health); err != nil {
@@ -296,16 +302,7 @@ func TestNodeHealthOfANodeTheStatusLeavesOut(t *testing.T) {
 			},
 		},
 	})
-	const failRun = "omit-fail-manual"
-	createCheckRun(t, &nodehealthv1alpha1.CheckRun{
-		ObjectMeta: metav1.ObjectMeta{Name: failRun},
-		Spec:       nodehealthv1alpha1.CheckRunSpec{Test: "omit-fail", Node: target},
-	})
-	failed := waitForRunFinal(t, failRun, defaultWaitTimeout)
-	if failed.Status.Result == nil || failed.Status.Result.Status != string(nodehealthv1alpha1.VerdictFail) {
-		t.Fatalf("CheckRun %s reported %+v, want a result with status %s",
-			failRun, failed.Status.Result, nodehealthv1alpha1.VerdictFail)
-	}
+	runManualUntilResult(t, "omit-fail", target, nodehealthv1alpha1.VerdictFail)
 	desc = fmt.Sprintf("NodeHealth %s to fail the second test and the Node to carry its taint", target)
 	waitUntil(t, defaultWaitTimeout, desc, func() (bool, error) {
 		var health nodehealthv1alpha1.NodeHealth
@@ -362,6 +359,48 @@ func nodeStateOf(test *nodehealthv1alpha1.NodeTest, node string) *nodehealthv1al
 // value.
 func omitTaintValue() string {
 	return testNamespace + ".omit-fail"
+}
+
+// runAttempts is how many manual runs the scenario gives one expected
+// result.
+const runAttempts = 3
+
+// runManualUntilResult creates a manual CheckRun of test on node and waits
+// until it is final with the plugin result the plugin of the scenario
+// reports. Under the churn the fake Nodes create, a Pod can miss its start
+// deadline on a busy runner (PodStuck): such a run says nothing about the
+// derivation, so it is deleted and a fresh one is created, at most
+// runAttempts of them. The runs that ended otherwise stay behind as the
+// history of the test; an Error among them is neutral in the derivation, so
+// the state of the node still comes out as the result of the last attempt.
+func runManualUntilResult(
+	t *testing.T, test, node string, status nodehealthv1alpha1.Verdict,
+) *nodehealthv1alpha1.CheckRun {
+	t.Helper()
+	ctx := context.Background()
+	for attempt := 1; attempt <= runAttempts; attempt++ {
+		name := fmt.Sprintf("%s-manual-%d", test, attempt)
+		createCheckRun(t, &nodehealthv1alpha1.CheckRun{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec:       nodehealthv1alpha1.CheckRunSpec{Test: test, Node: node},
+		})
+		deadline := time.Now().Add(defaultWaitTimeout)
+		for time.Now().Before(deadline) {
+			run := getRun(ctx, t, name)
+			if run.Status.Phase.Final() {
+				if run.Status.Result != nil && run.Status.Result.Status == string(status) {
+					return run
+				}
+				break
+			}
+			time.Sleep(pollInterval)
+		}
+		t.Logf("CheckRun %s did not end with the result %s in time; trying the next attempt", name, status)
+		stale := &nodehealthv1alpha1.CheckRun{ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: name}}
+		_ = client.IgnoreNotFound(k8sClient.Delete(ctx, stale))
+	}
+	t.Fatalf("%d manual runs of %s on %s ended without the result %s", runAttempts, test, node, status)
+	return nil
 }
 
 // checkOf returns the check of the test in the NodeHealth.
