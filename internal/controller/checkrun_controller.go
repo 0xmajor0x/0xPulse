@@ -151,6 +151,16 @@ func (r *CheckRunReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 		if err := r.cleanupFinalPod(ctx, &run); err != nil {
 			return ctrl.Result{}, err
 		}
+		// The two lists of refreshActive come from the informer cache, which
+		// lags behind the status write that made the run final (T8): a
+		// refresh taken in the reconcile that wrote the status reads the
+		// past, and the gauge would keep counting this run as active. Repeat
+		// until the cache stopped listing the run; that is the moment the
+		// picture is right. A list that failed published nothing and reports
+		// the run as gone, which ends the loop here.
+		if r.refreshActive(ctx, req.NamespacedName) {
+			return ctrl.Result{RequeueAfter: watchInterval}, nil
+		}
 		return ctrl.Result{}, nil
 	}
 
@@ -837,21 +847,37 @@ func (r *CheckRunReconciler) finish(ctx context.Context, run *v1alpha1.CheckRun,
 		return err
 	}
 	r.record(run)
-	r.refreshActive(ctx)
 	return nil
 }
 
-// refreshActive updates the active CheckRuns gauge without acquiring the
-// dispatch budget.
-func (r *CheckRunReconciler) refreshActive(ctx context.Context) {
+// refreshActive republishes the active-runs gauge from the phase index and
+// reports whether the run with the given key is still listed as pending or
+// running. It is called from the final branch of reconcile: the lists come
+// from the informer cache, which lags behind the status write that made the
+// run final (T8), so the caller repeats until the run dropped out of both
+// lists. A list that fails publishes nothing and reports false, which ends
+// the loop; the next dispatcher pass or the next finished run publishes
+// again.
+func (r *CheckRunReconciler) refreshActive(ctx context.Context, key types.NamespacedName) bool {
 	var pending, running v1alpha1.CheckRunList
 	if err := r.List(ctx, &pending, client.MatchingFields{CheckRunPhaseIndex: string(v1alpha1.CheckRunPending)}); err != nil {
-		return
+		return false
 	}
 	if err := r.List(ctx, &running, client.MatchingFields{CheckRunPhaseIndex: string(v1alpha1.CheckRunRunning)}); err != nil {
-		return
+		return false
 	}
 	engine.SetActive(len(pending.Items), len(running.Items))
+	for i := range pending.Items {
+		if client.ObjectKeyFromObject(&pending.Items[i]) == key {
+			return true
+		}
+	}
+	for i := range running.Items {
+		if client.ObjectKeyFromObject(&running.Items[i]) == key {
+			return true
+		}
+	}
+	return false
 }
 
 // record exports the outcome of a finalised run to Prometheus and Events.
