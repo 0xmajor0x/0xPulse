@@ -26,11 +26,12 @@ import (
 const leaseHandoverMarginPolls = 1
 
 // LongestLeasePoll is the longest a candidate waits between two attempts on
-// the leader lease: the retry period stretched by up to a factor of jitter.
-// Only the attempts of a candidate are stretched this way (client-go waits
-// with wait.JitterUntilWithContext in tools/leaderelection); the renewals of
-// a holder are not (wait.UntilWithContext), so the holder renews every
-// retry period flat.
+// the leader lease: the retry period plus up to jitter times the retry
+// period more (client-go's JitterFactor, 1.2: up to 4.4 s for the 2 s retry
+// period). Only the attempts of a candidate are stretched this way (client-go
+// waits with wait.JitterUntilWithContext in tools/leaderelection); the
+// renewals of a holder are not (wait.UntilWithContext), so the holder renews
+// every retry period flat.
 func LongestLeasePoll(retryPeriod time.Duration, jitter float64) time.Duration {
 	return time.Duration(float64(retryPeriod) * (1 + jitter))
 }
