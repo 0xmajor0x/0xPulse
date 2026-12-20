@@ -22,6 +22,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strconv"
 	"testing"
 	"time"
 
@@ -49,6 +50,7 @@ const (
 	defaultSystemNamespace = "node-health-engine-system"
 	pollInterval           = 500 * time.Millisecond
 	defaultWaitTimeout     = 90 * time.Second
+	defaultLoadTestCount   = 300
 )
 
 // managerDeploymentName is the name of the Deployment of the engine in the
@@ -66,6 +68,11 @@ var (
 	// helmChartDir is the directory of the Helm chart, set by hack/e2e.sh when
 	// helm is on the host. The Helm scenario runs only when it is set.
 	helmChartDir string
+	// loadTestEnabled and loadTestCount are read by the dispatcher load
+	// scenario (load_test.go); without LOAD_TEST the scenario logs one line
+	// and returns, because it loads the cluster on purpose.
+	loadTestEnabled bool
+	loadTestCount   = defaultLoadTestCount
 )
 
 func envOr(key, fallback string) string {
@@ -83,6 +90,13 @@ func TestMain(m *testing.M) {
 	systemNamespace = envOr("SYSTEM_NAMESPACE", defaultSystemNamespace)
 	clusterRoleName = testNamespace + "-plugin-taints"
 	helmChartDir = envOr("HELM_CHART_DIR", "")
+	// The dispatcher load scenario is opt-in: LOAD_TEST=1 (or true) enables
+	// it, LOAD_TESTS sets the number of NodeTests it creates. `make e2e`
+	// never sets either variable.
+	loadTestEnabled, _ = strconv.ParseBool(envOr("LOAD_TEST", "false"))
+	if n, err := strconv.Atoi(envOr("LOAD_TESTS", "")); err == nil && n > 0 {
+		loadTestCount = n
+	}
 
 	scheme := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
