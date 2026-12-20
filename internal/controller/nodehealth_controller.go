@@ -186,7 +186,7 @@ func (r *NodeHealthReconciler) reconcile(ctx context.Context, req ctrl.Request) 
 	}
 	if r.Recorder != nil {
 		for _, msg := range plan.Invalid {
-			r.Recorder.Eventf(health, corev1.EventTypeWarning, "InvalidAction", "%s", msg)
+			r.Recorder.Eventf(health, corev1.EventTypeWarning, "InvalidAction", "%s", truncateUTF8(msg, 1000))
 		}
 	}
 	engine.SetNodeHealth(node.Name, status.Health)
