@@ -39,6 +39,7 @@ import (
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -428,16 +429,6 @@ func newNodeTestReconciler(c client.Client) *NodeTestReconciler {
 // newNodeHealthReconciler is a NodeHealthReconciler on c.
 func newNodeHealthReconciler(c client.Client) *NodeHealthReconciler {
 	return &NodeHealthReconciler{Client: c, Scheme: testScheme(), Recorder: record.NewFakeRecorder(256)}
-}
-
-// setStates replaces the node states recorded on a NodeTest.
-func setStates(t *testing.T, ctx context.Context, c client.Client, key client.ObjectKey, states ...v1alpha1.NodeState) {
-	t.Helper()
-	test := fetch(t, ctx, c, key, &v1alpha1.NodeTest{})
-	test.Status.Nodes = states
-	if err := c.Status().Update(ctx, test); err != nil {
-		t.Fatalf("updating the status of NodeTest %s: %v", key.Name, err)
-	}
 }
 
 // setSuspend changes spec.suspend of a NodeTest.
@@ -3430,21 +3421,47 @@ func TestCheckRunFailsWhenItsTestOrPluginIsDeletedWhileRunning(t *testing.T) {
 
 // ---- NodeHealthReconciler ----
 
-// failingOn is the state of a node that fails a test.
-func failingOn(node string) v1alpha1.NodeState {
-	return v1alpha1.NodeState{Name: node, Verdict: v1alpha1.VerdictFail, Failing: true, Summary: "disk full"}
+// runOf returns a CheckRun of test on node named name whose status carries
+// phase; mutate adjusts the run (its result, its reason) before it is
+// stored. With FinishedTime set and a final phase the run is history the
+// NodeHealth derives from.
+func runOf(namespace, test, node, name string, at time.Time, phase v1alpha1.CheckRunPhase, mutate func(*v1alpha1.CheckRun)) *v1alpha1.CheckRun {
+	run := &v1alpha1.CheckRun{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		Spec:       v1alpha1.CheckRunSpec{Test: test, Node: node},
+		Status: v1alpha1.CheckRunStatus{
+			Phase:        phase,
+			FinishedTime: &metav1.Time{Time: at},
+		},
+	}
+	if mutate != nil {
+		mutate(run)
+	}
+	return run
 }
 
-// passingOn is the state of a node that passed a test at.
-func passingOn(node string, at time.Time) v1alpha1.NodeState {
-	return v1alpha1.NodeState{Name: node, Verdict: v1alpha1.VerdictPass, LastRunTime: &metav1.Time{Time: at}}
+// passedRun is a finished run whose plugin reported Pass.
+func passedRun(namespace, test, node, name string, at time.Time) *v1alpha1.CheckRun {
+	return runOf(namespace, test, node, name, at, v1alpha1.CheckRunSucceeded, func(run *v1alpha1.CheckRun) {
+		run.Status.Result = &v1alpha1.PluginResult{Status: string(v1alpha1.VerdictPass), Summary: "ok"}
+	})
 }
 
-// targeting is a NodeTest whose status records the given node states.
-func targeting(namespace, name string, mutate func(*v1alpha1.NodeTest), states ...v1alpha1.NodeState) *v1alpha1.NodeTest {
-	test := newTest(namespace, name, mutate)
-	test.Status.Nodes = states
-	return test
+// failedRun is a finished run whose plugin reported Fail. The default
+// thresholds (failureThreshold 1) put the node in failing right away.
+func failedRun(namespace, test, node, name string, at time.Time) *v1alpha1.CheckRun {
+	return runOf(namespace, test, node, name, at, v1alpha1.CheckRunFailed, func(run *v1alpha1.CheckRun) {
+		run.Status.Result = &v1alpha1.PluginResult{Status: string(v1alpha1.VerdictFail), Summary: "disk full"}
+	})
+}
+
+// addRecoveryRun adds the passing run that ends a failure: it is created
+// through c as the engine would leave it behind.
+func addRecoveryRun(t *testing.T, ctx context.Context, c client.Client, test *v1alpha1.NodeTest, node, name string, at time.Time) {
+	t.Helper()
+	if err := c.Create(ctx, passedRun(test.Namespace, test.Name, node, name, at)); err != nil {
+		t.Fatalf("creating the passing run of %s/%s: %v", test.Namespace, test.Name, err)
+	}
 }
 
 // requireHealth fails unless the NodeHealth of the node has the health with
@@ -3484,6 +3501,7 @@ func checks(health *v1alpha1.NodeHealth) []string {
 
 func TestNodeHealthTaintFollowsTheFailure(t *testing.T) {
 	ctx := context.Background()
+	at := time.Now().Add(-time.Minute).Truncate(time.Second)
 	n := node("n1", map[string]string{"team": "infra", "nodehealth.io/stale": "old"})
 	n.Spec.Taints = []corev1.Taint{
 		{Key: "dedicated", Value: "gpu", Effect: corev1.TaintEffectNoSchedule},
@@ -3492,11 +3510,11 @@ func TestNodeHealthTaintFollowsTheFailure(t *testing.T) {
 	}
 	// The actions set no value and no effect: the defaults are the name of
 	// the test and NoSchedule.
-	test := targeting("ns", "t", func(test *v1alpha1.NodeTest) {
+	test := newTest("ns", "t", func(test *v1alpha1.NodeTest) {
 		test.Spec.Actions.Taint = &v1alpha1.TaintAction{Key: "nodehealth.io/unhealthy"}
 		test.Spec.Actions.Label = &v1alpha1.LabelAction{Key: "nodehealth.io/state"}
-	}, failingOn("n1"))
-	c, w := trackWrites(newClient(t, n, test))
+	})
+	c, w := trackWrites(newClient(t, n, test, failedRun("ns", "t", "n1", "t.n1.r1", at)))
 	r := newNodeHealthReconciler(c)
 	key := req("", "n1")
 	nodeKey := client.ObjectKey{Name: "n1"}
@@ -3540,8 +3558,9 @@ func TestNodeHealthTaintFollowsTheFailure(t *testing.T) {
 		t.Errorf("kubelet = %+v, want the two taints the node carries now", health.Status.Kubelet)
 	}
 
-	// The node recovers: the taint and the label of the engine go, the rest stays.
-	setStates(t, ctx, c, client.ObjectKey{Namespace: "ns", Name: "t"}, passingOn("n1", time.Now()))
+	// The node recovers: the passing run ends the failure, the taint and the
+	// label of the engine go, the rest stays.
+	addRecoveryRun(t, ctx, c, test, "n1", "t.n1.r2", at.Add(time.Second))
 	expectReconcile(t, ctx, r, key, ctrl.Result{}, nil)
 	requireTaints(t, ctx, c, "n1", foreign)
 	if labels := fetch(t, ctx, c, nodeKey, &corev1.Node{}).Labels; !maps.Equal(labels, map[string]string{"team": "infra"}) {
@@ -3556,6 +3575,7 @@ func TestNodeHealthTaintFollowsTheFailure(t *testing.T) {
 
 func TestNodeHealthCollapsesTaintsDeclaredBySeveralTests(t *testing.T) {
 	ctx := context.Background()
+	at := time.Now().Add(-time.Minute).Truncate(time.Second)
 	taint := func(key string, mutate func(*v1alpha1.TaintAction)) *v1alpha1.TaintAction {
 		action := &v1alpha1.TaintAction{Key: key}
 		if mutate != nil {
@@ -3569,24 +3589,29 @@ func TestNodeHealthCollapsesTaintsDeclaredBySeveralTests(t *testing.T) {
 	// a and b share a key and an effect with a value of their own, c uses
 	// the same key with another effect, and d and e, in two namespaces,
 	// share a key, an effect and a value.
-	a := targeting("ns", "a", func(test *v1alpha1.NodeTest) {
+	ta := newTest("ns", "a", func(test *v1alpha1.NodeTest) {
 		withTaint(test, taint("nodehealth.io/unhealthy", nil))
 		test.Spec.Actions.Label = &v1alpha1.LabelAction{Key: "nodehealth.io/down"}
-	}, failingOn("n1"))
-	b := targeting("ns", "b", func(test *v1alpha1.NodeTest) {
+	})
+	tb := newTest("ns", "b", func(test *v1alpha1.NodeTest) {
 		withTaint(test, taint("nodehealth.io/unhealthy", func(taint *v1alpha1.TaintAction) { taint.Value = "ns.b" }))
 		test.Spec.Actions.Label = &v1alpha1.LabelAction{Key: "nodehealth.io/down"}
-	}, failingOn("n1"))
-	c := targeting("ns", "c", func(test *v1alpha1.NodeTest) {
+	})
+	tc := newTest("ns", "c", func(test *v1alpha1.NodeTest) {
 		withTaint(test, taint("nodehealth.io/unhealthy", func(taint *v1alpha1.TaintAction) { taint.Effect = "NoExecute" }))
-	}, failingOn("n1"))
-	d := targeting("ns", "d", func(test *v1alpha1.NodeTest) {
+	})
+	td := newTest("ns", "d", func(test *v1alpha1.NodeTest) {
 		withTaint(test, taint("nodehealth.io/other", func(taint *v1alpha1.TaintAction) { taint.Value = "shared" }))
-	}, failingOn("n1"))
-	e := targeting("other", "e", func(test *v1alpha1.NodeTest) {
+	})
+	te := newTest("other", "e", func(test *v1alpha1.NodeTest) {
 		withTaint(test, taint("nodehealth.io/other", func(taint *v1alpha1.TaintAction) { taint.Value = "shared" }))
-	}, failingOn("n1"))
-	cl, w := trackWrites(newClient(t, node("n1", nil), a, b, c, d, e))
+	})
+	objects := make([]client.Object, 0, 11)
+	objects = append(objects, node("n1", nil), ta, tb, tc, td, te)
+	for _, test := range []*v1alpha1.NodeTest{ta, tb, tc, td, te} {
+		objects = append(objects, failedRun(test.Namespace, test.Name, "n1", test.Name+".n1.r1", at))
+	}
+	cl, w := trackWrites(newClient(t, objects...))
 	r := newNodeHealthReconciler(cl)
 	key := req("", "n1")
 	shared := corev1.Taint{Key: "nodehealth.io/other", Value: "shared", Effect: corev1.TaintEffectNoSchedule}
@@ -3615,15 +3640,15 @@ func TestNodeHealthCollapsesTaintsDeclaredBySeveralTests(t *testing.T) {
 
 	// a and b recover: the taint they own goes. c still fails, so the same
 	// key stays with the other effect, and d and e keep theirs.
-	for _, test := range []*v1alpha1.NodeTest{a, b} {
-		setStates(t, ctx, cl, client.ObjectKeyFromObject(test), passingOn("n1", time.Now()))
+	for _, test := range []*v1alpha1.NodeTest{ta, tb} {
+		addRecoveryRun(t, ctx, cl, test, "n1", test.Name+".n1.r2", at.Add(time.Second))
 	}
 	expectReconcile(t, ctx, r, key, ctrl.Result{}, nil)
 	requireTaints(t, ctx, cl, "n1", shared, evicting)
 
 	// The rest recovers: nothing of the engine is left on the node.
-	for _, test := range []*v1alpha1.NodeTest{c, d, e} {
-		setStates(t, ctx, cl, client.ObjectKeyFromObject(test), passingOn("n1", time.Now()))
+	for _, test := range []*v1alpha1.NodeTest{tc, td, te} {
+		addRecoveryRun(t, ctx, cl, test, "n1", test.Name+".n1.r2", at.Add(time.Second))
 	}
 	expectReconcile(t, ctx, r, key, ctrl.Result{}, nil)
 	requireTaints(t, ctx, cl, "n1")
@@ -3637,13 +3662,15 @@ func TestNodeHealthCollapsesTaintsDeclaredBySeveralTests(t *testing.T) {
 
 func TestNodeHealthAnnouncesHealthChanges(t *testing.T) {
 	ctx := context.Background()
-	at := time.Now().Add(-time.Minute)
-	a := targeting("ns", "a", nil, passingOn("n1", at))
-	b := targeting("ns", "b", nil, passingOn("n1", at))
-	c, w := trackWrites(newClient(t, node("n1", nil), a, b))
+	at := time.Now().Add(-time.Minute).Truncate(time.Second)
+	a := newTest("ns", "a", nil)
+	b := newTest("ns", "b", nil)
+	c, w := trackWrites(newClient(t, node("n1", nil), a, b,
+		passedRun("ns", "a", "n1", "a.n1.r1", at),
+		passedRun("ns", "b", "n1", "b.n1.r1", at),
+	))
 	r := newNodeHealthReconciler(c)
 	key := req("", "n1")
-	bKey := client.ObjectKey{Namespace: "ns", Name: "b"}
 
 	// Healthy from the start: the object is created and nothing is announced.
 	expectReconcile(t, ctx, r, key, ctrl.Result{}, nil)
@@ -3651,7 +3678,9 @@ func TestNodeHealthAnnouncesHealthChanges(t *testing.T) {
 	requireEvents(t, r.Recorder)
 
 	// b starts failing: the node is degraded, which is a warning.
-	setStates(t, ctx, c, bKey, failingOn("n1"))
+	if err := c.Create(ctx, failedRun("ns", "b", "n1", "b.n1.r2", at.Add(time.Second))); err != nil {
+		t.Fatalf("creating the failing run of b: %v", err)
+	}
 	expectReconcile(t, ctx, r, key, ctrl.Result{}, nil)
 	requireHealth(t, ctx, c, "n1", v1alpha1.HealthDegraded, engine.ReasonFailingTests)
 	requireEvents(t, r.Recorder, "Warning NodeDegraded FailingTests: 1 passing, 1 failing, 0 erroring of 2 tests")
@@ -3665,7 +3694,7 @@ func TestNodeHealthAnnouncesHealthChanges(t *testing.T) {
 	}
 
 	// b passes again: back to healthy, which is good news.
-	setStates(t, ctx, c, bKey, passingOn("n1", at))
+	addRecoveryRun(t, ctx, c, b, "n1", "b.n1.r3", at.Add(2*time.Second))
 	expectReconcile(t, ctx, r, key, ctrl.Result{}, nil)
 	requireHealth(t, ctx, c, "n1", v1alpha1.HealthHealthy, engine.ReasonAllPassing)
 	requireEvents(t, r.Recorder, "Normal NodeHealthy AllTestsPassing: all 2 evaluated tests passing")
@@ -3709,14 +3738,23 @@ func TestNodeHealthAnnounceReportsEveryChangeOfHealth(t *testing.T) {
 func TestNodeHealthAggregatesTheTestsOfANode(t *testing.T) {
 	ctx := context.Background()
 	at := time.Now().Add(-time.Minute).Truncate(time.Second)
-	z := targeting("ns-b", "z", nil,
-		v1alpha1.NodeState{Name: "n1", Verdict: v1alpha1.VerdictPass, LastRunTime: &metav1.Time{Time: at.Add(-time.Minute)}},
-		v1alpha1.NodeState{Name: "n2", Verdict: v1alpha1.VerdictPass})
-	y := targeting("ns-a", "y", nil, v1alpha1.NodeState{
-		Name: "n1", Verdict: v1alpha1.VerdictError, Reason: engine.ReasonPodLost, LastRunTime: &metav1.Time{Time: at},
+	z := newTest("ns-b", "z", nil)
+	// y targets the one node, x the other: targeting comes from the spec.
+	y := newTest("ns-a", "y", func(test *v1alpha1.NodeTest) {
+		test.Spec.NodeSelector = map[string]string{"pool": "one"}
 	})
-	x := targeting("ns-a", "x", nil, failingOn("n2"))
-	c := newClient(t, node("n1", nil), node("n2", nil), x, y, z)
+	x := newTest("ns-a", "x", func(test *v1alpha1.NodeTest) {
+		test.Spec.NodeSelector = map[string]string{"pool": "two"}
+	})
+	errored := runOf("ns-a", "y", "n1", "y.n1.r1", at, v1alpha1.CheckRunError, func(run *v1alpha1.CheckRun) {
+		run.Status.Reason = engine.ReasonPodLost
+	})
+	c := newClient(t, node("n1", map[string]string{"pool": "one"}), node("n2", map[string]string{"pool": "two"}), x, y, z,
+		passedRun("ns-b", "z", "n1", "z.n1.r1", at.Add(-time.Minute)),
+		passedRun("ns-b", "z", "n2", "z.n2.r1", at.Add(-time.Minute)),
+		errored,
+		failedRun("ns-a", "x", "n2", "x.n2.r1", at),
+	)
 	r := newNodeHealthReconciler(c)
 
 	expectReconcile(t, ctx, r, req("", "n1"), ctrl.Result{}, nil)
@@ -3750,7 +3788,8 @@ func TestNodeHealthAggregatesTheTestsOfANode(t *testing.T) {
 func TestNodeHealthReportsANodeWhoseKubeletIsNotReady(t *testing.T) {
 	ctx := context.Background()
 	// The test on the node passes: the kubelet is what is wrong.
-	c := newClient(t, node("n1", nil), targeting("ns", "t", nil, passingOn("n1", time.Now())))
+	c := newClient(t, node("n1", nil), newTest("ns", "t", nil),
+		passedRun("ns", "t", "n1", "t.n1.r1", time.Now().Add(-time.Minute)))
 	r := newNodeHealthReconciler(c)
 	key := req("", "n1")
 	setConditions := func(ready, pressure corev1.ConditionStatus) {
@@ -3825,9 +3864,13 @@ func TestNodeHealthDropsTheSeriesOfANodeThatIsGone(t *testing.T) {
 
 func TestNodeHealthReconcilerReturnsApiErrors(t *testing.T) {
 	ctx := context.Background()
-	failing := targeting("ns", "t", func(test *v1alpha1.NodeTest) {
+	at := time.Now().Add(-time.Minute).Truncate(time.Second)
+	failing := newTest("ns", "t", func(test *v1alpha1.NodeTest) {
 		test.Spec.Actions.Taint = &v1alpha1.TaintAction{Key: "nodehealth.io/unhealthy"}
-	}, failingOn("n1"))
+	})
+	cluster := func(objects ...client.Object) []client.Object {
+		return append([]client.Object{node("n1", nil), failing, failedRun("ns", "t", "n1", "t.n1.r1", at)}, objects...)
+	}
 	failsOn := func(kind any) interceptor.Funcs {
 		return interceptor.Funcs{
 			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
@@ -3840,7 +3883,7 @@ func TestNodeHealthReconcilerReturnsApiErrors(t *testing.T) {
 	}
 
 	t.Run("listing the NodeTests fails", func(t *testing.T) {
-		c := intercepting(newClient(t, node("n1", nil), failing), interceptor.Funcs{
+		c := intercepting(newClient(t, cluster()...), interceptor.Funcs{
 			List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
 				return errAPIDown
 			},
@@ -3850,7 +3893,7 @@ func TestNodeHealthReconcilerReturnsApiErrors(t *testing.T) {
 	})
 
 	t.Run("reading the node fails", func(t *testing.T) {
-		c := intercepting(newClient(t, node("n1", nil), failing), failsOn(&corev1.Node{}))
+		c := intercepting(newClient(t, cluster()...), failsOn(&corev1.Node{}))
 		r := newNodeHealthReconciler(c)
 		// A node that cannot be read is not a node that is gone: its
 		// health is not dropped.
@@ -3860,7 +3903,7 @@ func TestNodeHealthReconcilerReturnsApiErrors(t *testing.T) {
 	})
 
 	t.Run("patching the node fails", func(t *testing.T) {
-		c := intercepting(newClient(t, node("n1", nil), failing), interceptor.Funcs{
+		c := intercepting(newClient(t, cluster()...), interceptor.Funcs{
 			Patch: func(context.Context, client.WithWatch, client.Object, client.Patch, ...client.PatchOption) error {
 				return errAPIDown
 			},
@@ -3876,14 +3919,14 @@ func TestNodeHealthReconcilerReturnsApiErrors(t *testing.T) {
 
 	t.Run("reading the NodeHealth fails", func(t *testing.T) {
 		existing := &v1alpha1.NodeHealth{ObjectMeta: metav1.ObjectMeta{Name: "n1"}, Status: v1alpha1.NodeHealthStatus{Health: v1alpha1.HealthHealthy}}
-		c := intercepting(newClient(t, node("n1", nil), failing, existing), failsOn(&v1alpha1.NodeHealth{}))
+		c := intercepting(newClient(t, cluster(existing)...), failsOn(&v1alpha1.NodeHealth{}))
 		r := newNodeHealthReconciler(c)
 		expectReconcile(t, ctx, r, req("", "n1"), ctrl.Result{}, errAPIDown)
 	})
 
 	t.Run("updating the status fails", func(t *testing.T) {
 		existing := &v1alpha1.NodeHealth{ObjectMeta: metav1.ObjectMeta{Name: "n1"}, Status: v1alpha1.NodeHealthStatus{Health: v1alpha1.HealthHealthy}}
-		c := intercepting(newClient(t, node("n1", nil), failing, existing), interceptor.Funcs{
+		c := intercepting(newClient(t, cluster(existing)...), interceptor.Funcs{
 			SubResourceUpdate: func(context.Context, client.Client, string, client.Object, ...client.SubResourceUpdateOption) error {
 				return errAPIDown
 			},
@@ -3894,7 +3937,7 @@ func TestNodeHealthReconcilerReturnsApiErrors(t *testing.T) {
 
 	t.Run("a status conflict is requeued", func(t *testing.T) {
 		existing := &v1alpha1.NodeHealth{ObjectMeta: metav1.ObjectMeta{Name: "n1"}, Status: v1alpha1.NodeHealthStatus{Health: v1alpha1.HealthHealthy}}
-		c := conflictOn(newClient(t, node("n1", nil), failing, existing), "*v1alpha1.NodeHealth")
+		c := conflictOn(newClient(t, cluster(existing)...), "*v1alpha1.NodeHealth")
 		r := newNodeHealthReconciler(c)
 
 		// The status write loses the race and is asked for again; the
@@ -3911,10 +3954,10 @@ func TestNodeHealthReconcilerReturnsApiErrors(t *testing.T) {
 func TestNodeHealthReportsAnActionItRefusesToApply(t *testing.T) {
 	ctx := context.Background()
 	tooLong := strings.Repeat("x", 64)
-	test := targeting("ns", "t", func(test *v1alpha1.NodeTest) {
+	test := newTest("ns", "t", func(test *v1alpha1.NodeTest) {
 		test.Spec.Actions.Label = &v1alpha1.LabelAction{Key: "nodehealth.io/broken", Value: tooLong}
-	}, failingOn("n1"))
-	c := newClient(t, node("n1", nil), test)
+	})
+	c := newClient(t, node("n1", nil), test, failedRun("ns", "t", "n1", "t.n1.r1", time.Now().Add(-time.Minute)))
 	r := newNodeHealthReconciler(c)
 
 	expectReconcile(t, ctx, r, req("", "n1"), ctrl.Result{}, nil)
@@ -3927,36 +3970,319 @@ func TestNodeHealthReportsAnActionItRefusesToApply(t *testing.T) {
 	}
 }
 
-// ---- NodeHealthReconciler: watch and lookup ----
+// ---- NodeHealthReconciler: watches and mappings ----
 
-func TestTestToNodesMapsANodeTestToItsTargets(t *testing.T) {
-	test := &v1alpha1.NodeTest{Status: v1alpha1.NodeTestStatus{Nodes: []v1alpha1.NodeState{{Name: "n2"}, {Name: "n1"}}}}
-	if got := requestKeys(testToNodes(context.Background(), test)); !slices.Equal(got, []string{"/n2", "/n1"}) {
-		t.Errorf("testToNodes() = %v, want n2 and n1", got)
+// checkRunToNodeHealth maps every CheckRun of a node to the NodeHealth of
+// that node, and nothing else to anything.
+func TestCheckRunToNodeHealthMapsARunToItsNode(t *testing.T) {
+	run := &v1alpha1.CheckRun{Spec: v1alpha1.CheckRunSpec{Node: "n1"}}
+	if got := requestKeys(checkRunToNodeHealth(context.Background(), run)); !slices.Equal(got, []string{"/n1"}) {
+		t.Errorf("checkRunToNodeHealth() = %v, want the NodeHealth of n1", got)
 	}
-	// A test without targets wakes nobody.
-	if got := testToNodes(context.Background(), &v1alpha1.NodeTest{}); got == nil || len(got) != 0 {
-		t.Errorf("testToNodes() = %v for a test without targets, want no request", got)
+	// A run without a node wakes nobody.
+	if got := checkRunToNodeHealth(context.Background(), &v1alpha1.CheckRun{}); got != nil {
+		t.Errorf("checkRunToNodeHealth() = %v for a run without a node, want nil", got)
 	}
-	// Neither does anything that is not a NodeTest.
-	for _, other := range []client.Object{&v1alpha1.CheckRun{}, &corev1.Node{}} {
-		if got := testToNodes(context.Background(), other); got != nil {
-			t.Errorf("testToNodes(%T) = %v, want nil", other, got)
+	// Neither does anything that is not a CheckRun.
+	for _, other := range []client.Object{&v1alpha1.NodeTest{}, &corev1.Node{}} {
+		if got := checkRunToNodeHealth(context.Background(), other); got != nil {
+			t.Errorf("checkRunToNodeHealth(%T) = %v, want nil", other, got)
 		}
 	}
 }
 
-func TestStateOnNode(t *testing.T) {
-	test := &v1alpha1.NodeTest{Status: v1alpha1.NodeTestStatus{Nodes: []v1alpha1.NodeState{
-		{Name: "n1", Verdict: v1alpha1.VerdictPass},
-		{Name: "n2", Failing: true},
-	}}}
-	if state, ok := stateOnNode(test, "n2"); !ok || state.Name != "n2" || !state.Failing {
-		t.Errorf("stateOnNode(n2) = %+v, %t, want the failing state of n2", state, ok)
+// A NodeTest update wakes the NodeHealths only when something the
+// derivation reads moved: the spec, or the shape of the status report. A
+// write that moves only verdicts, streaks or the summary is dropped - the
+// run behind it woke the NodeHealth through the CheckRun watch.
+func TestNodeTestUpdateRelevant(t *testing.T) {
+	base := func() *v1alpha1.NodeTest {
+		return &v1alpha1.NodeTest{
+			ObjectMeta: metav1.ObjectMeta{Name: "t", Namespace: "ns", Generation: 1},
+			Status: v1alpha1.NodeTestStatus{
+				Nodes:       []v1alpha1.NodeState{{Name: "n1"}, {Name: "n2"}},
+				NodesListed: 2,
+			},
+		}
 	}
-	// A test that does not target the node says nothing about it.
-	if state, ok := stateOnNode(test, "n9"); ok || state.Name != "" || state.Verdict != "" || state.Failing {
-		t.Errorf("stateOnNode(n9) = %+v, %t, want no state", state, ok)
+	old := base()
+	for _, tc := range []struct {
+		name string
+		next *v1alpha1.NodeTest
+		want bool
+	}{
+		{"the same status twice", base(), false},
+		{"the generation moved", mutate(base(), func(next *v1alpha1.NodeTest) { next.Generation = 2 }), true},
+		{"a name was added", mutate(base(), func(next *v1alpha1.NodeTest) {
+			next.Status.Nodes = append(next.Status.Nodes, v1alpha1.NodeState{Name: "n3"})
+			next.Status.NodesListed = 3
+		}), true},
+		{"a name was removed", mutate(base(), func(next *v1alpha1.NodeTest) {
+			next.Status.Nodes = next.Status.Nodes[:1]
+			next.Status.NodesListed = 1
+		}), true},
+		{"nodesOmitted moved", mutate(base(), func(next *v1alpha1.NodeTest) { next.Status.NodesOmitted = 2 }), true},
+		{"nodesListed moved", mutate(base(), func(next *v1alpha1.NodeTest) { next.Status.NodesListed = 3 }), true},
+		// A verdict that flips moves the entry to the front of the list
+		// (failing nodes first) without changing who is listed: still no wake.
+		{"only a verdict moved", mutate(base(), func(next *v1alpha1.NodeTest) {
+			next.Status.Nodes = []v1alpha1.NodeState{
+				{Name: "n1", Verdict: v1alpha1.VerdictFail, Failing: true},
+				{Name: "n2", Verdict: v1alpha1.VerdictPass},
+			}
+		}), false},
+		{"only a streak moved", mutate(base(), func(next *v1alpha1.NodeTest) {
+			next.Status.Nodes[0].ConsecutiveFailures = 3
+		}), false},
+		{"only the summary moved", mutate(base(), func(next *v1alpha1.NodeTest) {
+			next.Status.Nodes[0].Summary = "disk full"
+		}), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := nodeTestUpdateRelevant(old, tc.next); got != tc.want {
+				t.Errorf("nodeTestUpdateRelevant() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+// mutate returns obj with mutate applied to it, for test tables.
+func mutate[T any](obj T, f func(T)) T {
+	f(obj)
+	return obj
+}
+
+// nodeTestEvents routes the NodeTest events to the NodeHealths: the listed
+// nodes, and every NodeHealth when the status leaves nodes out.
+func TestNodeTestEventsWakeTheNodeHealths(t *testing.T) {
+	ctx := context.Background()
+	objects := make([]client.Object, 0, 3)
+	for _, name := range []string{"n1", "n2", "n3"} {
+		objects = append(objects, &v1alpha1.NodeHealth{ObjectMeta: metav1.ObjectMeta{Name: name}})
+	}
+	h := nodeTestEvents{Client: newClient(t, objects...)}
+	newQueue := func() workqueue.TypedRateLimitingInterface[reconcile.Request] {
+		return workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
+	}
+	drain := func(t *testing.T, q workqueue.TypedRateLimitingInterface[reconcile.Request]) []string {
+		t.Helper()
+		var got []string
+		for q.Len() > 0 {
+			item, shutdown := q.Get()
+			if shutdown {
+				t.Fatal("the queue shut down under the test")
+			}
+			got = append(got, item.Name)
+			q.Done(item)
+		}
+		return got
+	}
+	testWith := func(nodes []string, omitted int32) *v1alpha1.NodeTest {
+		test := &v1alpha1.NodeTest{ObjectMeta: metav1.ObjectMeta{Name: "t", Namespace: "ns"}}
+		for _, name := range nodes {
+			test.Status.Nodes = append(test.Status.Nodes, v1alpha1.NodeState{Name: name})
+		}
+		test.Status.NodesListed = int32(len(nodes))
+		test.Status.NodesOmitted = omitted
+		return test
+	}
+
+	t.Run("a create wakes the listed nodes", func(t *testing.T) {
+		q := newQueue()
+		h.Create(ctx, event.TypedCreateEvent[client.Object]{Object: testWith([]string{"n2", "n1"}, 0)}, q)
+		if got := drain(t, q); !slices.Equal(got, []string{"n2", "n1"}) {
+			t.Errorf("requests = %v, want the two listed NodeHealths", got)
+		}
+	})
+
+	t.Run("a delete wakes the listed nodes", func(t *testing.T) {
+		q := newQueue()
+		h.Delete(ctx, event.TypedDeleteEvent[client.Object]{Object: testWith([]string{"n3"}, 0)}, q)
+		if got := drain(t, q); !slices.Equal(got, []string{"n3"}) {
+			t.Errorf("requests = %v, want the listed NodeHealth", got)
+		}
+	})
+
+	t.Run("nodesOmitted above zero wakes every NodeHealth", func(t *testing.T) {
+		q := newQueue()
+		h.Create(ctx, event.TypedCreateEvent[client.Object]{Object: testWith([]string{"n2"}, 2)}, q)
+		got := drain(t, q)
+		slices.Sort(got)
+		if !slices.Equal(got, []string{"n1", "n2", "n3"}) {
+			t.Errorf("requests = %v, want every NodeHealth, with n2 once", got)
+		}
+	})
+
+	t.Run("an irrelevant update wakes nobody", func(t *testing.T) {
+		q := newQueue()
+		old, next := testWith([]string{"n1"}, 0), testWith([]string{"n1"}, 0)
+		next.Status.Nodes[0].Verdict = v1alpha1.VerdictPass
+		h.Update(ctx, event.TypedUpdateEvent[client.Object]{ObjectOld: old, ObjectNew: next}, q)
+		if got := drain(t, q); len(got) != 0 {
+			t.Errorf("requests = %v, want none for a verdict-only write", got)
+		}
+	})
+
+	t.Run("a relevant update wakes the old and the new listed nodes", func(t *testing.T) {
+		q := newQueue()
+		old, next := testWith([]string{"n1", "n2"}, 0), testWith([]string{"n1", "n3"}, 0)
+		old.Generation, next.Generation = 1, 2
+		h.Update(ctx, event.TypedUpdateEvent[client.Object]{ObjectOld: old, ObjectNew: next}, q)
+		if got := drain(t, q); !slices.Equal(got, []string{"n1", "n2", "n3"}) {
+			t.Errorf("requests = %v, want n1 once and the dropped and added nodes", got)
+		}
+	})
+
+	t.Run("a relevant update with omitted nodes wakes every NodeHealth", func(t *testing.T) {
+		q := newQueue()
+		old, next := testWith([]string{"n1"}, 0), testWith([]string{"n1"}, 0)
+		next.Status.NodesOmitted = 1
+		h.Update(ctx, event.TypedUpdateEvent[client.Object]{ObjectOld: old, ObjectNew: next}, q)
+		got := drain(t, q)
+		slices.Sort(got)
+		if !slices.Equal(got, []string{"n1", "n2", "n3"}) {
+			t.Errorf("requests = %v, want every NodeHealth, with n1 once", got)
+		}
+	})
+
+	t.Run("anything that is not a NodeTest is ignored", func(t *testing.T) {
+		q := newQueue()
+		other := event.TypedCreateEvent[client.Object]{Object: &corev1.ConfigMap{}}
+		h.Create(ctx, other, q)
+		h.Update(ctx, event.TypedUpdateEvent[client.Object]{ObjectOld: other.Object, ObjectNew: other.Object}, q)
+		h.Delete(ctx, event.TypedDeleteEvent[client.Object]{Object: other.Object}, q)
+		h.Generic(ctx, event.TypedGenericEvent[client.Object]{Object: other.Object}, q)
+		if got := drain(t, q); len(got) != 0 {
+			t.Errorf("requests = %v, want none for a ConfigMap", got)
+		}
+	})
+
+	t.Run("a generic event is handled like a creation", func(t *testing.T) {
+		q := newQueue()
+		h.Generic(ctx, event.TypedGenericEvent[client.Object]{Object: testWith([]string{"n1"}, 0)}, q)
+		if got := drain(t, q); !slices.Equal(got, []string{"n1"}) {
+			t.Errorf("requests = %v, want the listed NodeHealth", got)
+		}
+	})
+}
+
+// The NodeHealth of a node that the capped status of a NodeTest leaves out
+// still carries the test with its verdict and acts on the node: the state is
+// derived from the runs of the node, not from the report (#90, #80).
+func TestNodeHealthOfANodeTheStatusLeavesOut(t *testing.T) {
+	ctx := context.Background()
+	const targets = 1002
+	name := func(i int) string { return fmt.Sprintf("n%04d", i) }
+	objects := make([]client.Object, 0, targets+2)
+	for i := range targets {
+		objects = append(objects, node(name(i), map[string]string{"pool": "big"}))
+	}
+	test := newTest("ns", "big", func(test *v1alpha1.NodeTest) {
+		test.Spec.NodeSelector = map[string]string{"pool": "big"}
+		test.Spec.DeferFirstRun = true
+		test.Spec.Actions.Taint = &v1alpha1.TaintAction{Key: "nodehealth.io/unhealthy"}
+	})
+	// The status is the report of #88: at most engine.MaxStatusNodes entries,
+	// the first 1000 targets by name, so n1000 and n1001 are left out.
+	test.Status.Nodes = make([]v1alpha1.NodeState, 0, engine.MaxStatusNodes)
+	for i := range engine.MaxStatusNodes {
+		test.Status.Nodes = append(test.Status.Nodes, v1alpha1.NodeState{Name: name(i)})
+	}
+	test.Status.NodesListed = engine.MaxStatusNodes
+	test.Status.NodesOmitted = targets - engine.MaxStatusNodes
+	at := time.Now().Add(-time.Minute).Truncate(time.Second)
+	objects = append(objects, test, passedRun("ns", "big", name(1001), "big.n1001.r1", at))
+	c := newClient(t, objects...)
+	r := newNodeHealthReconciler(c)
+
+	// The NodeHealth of the omitted node carries the check of the test.
+	expectReconcile(t, ctx, r, req("", name(1001)), ctrl.Result{}, nil)
+	health := requireHealth(t, ctx, c, name(1001), v1alpha1.HealthHealthy, engine.ReasonAllPassing)
+	if health.Status.Tests != 1 || health.Status.Passing != 1 || len(health.Status.Checks) != 1 {
+		t.Fatalf("status = %+v, want the one test of the omitted node", health.Status)
+	}
+	if check := health.Status.Checks[0]; check.Namespace != "ns" || check.Name != "big" ||
+		check.Verdict != v1alpha1.VerdictPass || check.Failing {
+		t.Errorf("check = %+v, want the passing check of test big", check)
+	}
+	if lastRun := health.Status.Checks[0].LastRunTime; lastRun == nil || !lastRun.Time.Equal(at) {
+		t.Errorf("lastRunTime = %v, want the finish time of the run (%v)", lastRun, at)
+	}
+
+	// A failing history puts the taint of the test on the node the report
+	// left out.
+	if err := c.Create(ctx, failedRun("ns", "big", name(1000), "big.n1000.r1", at.Add(time.Second))); err != nil {
+		t.Fatalf("creating the failing run: %v", err)
+	}
+	expectReconcile(t, ctx, r, req("", name(1000)), ctrl.Result{}, nil)
+	requireHealth(t, ctx, c, name(1000), v1alpha1.HealthUnhealthy, engine.ReasonFailingTests)
+	requireTaints(t, ctx, c, name(1000), corev1.Taint{
+		Key: "nodehealth.io/unhealthy", Value: "ns.big", Effect: corev1.TaintEffectNoSchedule,
+	})
+}
+
+// A run of the same test name in another namespace belongs to another test:
+// the history is grouped by namespace and name, and a stray run whose test
+// does not exist changes nothing.
+func TestNodeHealthIgnoresRunsOfAnotherNamespace(t *testing.T) {
+	ctx := context.Background()
+	at := time.Now().Add(-time.Minute).Truncate(time.Second)
+	test := newTest("ns", "t", nil)
+	c := newClient(t, node("n1", nil), test,
+		failedRun("ns", "t", "n1", "t.n1.r1", at),
+		passedRun("other", "t", "n1", "t.n1.stray", at.Add(time.Second)),
+	)
+	r := newNodeHealthReconciler(c)
+
+	expectReconcile(t, ctx, r, req("", "n1"), ctrl.Result{}, nil)
+	health := requireHealth(t, ctx, c, "n1", v1alpha1.HealthUnhealthy, engine.ReasonFailingTests)
+	if health.Status.Tests != 1 || len(health.Status.Checks) != 1 {
+		t.Fatalf("status = %+v, want exactly the check of ns/t", health.Status)
+	}
+	check := health.Status.Checks[0]
+	if check.Namespace != "ns" || check.Name != "t" || check.Verdict != v1alpha1.VerdictFail || !check.Failing {
+		t.Errorf("check = %+v, want ns/t failing: the passing run of other/t must not count", check)
+	}
+}
+
+// A run that is not final, or final without a finishedTime, is not history:
+// only what finished says something about the node (T11).
+func TestNodeHealthIgnoresRunsThatAreNotHistory(t *testing.T) {
+	ctx := context.Background()
+	at := time.Now()
+	test := newTest("ns", "t", nil)
+	failed := failedRun("ns", "t", "n1", "t.n1.r1", at)
+	failed.Status.FinishedTime = nil
+	running := runOf("ns", "t", "n1", "t.n1.r2", at, v1alpha1.CheckRunRunning, nil)
+	running.Status.FinishedTime = nil
+	c := newClient(t, node("n1", nil), test, failed, running)
+	r := newNodeHealthReconciler(c)
+
+	expectReconcile(t, ctx, r, req("", "n1"), ctrl.Result{}, nil)
+	health := requireHealth(t, ctx, c, "n1", v1alpha1.HealthUnknown, engine.ReasonNotEvaluated)
+	if health.Status.Tests != 1 || len(health.Status.Checks) != 1 {
+		t.Fatalf("status = %+v, want the check of the test without a verdict", health.Status)
+	}
+	check := health.Status.Checks[0]
+	if check.Verdict != "" || check.Failing || check.LastRunTime != nil {
+		t.Errorf("check = %+v, want no verdict: neither run is history", check)
+	}
+}
+
+// A node no test targets reads as it always did: no check, no counts, even
+// when a finished run of some test sits on it.
+func TestNodeHealthOfANodeNoTestTargets(t *testing.T) {
+	ctx := context.Background()
+	test := newTest("ns", "t", func(test *v1alpha1.NodeTest) {
+		test.Spec.ExcludeNodes = []string{"n9"}
+	})
+	c := newClient(t, node("n9", nil), test, passedRun("ns", "t", "n9", "t.n9.r1", time.Now().Add(-time.Minute)))
+	r := newNodeHealthReconciler(c)
+
+	expectReconcile(t, ctx, r, req("", "n9"), ctrl.Result{}, nil)
+	health := requireHealth(t, ctx, c, "n9", v1alpha1.HealthUnknown, engine.ReasonNoTests)
+	if health.Status.Tests != 0 || len(health.Status.Checks) != 0 || health.Status.Passing != 0 {
+		t.Errorf("status = %+v, want no check: no test targets n9", health.Status)
 	}
 }
 
