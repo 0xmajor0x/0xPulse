@@ -208,7 +208,7 @@ It combines two roles: the **dispatcher** of the queue (`dispatch`) and the **ex
 
 While a run is active, it is re-examined every 2 seconds (`watchInterval`), so timeouts and stuck Pods are noticed without any events. After a run has finished, `collect` calls `dispatch` once more to hand over the freed slot at once. The dispatcher algorithm is in section 4.
 
-**Dispatcher.** `dispatch` ends a `Pending` run without creating a Pod when it can never run. In the candidate loop, without waiting for capacity: `Error` / `TestNotFound` (its `NodeTest` is gone) and, while the manager runs with `--manual-runs-targets-only`, `Error` / `NodeNotTargeted` (a run created by hand, `spec.trigger: Manual`, names a node its `NodeTest` does not target). When the turn of the run comes in the queue: `Error` / `PluginNotFound` and `Error` / `InvalidParams`. Each is a final phase and gets its Warning Event like any other.
+**Dispatcher.** `dispatch` ends a `Pending` run without creating a Pod when it can never run. In the candidate loop, without waiting for capacity: `Error` / `TestNotFound` (its `NodeTest` is gone) and, while the manager runs with `--manual-runs-targets-only`, `Error` / `NodeNotTargeted` (a run created by hand, `spec.trigger: Manual`, names a node its `NodeTest` does not target) and `Error` / `NotEngineMade` (a run that claims `spec.trigger: Schedule` or `Trigger` without the shape the engine gives its own runs - no name computed from the slot of its `spec.scheduledTime`, or no trigger name for the nonce it would have to carry). When the turn of the run comes in the queue: `Error` / `PluginNotFound` and `Error` / `InvalidParams`. Each is a final phase and gets its Warning Event like any other.
 
 **Executor.** `execute` looks at the Pod named `engine.PodName(run.UID, ns, name)`:
 
@@ -333,7 +333,7 @@ dispatch():
   candidates = []
   for r in pending, IsActive(r), r not in inFlight:
     test(r) is gone                     -> Error/TestNotFound, continue     # can never run: no capacity is waited for
-    targets-only check (below)          -> Error/NodeNotTargeted, continue  # the same
+    targets-only check (below)          -> Error/NodeNotTargeted or Error/NotEngineMade, continue  # the same
     adopt(run, test)                    # controller owner = NodeTest if there is none; a failure is only logged,
                                         # and the executor repeats the patch on every pass of the run
     candidates += r
@@ -354,7 +354,11 @@ dispatch():
       (listed in excludeNodes, a control-plane node while includeControlPlane is false, or a
       nodeSelector miss; a Node the cache does not know is not a target either)
       -> the status write Error/NodeNotTargeted first, the owner patch after it (rule 4 in 1.4)
-    runs with another trigger, which the engine made from the target list, are not checked
+    r with any other trigger whose name is not what the engine would compute from its spec
+      (a scheduled run is named from the slot of its spec.scheduledTime, a trigger run
+      from the nonce it carries as the nodehealth.io/trigger annotation)
+      -> Error/NotEngineMade, the same status write; every run the engine did not shape
+      is held against the targets or the name, and takes no capacity and gets no Pod
 ```
 
 Properties:
@@ -362,8 +366,8 @@ Properties:
 - **Order.** `engine.SortPending`: `priority` descending → `metadata.creationTimestamp` ascending (FIFO) → `namespace` → `name`. A stable sort.
 - **No head-of-line blocking.** A candidate that does not fit into the budget is skipped; the candidates after it (lower priority included) are started if there is room for them.
 - **The limits are not exceeded by parallel reconciles.** `dispatchMu` serializes the passes, and `admittedInFlight` charges the runs dispatched by this process to the budget before the cache sees them `Running`, and prevents dispatching them again.
-- **A run that can never run takes no capacity.** `TestNotFound` and `NodeNotTargeted` are decided in the candidate loop: such a run never becomes a candidate. The refusal is a status write like any other in a pass: when it conflicts the run stays `Pending` and is refused on its next tick, and it never holds up the other candidates.
-- **The targets-only flag is not a security boundary.** `spec.trigger` is written by whoever creates the run, so a run created by hand that claims `Schedule` or `Trigger` is taken at its word and runs on any node. A run that is already `Running` is not touched either.
+- **A run that can never run takes no capacity.** `TestNotFound`, `NodeNotTargeted` and `NotEngineMade` are decided in the candidate loop: such a run never becomes a candidate. The refusal is a status write like any other in a pass: when it conflicts the run stays `Pending` and is refused on its next tick, and it never holds up the other candidates.
+- **The targets-only flag is not a security boundary.** Under the flag every run the engine did not shape is refused (`NotEngineMade`), but the shape is no secret: the run name is a deterministic function of public fields and, for a trigger run, of the nonce whoever creates the run picks itself, so a hand-made run can carry the shape of an engine-made one. A run that is already `Running` is not touched either.
 - **When it runs.** On every reconcile of a `CheckRun` that is not `Running` yet (phase `""` or `Pending`: a create/update event and the 2 s tick; the reconcile of a `Running` run does not call the dispatcher), and also right after `collect`. Every `Pending` run provokes a full pass every 2 seconds; with a very deep queue this is quadratic work over the lists (`List` + sorting on every reconcile); this is the known price of the current design.
 - **The metric is a snapshot.** `node_health_engine_check_runs_active` is published at the start of a pass and in `finish`; a pass that dispatches all `Pending` runs leaves "Pending: N" until the next pass.
 
@@ -525,7 +529,7 @@ The counters of `NodeHealth.status` for each (test, node) pair fall into exactly
 | `ContainerName` | `plugin` | `names.go` | Name of the plugin container |
 | `OwnedPrefix` | `nodehealth.io/` | `names.go` | The prefix that the engine owns on nodes |
 | leader election ID | `b0f3540e.nodehealth.io` | `cmd/main.go` | - |
-| `--manual-runs-targets-only` | off | `cmd/main.go` | End a run created by hand on a node its `NodeTest` does not target as `Error` / `NodeNotTargeted` (section 4.3) |
+| `--manual-runs-targets-only` | off | `cmd/main.go` | End a run created by hand on a node its `NodeTest` does not target as `Error` / `NodeNotTargeted`, and a run that claims the trigger of the engine without the name of a slot or the nonce of a trigger as `Error` / `NotEngineMade` (section 4.3) |
 | `gracefulShutdownTimeout` | 0 (off) | `cmd/main.go` | How long a stopping manager waits for its runnables before it releases its lease; 0, so it releases at once (§9) |
 | lease duration, renew deadline, poll period | 15 s, 10 s, 2 s | controller-runtime defaults | A lease that was not released expires 15 s after it was last seen renewed; the renew deadline also bounds the release of the lease; a candidate polls every 2 s, jittered to at most 4.4 s |
 
@@ -542,7 +546,7 @@ The flags, their defaults and their meaning are described in the [README](../REA
 - **Terminal Pod errors.** `Invalid`/`Forbidden`/`BadRequest` on `Create` give `Error` / `PodRejected` at once; fatal waiting reasons give `Error` with the name of the reason; exceeding `timeoutSeconds` gives `TimedOut`.
 - **Node deleted.** `NodeHealth` goes away through the owner reference; if the GC is late, `NodeHealthReconciler` deletes it itself and drops the metric series.
 - **Test deleted.** Its scheduled runs go away in a cascade, together with the manual `CheckRun` objects that were already dispatched (and therefore adopted by the test); a manual run that was still waiting in the queue gets `Error` / `TestNotFound` when a dispatch is attempted.
-- **Manual run outside the targets.** With `--manual-runs-targets-only` a run created by hand on a node its `NodeTest` does not target gets `Error` / `NodeNotTargeted` the first time the dispatcher sees it: no Pod is created, the run takes no capacity, and it gets its `NodeTest` as owner all the same. Runs the engine scheduled itself are not checked, and a run that is already `Running` is left to finish.
+- **Manual run outside the targets.** With `--manual-runs-targets-only` a run created by hand on a node its `NodeTest` does not target gets `Error` / `NodeNotTargeted` the first time the dispatcher sees it: no Pod is created, the run takes no capacity, and it gets its `NodeTest` as owner all the same. A run that claims the trigger of the engine (`Schedule` or `Trigger`) without the shape the engine gives its own runs - the slot name of a scheduled run, the nonce name of a trigger run - is refused the same way as `Error` / `NotEngineMade`. A run that is already `Running` is left to finish.
 - **Node NotReady.** NodeHealth is `Unhealthy` / `NodeNotReady` at once, regardless of the tests; runs on it wait for the Pod until `--pod-start-timeout` fires (`PodStuck`) or `timeoutSeconds + 15s` (`TimedOut`).
 
 ## 10. Observability
