@@ -677,3 +677,176 @@ func TestEngineMetricsAreSafeToUseConcurrently(t *testing.T) {
 	// The registry is consistent after the churn too.
 	gather(t)
 }
+
+// DeleteTest drops every series of the deleted test, also the ones the run
+// bookkeeping and the dispatcher wrote: a counter of a test that is deleted
+// and created again under the same name starts at zero. The series of another
+// test keep their values.
+func TestDeleteTestDropsEverySeriesOfTheTest(t *testing.T) {
+	const (
+		ns   = "del"
+		gone = "del-gone"
+		kept = "del-kept"
+		node = "del-n1"
+	)
+	run := func(test string) *v1alpha1.CheckRun {
+		return &v1alpha1.CheckRun{
+			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "r-" + test},
+			Spec:       v1alpha1.CheckRunSpec{Test: test, Node: node},
+			Status:     v1alpha1.CheckRunStatus{Phase: v1alpha1.CheckRunSucceeded},
+		}
+	}
+	states := func(test string) *v1alpha1.NodeTest {
+		return &v1alpha1.NodeTest{
+			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: test},
+			Status: v1alpha1.NodeTestStatus{Nodes: []v1alpha1.NodeState{{
+				Name: node, Verdict: v1alpha1.VerdictPass, Metrics: map[string]float64{"taints": 2},
+			}}},
+		}
+	}
+
+	ObserveRun(run(gone), string(v1alpha1.TriggerSchedule), 1)
+	ObserveDispatch(run(gone), 0.5)
+	SetTestStates(states(gone), "del-plugin")
+	ObserveRun(run(kept), string(v1alpha1.TriggerSchedule), 2)
+	ObserveDispatch(run(kept), 1)
+	SetTestStates(states(kept), "del-plugin")
+
+	ofGone := map[string]string{"namespace": ns, "test": gone}
+	keptTotal := map[string]string{
+		"namespace": ns, "test": kept, "node": node, "trigger": "Schedule", "phase": "Succeeded", "reason": "",
+	}
+	keptDuration := map[string]string{"namespace": ns, "test": kept, "node": node}
+	keptQueue := map[string]string{"namespace": ns, "test": kept}
+	keptVerdict := map[string]string{"namespace": ns, "test": kept, "node": node, "verdict": "Pass", "failing": "false"}
+	keptMetric := map[string]string{"namespace": ns, "test": kept, "node": node, "plugin": "del-plugin", "metric": "taints"}
+
+	// Every family carries series of the test before the deletion.
+	for _, name := range []string{metricNodeVerdict, metricPluginMetric, metricRunsTotal, metricRunDuration, metricRunQueue} {
+		if got := countSeries(t, name, ofGone); got == 0 {
+			t.Fatalf("%s has no series of %s/%s before the deletion", name, ns, gone)
+		}
+	}
+	beforeTotal := value(t, metricRunsTotal, keptTotal)
+	beforeDuration := histogram(t, metricRunDuration, keptDuration)
+	beforeQueue := histogram(t, metricRunQueue, keptQueue)
+	beforeVerdict := value(t, metricNodeVerdict, keptVerdict)
+	beforeMetric := value(t, metricPluginMetric, keptMetric)
+
+	DeleteTest(ns, gone)
+
+	for _, name := range []string{metricNodeVerdict, metricPluginMetric, metricRunsTotal, metricRunDuration, metricRunQueue} {
+		if got := countSeries(t, name, ofGone); got != 0 {
+			t.Errorf("%s kept %d series of the deleted test %s/%s", name, got, ns, gone)
+		}
+	}
+	if got := value(t, metricRunsTotal, keptTotal); got != beforeTotal {
+		t.Errorf("check_runs_total of the kept test went from %v to %v", beforeTotal, got)
+	}
+	if after := histogram(t, metricRunDuration, keptDuration); after.count != beforeDuration.count || after.sum != beforeDuration.sum {
+		t.Errorf("check_run_duration_seconds of the kept test went from %d/%v to %d/%v",
+			beforeDuration.count, beforeDuration.sum, after.count, after.sum)
+	}
+	if after := histogram(t, metricRunQueue, keptQueue); after.count != beforeQueue.count || after.sum != beforeQueue.sum {
+		t.Errorf("check_run_queue_seconds of the kept test went from %d/%v to %d/%v",
+			beforeQueue.count, beforeQueue.sum, after.count, after.sum)
+	}
+	if got := value(t, metricNodeVerdict, keptVerdict); got != beforeVerdict {
+		t.Errorf("node_verdict of the kept test went from %v to %v", beforeVerdict, got)
+	}
+	if got := value(t, metricPluginMetric, keptMetric); got != beforeMetric {
+		t.Errorf("plugin_metric of the kept test went from %v to %v", beforeMetric, got)
+	}
+}
+
+// DeleteNodeHealth drops every series of the deleted node, whatever family
+// and whatever test they belong to. The queue histogram has no node label and
+// stays with its test; the series of another node are untouched.
+func TestDeleteNodeHealthDropsEverySeriesOfTheNode(t *testing.T) {
+	const (
+		ns     = "del"
+		test   = "del-nodes"
+		gone   = "del-w1"
+		kept   = "del-w2"
+		plugin = "del-plugin"
+	)
+	run := func(node string) *v1alpha1.CheckRun {
+		return &v1alpha1.CheckRun{
+			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "r-" + node},
+			Spec:       v1alpha1.CheckRunSpec{Test: test, Node: node},
+			Status:     v1alpha1.CheckRunStatus{Phase: v1alpha1.CheckRunSucceeded},
+		}
+	}
+	states := func(nodes ...string) *v1alpha1.NodeTest {
+		out := make([]v1alpha1.NodeState, 0, len(nodes))
+		for _, node := range nodes {
+			out = append(out, v1alpha1.NodeState{
+				Name: node, Verdict: v1alpha1.VerdictPass, Metrics: map[string]float64{"taints": 3},
+			})
+		}
+		return &v1alpha1.NodeTest{
+			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: test},
+			Status:     v1alpha1.NodeTestStatus{Nodes: out},
+		}
+	}
+
+	ObserveRun(run(gone), string(v1alpha1.TriggerSchedule), 1)
+	ObserveRun(run(kept), string(v1alpha1.TriggerSchedule), 1)
+	SetNodeHealth(gone, v1alpha1.HealthDegraded)
+	SetNodeHealth(kept, v1alpha1.HealthHealthy)
+	SetTestStates(states(gone, kept), plugin)
+
+	ofGone := map[string]string{"node": gone}
+	keptTotal := map[string]string{
+		"namespace": ns, "test": test, "node": kept, "trigger": "Schedule", "phase": "Succeeded", "reason": "",
+	}
+	keptDuration := map[string]string{"namespace": ns, "test": test, "node": kept}
+	keptQueue := map[string]string{"namespace": ns, "test": test}
+	keptHealth := map[string]string{"node": kept, "health": "Healthy"}
+	keptVerdict := map[string]string{"namespace": ns, "test": test, "node": kept, "verdict": "Pass", "failing": "false"}
+	keptMetric := map[string]string{"namespace": ns, "test": test, "node": kept, "plugin": plugin, "metric": "taints"}
+
+	// Every family carries series of the node before the deletion.
+	for _, name := range []string{metricNodeHealth, metricNodeVerdict, metricPluginMetric, metricRunsTotal, metricRunDuration} {
+		if got := countSeries(t, name, ofGone); got == 0 {
+			t.Fatalf("%s has no series of the node %s before the deletion", name, gone)
+		}
+	}
+	beforeTotal := value(t, metricRunsTotal, keptTotal)
+	beforeDuration := histogram(t, metricRunDuration, keptDuration)
+	beforeQueue := histogram(t, metricRunQueue, keptQueue)
+	beforeHealth := value(t, metricNodeHealth, keptHealth)
+	beforeVerdict := value(t, metricNodeVerdict, keptVerdict)
+	beforeMetric := value(t, metricPluginMetric, keptMetric)
+
+	DeleteNodeHealth(gone)
+
+	for _, name := range []string{metricNodeHealth, metricNodeVerdict, metricPluginMetric, metricRunsTotal, metricRunDuration} {
+		if got := countSeries(t, name, ofGone); got != 0 {
+			t.Errorf("%s kept %d series of the deleted node %s", name, got, gone)
+		}
+	}
+	if got := countSeries(t, metricNodeHealth, map[string]string{"node": kept}); got != 1 {
+		t.Errorf("%d node_health series left for %s, want 1", got, kept)
+	}
+	if got := value(t, metricRunsTotal, keptTotal); got != beforeTotal {
+		t.Errorf("check_runs_total of the kept node went from %v to %v", beforeTotal, got)
+	}
+	if after := histogram(t, metricRunDuration, keptDuration); after.count != beforeDuration.count || after.sum != beforeDuration.sum {
+		t.Errorf("check_run_duration_seconds of the kept node went from %d/%v to %d/%v",
+			beforeDuration.count, beforeDuration.sum, after.count, after.sum)
+	}
+	if after := histogram(t, metricRunQueue, keptQueue); after.count != beforeQueue.count || after.sum != beforeQueue.sum {
+		t.Errorf("check_run_queue_seconds of the test went from %d/%v to %d/%v",
+			beforeQueue.count, beforeQueue.sum, after.count, after.sum)
+	}
+	if got := value(t, metricNodeHealth, keptHealth); got != beforeHealth {
+		t.Errorf("node_health of the kept node went from %v to %v", beforeHealth, got)
+	}
+	if got := value(t, metricNodeVerdict, keptVerdict); got != beforeVerdict {
+		t.Errorf("node_verdict of the kept node went from %v to %v", beforeVerdict, got)
+	}
+	if got := value(t, metricPluginMetric, keptMetric); got != beforeMetric {
+		t.Errorf("plugin_metric of the kept node went from %v to %v", beforeMetric, got)
+	}
+}

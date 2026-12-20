@@ -56,7 +56,7 @@ var (
 	}, []string{"namespace", labelTest, labelNode, "verdict", "failing"})
 	pluginMetric = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: metricsPrefix + "plugin_metric",
-		Help: "The metrics plugins report, e.g. taints. Stale series are removed when the NodeTest is deleted.",
+		Help: "The metrics plugins report, e.g. taints. Stale series are removed when the NodeTest or the node is deleted.",
 	}, []string{"namespace", labelTest, labelNode, "plugin", "metric"})
 	nodeHealth = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: metricsPrefix + "node_health",
@@ -142,10 +142,17 @@ func SetTestStates(test *v1alpha1.NodeTest, plugin string) {
 	}
 }
 
-// DeleteTest removes the series of a NodeTest that is gone.
+// DeleteTest removes the series of a NodeTest that is gone: the verdicts and
+// plugin metrics of its nodes and every run series it accumulated. A counter
+// of a test that is deleted and created again under the same name starts at
+// zero.
 func DeleteTest(namespace, name string) {
-	nodeVerdict.DeletePartialMatch(prometheus.Labels{labelNamespace: namespace, labelTest: name})
-	pluginMetric.DeletePartialMatch(prometheus.Labels{labelNamespace: namespace, labelTest: name})
+	ofTest := prometheus.Labels{labelNamespace: namespace, labelTest: name}
+	nodeVerdict.DeletePartialMatch(ofTest)
+	pluginMetric.DeletePartialMatch(ofTest)
+	checkRunsTotal.DeletePartialMatch(ofTest)
+	checkRunDuration.DeletePartialMatch(ofTest)
+	checkRunQueue.DeletePartialMatch(ofTest)
 }
 
 // SetNodeHealth replaces the series of a node with its current health.
@@ -156,9 +163,16 @@ func SetNodeHealth(node string, health v1alpha1.Health) {
 	}
 }
 
-// DeleteNodeHealth removes the series of a node that is gone.
+// DeleteNodeHealth removes the series of a node that is gone, from every
+// family that carries the node label. The queue histogram has no node label
+// and stays with its test.
 func DeleteNodeHealth(node string) {
-	nodeHealth.DeletePartialMatch(prometheus.Labels{labelNode: node})
+	ofNode := prometheus.Labels{labelNode: node}
+	nodeHealth.DeletePartialMatch(ofNode)
+	nodeVerdict.DeletePartialMatch(ofNode)
+	pluginMetric.DeletePartialMatch(ofNode)
+	checkRunsTotal.DeletePartialMatch(ofNode)
+	checkRunDuration.DeletePartialMatch(ofNode)
 }
 
 func formatBool(b bool) string {
