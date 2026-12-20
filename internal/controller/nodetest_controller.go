@@ -190,11 +190,15 @@ func (r *NodeTestReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 	status.Active = countActive(runs.Items)
 	setConditions(&status, &test, found, plugin, targets, scheduleErr)
 
+	listed, omitted := engine.TrimNodeStates(states)
+
+	// The transitions are emitted while test.Status is still the previous
+	// status: the baseline is the nodes it listed, and omittedBefore is how
+	// many of them it left out (issue #97).
 	if !test.Spec.Actions.DisableEvents {
-		r.emitTransitions(&test, before, states)
+		r.emitTransitions(&test, before, listed, test.Status.NodesOmitted)
 	}
 
-	listed, omitted := engine.TrimNodeStates(states)
 	status.Nodes = listed
 	status.NodesListed = int32(len(listed))
 	status.NodesOmitted = int32(omitted)
@@ -365,30 +369,11 @@ func nodeStates(targets []string, runs []v1alpha1.CheckRun, settings engine.Sett
 	history := map[string][]engine.RunView{}
 	for i := range runs {
 		run := &runs[i]
-		if !run.Status.Phase.Final() || run.Status.FinishedTime == nil {
+		view, finished := runViewOf(run)
+		if !finished {
 			continue
 		}
-		// A run that ended Error/TestNotFound is the history of no NodeTest,
-		// whichever test carries that name later (#109): it was refused
-		// because no NodeTest existed, or finished after its own was deleted.
-		// It has no owner, and a NodeTest created later under the same name is
-		// another test, not the owner it never got — the same hole that the
-		// adoption at dispatch closes for runs whose test exists.
-		if run.Status.Phase == v1alpha1.CheckRunError && run.Status.Reason == engine.ReasonTestNotFound {
-			continue
-		}
-		var metrics map[string]float64
-		if run.Status.Result != nil {
-			metrics = run.Status.Result.Metrics
-		}
-		history[run.Spec.Node] = append(history[run.Spec.Node], engine.RunView{
-			Name:       run.Name,
-			Verdict:    run.Status.Phase.Verdict(),
-			FinishedAt: run.Status.FinishedTime.Time,
-			Reason:     run.Status.Reason,
-			Summary:    summaryOf(run),
-			Metrics:    metrics,
-		})
+		history[run.Spec.Node] = append(history[run.Spec.Node], view)
 	}
 	states := make([]v1alpha1.NodeState, 0, len(targets))
 	for _, node := range targets {
@@ -399,14 +384,6 @@ func nodeStates(targets []string, runs []v1alpha1.CheckRun, settings engine.Sett
 		states = append(states, state)
 	}
 	return states
-}
-
-// summaryOf is the one line description of a finished run.
-func summaryOf(run *v1alpha1.CheckRun) string {
-	if run.Status.Result != nil && run.Status.Result.Summary != "" {
-		return run.Status.Result.Summary
-	}
-	return run.Status.Message
 }
 
 func countActive(runs []v1alpha1.CheckRun) int32 {
@@ -475,11 +452,23 @@ func setConditions(status *v1alpha1.NodeTestStatus, test *v1alpha1.NodeTest, plu
 
 // emitTransitions reports nodes that started or stopped failing. The event
 // message carries the plugin summary, so it is cut like every other.
-func (r *NodeTestReconciler) emitTransitions(test *v1alpha1.NodeTest, before map[string]v1alpha1.NodeState, states []v1alpha1.NodeState) {
-	for _, state := range states {
+//
+// Only the nodes the status lists are walked: a node the cap leaves out
+// records nothing, in either direction, so its events cannot repeat on every
+// reconcile over the same failing history (issue #97). Its state still shows
+// in status.summary and in the NodeHealth of the node.
+//
+// The baseline is the previous status. A node it listed keeps the usual
+// rules. A node it did not list is a target that joined the test only when
+// the previous status left nothing out (omittedBefore is zero): otherwise it
+// may have been failing beyond the cap all along, and it records nothing.
+func (r *NodeTestReconciler) emitTransitions(test *v1alpha1.NodeTest, before map[string]v1alpha1.NodeState, listed []v1alpha1.NodeState, omittedBefore int32) {
+	joined := omittedBefore == 0
+	for _, state := range listed {
 		old, had := before[state.Name]
+		started := (had && !old.Failing) || (!had && joined)
 		switch {
-		case state.Failing && (!had || !old.Failing):
+		case state.Failing && started:
 			r.Recorder.Eventf(test, corev1.EventTypeWarning, "NodeCheckFailed", "%s",
 				truncateUTF8("Node "+state.Name+" fails: "+describe(state), 1000))
 		case had && old.Failing && !state.Failing:
@@ -558,38 +547,6 @@ func runToTest(_ context.Context, obj client.Object) []reconcile.Request {
 		return nil
 	}
 	return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.Test}}}
-}
-
-// checkRunPhaseChanged lets through the CheckRun events that can change what
-// the NodeTest status derives from its runs, and drops the rest. Everything
-// the status takes from a run moves with its phase or with the run itself:
-//
-//   - nodeStates (and the transitions built from it) read only finished runs,
-//     whose phase, verdict, summary and metrics are written in the same status
-//     update that gave them their final phase; the engine never touches a
-//     final run again, so a run that leaves no phase change behind changes
-//     nothing here;
-//   - status.active counts the active phases ("" , Pending, Running), which
-//     only a phase change or a deletion moves;
-//   - prune deletes finished runs, and deletions pass because UpdateFunc is
-//     the only function set.
-//
-// A status write that leaves the phase alone happens inside the engine (the
-// attempts counter of a running run grows when its Pod is recreated) and
-// changes none of these. Under load this is the difference between every
-// dispatch-related write of a queue of waiting runs reconciling all the tests
-// and only the real transitions doing it.
-func checkRunPhaseChanged() predicate.Predicate {
-	return predicate.Funcs{
-		UpdateFunc: func(e event.TypedUpdateEvent[client.Object]) bool {
-			oldRun, oldOK := e.ObjectOld.(*v1alpha1.CheckRun)
-			newRun, newOK := e.ObjectNew.(*v1alpha1.CheckRun)
-			if !oldOK || !newOK {
-				return true
-			}
-			return oldRun.Status.Phase != newRun.Status.Phase
-		},
-	}
 }
 
 func (r *NodeTestReconciler) testsUsingPlugin(ctx context.Context, plugin client.Object) []reconcile.Request {

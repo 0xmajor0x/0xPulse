@@ -139,13 +139,22 @@ NodeTest.reconcile
 
 ### 3.2 PluginReconciler
 
-`For(Plugin)`, there are no other watches. Plugins need no reconcile to work: every `CheckRun` resolves its `Plugin` at dispatch and once more on every `execute`, so a change of the image or the command already applies to the next run, without a controller restart. The controller only reports:
+**Watches.**
+
+| Source | What is enqueued | Predicate / mapping |
+|---|---|---|
+| `Plugin` | the object itself | - |
+| `NodeTest` | the Plugin of `spec.plugin` in the namespace of the test; on a repoint also the Plugin the test left | `nodeTestToPlugins`: create and delete pass; an update passes only when `metadata.generation` changed, and then the Plugin of the old and of the new `spec.plugin` are enqueued, deduplicated. Status writes of a test reach this controller never |
+
+Plugins need no reconcile to work: every `CheckRun` resolves its `Plugin` at dispatch and once more on every `execute`, so a change of the image or the command already applies to the next run, without a controller restart. The NodeTest watch exists only for the report below: without it `status.tests` would be stale from the first `NodeTest` on, because nothing else reconciles a Plugin. The mapping is a `handler.Funcs` rather than `EnqueueRequestsFromMapFunc`, because a plain mapping sees only the new object of an update and would miss the Plugin a repointed test left. The controller only reports:
 
 1. `Get` the plugin.
 2. List the `NodeTest` objects of the same namespace with `spec.plugin == name` (`NodeTestPluginIndex`).
 3. New status: `observedGeneration`, `image` (`spec.pod.image`), `tests` (the number of tests) and the condition `Ready=True` / `Accepted`.
 4. Event `PluginUpdated` (Normal) if the previous `status.image` is not empty and differs from the new one.
 5. `Status().Update`, only if the status changed.
+
+A change of `status.tests` emits no event of its own: `PluginUpdated` announces an image change of the Plugin and nothing else.
 
 ### 3.3 NodeTestReconciler
 
@@ -173,7 +182,7 @@ NodeTest.reconcile
 6. **Trigger.** An annotation `nodehealth.io/trigger` with a value different from `status.lastTrigger` → `createRuns(..., now, TriggerByEvent, TriggerRunName)`, `status.lastTrigger = nonce`, Event `Triggered` (unless `disableEvents`). It works under `suspend` and with an invalid schedule too.
 7. `status.nodes = nodeStates(targets, runs, settings)`: for each target, `SortRuns` + `DeriveNodeState`; `status.summary = engine.Summarize(...)`; `status.active` is the number of active runs.
 8. `setConditions`: `Ready` and `Expectations`.
-9. Transition Events `emitTransitions` (unless `disableEvents`).
+9. Transition Events `emitTransitions` (unless `disableEvents`), after the trim that fills `status.nodes` and only over the nodes the status lists: a node the status leaves out records nothing, in either direction, so its events cannot repeat on every reconcile, and a node the previous status did not list is reported as new only when the previous status left nothing out (`status.nodesOmitted` was zero) (#97).
 10. **GC.** `prune(runs, keep)`, where `keep = engine.RetentionLimit(historyLimit, failureThreshold, successThreshold)`.
 11. `Status().Update` if the status differs; `engine.SetTestStates` to update the metrics.
 
@@ -191,8 +200,8 @@ NodeTest.reconcile
 | Reason | Type | Condition |
 |---|---|---|
 | `Triggered` | Normal | The `nodehealth.io/trigger` annotation fired |
-| `NodeCheckFailed` | Warning | The node became `failing` (it was absent in `before` or was not `failing`) |
-| `NodeRecovered` | Normal | It was `failing` in `before` and no longer is |
+| `NodeCheckFailed` | Warning | The node became `failing` (it was absent in `before` or was not `failing`); nodes the status omits record nothing (#97) |
+| `NodeRecovered` | Normal | It was `failing` in `before` and no longer is; nodes the status omits record nothing (#97) |
 
 All three are suppressed by `spec.actions.disableEvents: true`.
 
@@ -266,18 +275,21 @@ Then `collect` writes the status (phase, `reason`, `message`, `finishedTime`, `d
 
 ### 3.5 NodeHealthReconciler
 
+The `checks[]` of a NodeHealth are **derived from the finished runs of the node**, not copied out of `NodeTest.status.nodes[]`: the reconcile lists the CheckRuns of the node through the `spec.node` field index (all namespaces), groups the finished ones by test and namespace and judges them with `engine.SortRuns` and `engine.DeriveNodeState` under the thresholds of `engine.SettingsOf` - the same derivation the NodeTest controller makes (section 3.3). A test counts for the node when `engine.Targets(node, &test.Spec)` says so, whether or not the node has an entry in the status report of the test, which is capped at 1000 entries (issue #80). The conversion of a CheckRun into an `engine.RunView` is one helper (`runViewOf`) shared with the NodeTest controller.
+
 **Watches.**
 
 | Source | What is enqueued | Predicate / mapping |
 |---|---|---|
 | `NodeHealth` | the object itself (cluster-scoped, name = node name) | - |
 | `Node` | the `NodeHealth` with the same name | `nodeUpdatesOnly` |
-| `NodeTest` | the `NodeHealth` of every node in the `status.nodes[]` of the test | - |
+| `CheckRun` | the NodeHealth of `spec.node` | `checkRunPhaseChanged`: only phase changes pass, deletions too (a pruned history re-derives the same state) |
+| `NodeTest` | create and delete pass; an update passes only when `metadata.generation`, the set of names in `status.nodes[]`, `nodesListed` or `nodesOmitted` changed. The requests are the nodes of the old and the new list, and every NodeHealth when `nodesOmitted > 0`. A status write that moves only verdicts, streaks or summaries wakes nobody: the run behind it already did | `nodeTestEvents` |
 
 **Reconcile step by step.**
 
 1. `Get` the `Node`. `NotFound` → `engine.DeleteNodeHealth` (drop the metric series) and delete the leftover `NodeHealth` with that name (a safety net for the case that the GC has not done its job yet).
-2. `List` all `NodeTest` objects. For every test whose `status.nodes[]` contains this node: an element of `status.checks[]` (`namespace`, `name`, `verdict`, `failing`, `since`, `lastRunTime`, `summary`, `metrics`), `tests++`; `failing` → `failing++` and `plan.AddAction(actions, namespace, name)`; otherwise `verdict == Pass` → `passing++`, `verdict == Error` → `errored++`. `lastEvaluatedTime` is the maximum of `lastRunTime`.
+2. `List` all `NodeTest` objects and the finished CheckRuns of the node (`CheckRunNodeIndex`). For every test that targets the node (`engine.Targets`): the state derived from its runs on the node becomes an element of `status.checks[]` (`namespace`, `name`, `verdict`, `failing`, `since`, `lastRunTime`, `summary`, `metrics`), `tests++`; `failing` → `failing++` and `plan.AddAction(actions, namespace, name)`; otherwise `verdict == Pass` → `passing++`, `verdict == Error` → `errored++`. `lastEvaluatedTime` is the maximum of `lastRunTime`.
 3. Sort `checks` by `namespace`, `name`; `status.kubelet = engine.KubeletState(node)`; `health`, `reason`, `message` come from `engine.AssessHealth` (section 7).
 4. `engine.PlanNode`; on `changed`, patch the `Node` with the optimistic lock (section 6).
 5. `NodeHealth`: `NotFound` → `Create` (the labels `nodehealth.io/managed: true`, `nodehealth.io/node`, an owner reference to the `Node`) and then `Status().Update` (the API server drops status on create); otherwise, if the status differs, `Status().Update` and `announce`. For every action skipped because of an invalid value (`plan.Invalid`), a Warning Event `InvalidAction`, on every reconcile until the cause is removed.

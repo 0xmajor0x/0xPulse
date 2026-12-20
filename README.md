@@ -37,7 +37,7 @@ Documentation: [Architecture](docs/architecture.md) | [Plugin contract](docs/plu
 
 `node-health-engine` answers the question "are my nodes okay?" not with a static set of checks but with a **pipeline** to which you plug in the checks yourself:
 
-1. **`Plugin`** says *how* the check looks: an OCI image, a command, resources, volumes, a ServiceAccount. A plugin can be anything - a Go binary on `pkg/sdk`, a shell script in `busybox`, Python, a `kubectl` wrapper.
+1. **`Plugin`** says *how* the check looks: an OCI image, a command, resources, volumes, a ServiceAccount. A plugin can be anything - a Go binary on `pkg/sdk`, a shell script in `busybox`, Python, a `kubectl` wrapper. The engine recomputes the usage of a plugin in its status (`status.tests`) whenever the plugin changes and whenever a NodeTest that uses it is created, repointed or deleted.
 2. **`NodeTest`** binds the plugin to nodes (`nodeSelector`, `excludeNodes`, `includeControlPlane`) and sets the schedule, the `params` parameters, the expectations on metrics `expect`, thresholds and actions.
 3. In every cron slot the engine creates one **`CheckRun`** per target node. The `CheckRun` joins the queue and waits for a free slot, and the plugin Pod appears on the node.
 4. The plugin receives its input through the environment variable `NHE_INPUT`, prints a JSON result to stdout and exits. The engine evaluates the run (`Succeeded` / `Failed` / `Error` / `TimedOut`) and records the verdict in the node's history.
@@ -354,7 +354,7 @@ Namespaced, shortName `nhplug`. Columns: `Display`, `Image`, `Tests`, `Ready`, `
 | `spec.pod.imagePullSecrets` | ≤16 | - | Secrets for pulling the image. |
 | `spec.outputs[]` | ≤128 | - | Declaration of outputs: `name` (1-128, required), `kind` (`metric` \| `detail`, `metric` by default), `unit` (≤32), `description` (≤1024). |
 
-`status`: `observedGeneration`, `image` (the image the controller saw last), `tests` (how many `NodeTest`s in the same namespace use the plugin), `conditions` (`Ready`, reason `Accepted`).
+`status`: `observedGeneration`, `image` (the image the controller saw last), `tests` (how many `NodeTest`s in the same namespace use the plugin; recomputed when the plugin changes and when one of them is created, repointed or deleted), `conditions` (`Ready`, reason `Accepted`).
 
 ```yaml
 apiVersion: nodehealth.io/v1alpha1
@@ -417,7 +417,7 @@ The `value` of a taint and of a label must match the pattern of a valid label va
 
 Each element of `status.nodes[]`: `name`, `verdict` (`Pass` / `Fail` / `Error`, empty - there were no runs yet), `failing`, `consecutiveFailures`, `consecutiveSuccesses`, `since` (when the current verdict streak began), `lastRunTime`, `lastRun`, `reason`, `summary`, `metrics` (the values of the latest run).
 
-On a large cluster a NodeTest keeps `nodes[]` at 1000 entries - the failing nodes first, then the rest by name - because a bigger status stops fitting into one API request; `summary` still counts every target, `nodesListed` and `nodesOmitted` say how the list is cut. For a node without an entry, its `CheckRun`s (label `nodehealth.io/node=<name>`) carry its runs; the `NodeHealth` of the node reports only the tests that list it.
+On a large cluster a NodeTest keeps `nodes[]` at 1000 entries - the failing nodes first, then the rest by name - because a bigger status stops fitting into one API request; `summary` still counts every target, `nodesListed` and `nodesOmitted` say how the list is cut. The report is only a report: the `NodeHealth` of every node carries every test that targets it, listed or not, derived from the finished runs of the node; a node without an entry reads its runs from its `CheckRun`s (label `nodehealth.io/node=<name>`).
 
 After a change to a `Plugin`, wait for `observedPluginResourceVersion` to equal the `resourceVersion` the `Plugin` has at that moment, not the one the update returned: right after a change of the spec the Plugin controller writes the status of the `Plugin`, which moves its `resourceVersion` on.
 
@@ -668,6 +668,8 @@ The label value is validated as a label value (≤63 characters, valid character
 | `Plugin` | `PluginUpdated` | Normal | `spec.pod.image` changed; the next `CheckRun` runs with the new image. |
 
 `spec.actions.disableEvents: true` on a `NodeTest` suppresses `NodeCheckFailed`, `NodeRecovered` and `Triggered` of that test. It does not turn off the Warning for an unsuccessful `CheckRun`.
+
+The transition events only cover the nodes the status lists: a test with `nodesOmitted` above zero records no `NodeCheckFailed` and no `NodeRecovered` for the nodes it leaves out, in neither direction - their state shows in `status.summary` and in the `NodeHealth` of the node. The same holds for a target that joins while nodes are omitted: it is reported only once the status has room for it again.
 
 ### Reasons
 
