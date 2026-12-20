@@ -65,7 +65,7 @@ func TestNodeHealthOfANodeTheStatusLeavesOut(t *testing.T) {
 	ctx := context.Background()
 	workers := readyWorkerNodes(t)
 	if len(workers) < 2 {
-		t.Skip("need two Ready workers: the trimmed status has to leave both out")
+		t.Fatalf("need two Ready workers: the trimmed status has to leave both out, and a skip would prove nothing")
 	}
 	slices.Sort(workers)
 	controlPlane := controlPlaneNodeName(t)
