@@ -17,6 +17,29 @@ updates:
       prefix: "chore(deps)"
     labels:
       - dependencies
+    # The Kubernetes libraries move together, one minor per Kubernetes
+    # release, and sigs.k8s.io/controller-runtime is built against one of
+    # them (v0.25.x against k8s.io v0.37). A bump of one library, or of all
+    # three without controller-runtime v0.26, cannot compile (#66, #69, #70
+    # against v0.38.0), so the minors and majors of both are ignored here and
+    # stay a deliberate upgrade in one pull request of its own, proven by the
+    # compatibility matrix. Patch updates keep coming (controller-runtime
+    # v0.25.3 is one).
+    #
+    # Not on the list: sigs.k8s.io/structured-merge-diff and sigs.k8s.io/json
+    # move with a Kubernetes release too but carry their own versioning, so
+    # Dependabot cannot be told apart by pattern. If it proposes one of them
+    # without the rest, the build fails like #66 did and the pull request is
+    # closed by hand.
+    ignore:
+      - dependency-name: "k8s.io/*"
+        update-types:
+          - "version-update:semver-minor"
+          - "version-update:semver-major"
+      - dependency-name: "sigs.k8s.io/controller-runtime"
+        update-types:
+          - "version-update:semver-minor"
+          - "version-update:semver-major"
 
   - package-ecosystem: github-actions
     directory: /

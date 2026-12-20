@@ -19,11 +19,12 @@ Every change starts from an issue, even a small one.
 
 1. Create one branch per issue and keep the pull request scoped to it.
 2. Open one pull request per issue into `main`, and reference the issue with `Fixes #N` in the body.
-3. All four CI checks must be green on the pull request:
+3. Every CI check must be green on the pull request:
    - `Lint / golangci-lint` - `make lint-config`, `make lint`;
    - `Lint / Helm chart` - `helm lint charts/node-health-engine`;
-   - `Tests / Unit tests` - `go test -race -count=1 ./...`;
-   - `E2E Tests / Run on kind` - `make e2e`.
+   - `Lint / Shellcheck` - `shellcheck hack/*.sh`;
+   - `Tests / Unit tests` - `go test -race -count=1 ./...`, then `govulncheck`;
+   - one `E2E Tests / Run on kind (<minor>)` job per Kubernetes minor of `hack/k8s-versions.txt` - each leg runs `make e2e` on its own kind cluster.
 4. Never commit to `main` directly; a maintainer merges the pull request after review, and requested changes go back to the same branch.
 
 ## Where the rules live

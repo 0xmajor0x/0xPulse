@@ -100,6 +100,51 @@ func DeriveNodeState(runs []RunView, failureThreshold, successThreshold int32) v
 	return state
 }
 
+// MaxStatusNodes caps how many entries the status of a NodeTest carries in
+// status.nodes[]. An entry is about 220 bytes of JSON with a short summary
+// and no metrics, about 350 with an ordinary summary and five metrics, and
+// up to about 3.5 KiB with a full-size summary (512 bytes, the cap of
+// ParseResult) and many metrics; the API server refuses a request above
+// 1.5 MiB (--max-request-bytes). At those sizes the limit is reached
+// between about 2500 and 7000 targets, and the write then fails with
+// "Request entity too large" - an error, not a conflict - so the status of
+// the test is retried with backoff forever and never moves again (issue
+// #80). 1000 entries keep the write at about 0.35 MB at the ordinary sizes;
+// they only grow past 1.5 MiB when every node reports a worst-case entry.
+const MaxStatusNodes = 1000
+
+// TrimNodeStates caps a derived node-state slice at MaxStatusNodes entries.
+// The failing nodes are kept first and the rest follow by name, so a node is
+// left out only when the test targets more nodes than fit: failing nodes
+// beyond the limit are omitted too, by name, because the cap is absolute.
+// Within each group the order is by name, so two reconciles over the same
+// history produce the same bytes and the status write stays idempotent. A
+// slice at or below the limit comes back as it was derived, in the target
+// order, with omitted zero.
+func TrimNodeStates(states []v1alpha1.NodeState) (kept []v1alpha1.NodeState, omitted int) {
+	if len(states) <= MaxStatusNodes {
+		return states, 0
+	}
+	failing := make([]v1alpha1.NodeState, 0, len(states))
+	passing := make([]v1alpha1.NodeState, 0, len(states))
+	for _, state := range states {
+		if state.Failing {
+			failing = append(failing, state)
+		} else {
+			passing = append(passing, state)
+		}
+	}
+	byName := func(a, b v1alpha1.NodeState) int { return cmp.Compare(a.Name, b.Name) }
+	// Stable: the names are unique (listMapKey=name), so the result does not
+	// depend on the input order.
+	slices.SortStableFunc(failing, byName)
+	slices.SortStableFunc(passing, byName)
+	kept = make([]v1alpha1.NodeState, 0, MaxStatusNodes)
+	kept = append(kept, failing...)
+	kept = append(kept, passing...)
+	return kept[:MaxStatusNodes], len(states) - MaxStatusNodes
+}
+
 // Summarize counts the node states of a NodeTest.
 func Summarize(states []v1alpha1.NodeState) v1alpha1.NodeTestSummary {
 	var summary v1alpha1.NodeTestSummary

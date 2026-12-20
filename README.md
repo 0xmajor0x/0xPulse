@@ -413,9 +413,11 @@ Namespaced, shortName `nhtest`. Columns: `Schedule`, `Plugin`, `Nodes`, `Pass`, 
 
 The `value` of a taint and of a label must match the pattern of a valid label value (`^(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?$`): otherwise the API server rejects the object, and if it did get into the cluster anyway, the engine skips the action so as not to "freeze" the `NodeHealth` updates of that node.
 
-`status`: `observedGeneration`, `observedPluginResourceVersion` (the `resourceVersion` of the `Plugin` the controller read last; once it equals the `resourceVersion` of the `Plugin`, every `CheckRun` created from then on runs that version or a later one, so wait for it after changing a `Plugin`; empty until a `Plugin` was seen, and a missing `Plugin` leaves the last value), `active` (the number of `Pending` and `Running` runs), `lastScheduleTime`, `nextScheduleTime` (empty while the test is suspended or the schedule is invalid), `lastTrigger`, `summary` (`total`, `pass`, `fail`, `error`, `unknown`, `failing`), `nodes[]` and `conditions`.
+`status`: `observedGeneration`, `observedPluginResourceVersion` (the `resourceVersion` of the `Plugin` the controller read last; once it equals the `resourceVersion` of the `Plugin`, every `CheckRun` created from then on runs that version or a later one, so wait for it after changing a `Plugin`; empty until a `Plugin` was seen, and a missing `Plugin` leaves the last value), `active` (the number of `Pending` and `Running` runs), `lastScheduleTime`, `nextScheduleTime` (empty while the test is suspended or the schedule is invalid), `lastTrigger`, `summary` (`total`, `pass`, `fail`, `error`, `unknown`, `failing`), `nodes[]`, `nodesListed` (how many entries `nodes[]` holds), `nodesOmitted` (how many target nodes have no entry) and `conditions`.
 
 Each element of `status.nodes[]`: `name`, `verdict` (`Pass` / `Fail` / `Error`, empty - there were no runs yet), `failing`, `consecutiveFailures`, `consecutiveSuccesses`, `since` (when the current verdict streak began), `lastRunTime`, `lastRun`, `reason`, `summary`, `metrics` (the values of the latest run).
+
+On a large cluster a NodeTest keeps `nodes[]` at 1000 entries - the failing nodes first, then the rest by name - because a bigger status stops fitting into one API request; `summary` still counts every target, `nodesListed` and `nodesOmitted` say how the list is cut. For a node without an entry, its `CheckRun`s (label `nodehealth.io/node=<name>`) carry its runs; the `NodeHealth` of the node reports only the tests that list it.
 
 After a change to a `Plugin`, wait for `observedPluginResourceVersion` to equal the `resourceVersion` the `Plugin` has at that moment, not the one the update returned: right after a change of the spec the Plugin controller writes the status of the `Plugin`, which moves its `resourceVersion` on.
 
@@ -689,9 +691,10 @@ The label value is validated as a label value (≤63 characters, valid character
 | `PluginNotFound` | `Error` | The `Plugin` the test refers to does not exist. |
 | `InvalidParams` | `Error` | `spec.params` could not be parsed as an object. |
 | `NodeNotTargeted` | `Error` | Only with `--manual-runs-targets-only`: a manual `CheckRun` names a node its `NodeTest` does not target (`excludeNodes`, a control-plane node while `includeControlPlane` is `false`, a `nodeSelector` miss) or a node the engine does not know. |
+| `NotEngineMade` | `Error` | Only with `--manual-runs-targets-only`: the run claims `spec.trigger: Schedule` or `Trigger` but is not shaped like one the engine makes - a scheduled run without the name `<test>.<node>.<slot unix>` from its `spec.scheduledTime`, or a trigger run without the name `<test>.<node>.trg-<hash nonce>` for its `nodehealth.io/trigger` annotation. It takes no capacity and gets no Pod. |
 | `ImagePullBackOff`, `InvalidImageName`, `ErrImageNeverPull`, `CreateContainerConfigError`, `CreateContainerError` | `Error` | The container is in one of these waiting states: they do not resolve on their own, so the run fails immediately instead of waiting for the timeout. |
 
-`TestNotFound`, `NodeNotTargeted`, `PluginNotFound` and `InvalidParams` are detected at dispatch - in these cases no Pod is created at all. `InvalidOutput` also occurs when the plugin returned more than 128 metrics or a metric name longer than 128 characters. Longer text is cut instead of rejected: `summary` to 512 bytes, `details` to the first 32 entries with every text field cut at 256 bytes. The explanation of the reasons and what to do is in [docs/runbook.md](docs/runbook.md).
+`TestNotFound`, `NodeNotTargeted`, `NotEngineMade`, `PluginNotFound` and `InvalidParams` are detected at dispatch - in these cases no Pod is created at all (the two target reasons only with `--manual-runs-targets-only`). `InvalidOutput` also occurs when the plugin returned more than 128 metrics or a metric name longer than 128 characters. Longer text is cut instead of rejected: `summary` to 512 bytes, `details` to the first 32 entries with every text field cut at 256 bytes. The explanation of the reasons and what to do is in [docs/runbook.md](docs/runbook.md).
 
 ## Scheduler
 
@@ -783,7 +786,7 @@ Final phases do not change. Active runs (without `deletionTimestamp`) occupy the
 The dispatcher is part of `CheckRunReconciler`. It runs on every reconcile of a waiting (`Pending`) run - every 2 s while that run waits in the queue - and right after another run finishes:
 
 1. Counts the runs that are already `Running` and fills the budget with them.
-2. Collects the `Pending` runs; those whose `NodeTest` is deleted get `Error`/`TestNotFound` right away, and with `--manual-runs-targets-only` so do manual runs on a node the test does not target (`Error`/`NodeNotTargeted`). Sorts the candidates: `priority` descending → `metadata.creationTimestamp` ascending (FIFO) → namespace → name.
+2. Collects the `Pending` runs; those whose `NodeTest` is deleted get `Error`/`TestNotFound` right away, and with `--manual-runs-targets-only` so do runs the engine did not shape: manual runs on a node the test does not target (`Error`/`NodeNotTargeted`) and runs that claim `Schedule` or `Trigger` without the name of a slot or the nonce of a trigger (`Error`/`NotEngineMade`). Sorts the candidates: `priority` descending → `metadata.creationTimestamp` ascending (FIFO) → namespace → name.
 3. Walks the list and starts those for which all three conditions hold:
 
 ```text
@@ -793,6 +796,8 @@ maxConcurrent == 0  || running_of_test < maxConcurrent (spec.maxConcurrentRuns N
 ```
 
 A run that does not fit into the budget is simply skipped in this pass; the candidates after it (including those with a lower priority) are started if there is room for them. Dispatcher passes are serialized (a mutex), and the runs dispatched by this process are counted in the budget even if the controller cache has not seen their `Running` yet - so parallel reconciles do not exceed the limits. `Pending` runs with a missing `Plugin` or unparsable `params` get their final phase `Error` right there, before the Pod is created.
+
+At most one pass runs per 500 ms, whatever the number of waiting runs asks for passes: a reconcile that arrives inside this cooldown returns at once with the rest of it (plus a fixed per-run offset of up to 2 s, so the waiting runs do not all come back at once), takes no list and admits nothing; the next pass then runs and refills a freed slot. A run whose pass ran without room for it still comes back on the normal 2 s tick. A pass that just finished is followed by the next one at once if it was slow, and not earlier than 500 ms later if it was fast. The passes are counted in `node_health_engine_dispatch_passes_total` and timed in `node_health_engine_dispatch_duration_seconds`, so the bound is visible: about two passes a second per manager.
 
 The queue is exactly the set of `Pending` runs: `kubectl get nhrun -A` or the metric `node_health_engine_check_runs_active{phase="Pending"}`.
 
@@ -934,8 +939,10 @@ All the engine's own metrics have the prefix `node_health_engine_` and are regis
 | `node_health_engine_plugin_metric` | Gauge | `namespace`, `test`, `node`, `plugin`, `metric` | Metrics from the result of the latest run (`metric` is a key from `result.metrics`). Stale series are removed when the `NodeTest` is deleted. |
 | `node_health_engine_node_health` | Gauge | `node`, `health` | `1` for every node; `health`: `Healthy` / `Degraded` / `Unhealthy` / `Unknown`. Series of deleted nodes are removed. |
 | `node_health_engine_dispatch_capacity` | Gauge | `limit` | Effective dispatcher limits: `limit="global"`, `limit="per_node"`; `0` - no limit. |
+| `node_health_engine_dispatch_passes_total` | Counter | - | Dispatcher passes that ran. The cooldown of the dispatcher keeps this at about two a second per manager, whatever waits in the queue. |
+| `node_health_engine_dispatch_duration_seconds` | Histogram | - | How long one dispatcher pass took, from the cooldown check to the last admission. |
 
-Histograms: `_bucket`, `_sum`, `_count`. Buckets of `check_run_duration_seconds`: `0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300`; `check_run_queue_seconds`: `0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300`.
+Histograms: `_bucket`, `_sum`, `_count`. Buckets of `check_run_duration_seconds`: `0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300`; `check_run_queue_seconds`: `0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300`; `dispatch_duration_seconds`: `0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10`.
 
 ### PromQL
 
@@ -1157,6 +1164,8 @@ Upstream Kubernetes maintains the three most recent minor releases ([version ske
 1.38 gcr.io/k8s-staging-kind/node:v1.38.0
 ```
 
+The manager knows the same list: it reads the version of the API server once at startup and logs it (`Kubernetes server version`, with the minors of the list), and warns in the same log when the server runs a minor outside the range (`is outside the supported minors`); the list is a statement of support, not a gate, so the manager keeps running.
+
 `kindest/node` has no image for 1.38 yet: the file lists the staging image that kind `main` declares as its default since commit `e0225587` (`gcr.io/k8s-staging-kind/node:v1.38.0`). Every leg of CI runs the same kind binary, the release v0.33.0: it created a Ready three-node cluster from that staging image (server `v1.38.0`) when this matrix was set up, so no kind built from `main` is needed until a kind release ships a `kindest/node` image for 1.38.
 
 Where it is tested: the e2e workflow (`.github/workflows/test-e2e.yml`) reads the file and runs one `Run on kind (<minor>)` job per minor - cluster, images, deploy and the full integration suite - on every pull request and every push to `main`; the log of each leg carries the server version (`hack/e2e.sh` prints `==> Kubernetes <gitVersion> on cluster <name>` before the suite). Locally, one minor is chosen with `make e2e KIND_NODE_IMAGE=<image>` (or `make kind-up KIND_NODE_IMAGE=<image>` for a cluster you keep); `hack/k8s-versions.sh image <minor>` prints the image of a minor, `hack/k8s-versions.sh minors` the minors.
@@ -1169,32 +1178,35 @@ Before you change anything, read [CONTRIBUTING.md](CONTRIBUTING.md): how a defec
 
 ### Environment
 
-- Go 1.26+ (`go.mod`: `go 1.26.0`); CI installs Go from `go.mod`.
-- **golangci-lint v2.16.0** - the version for the Go 1.27 toolchain. It is pinned in the `Makefile` (`GOLANGCI_LINT_VERSION ?= v2.16.0`) and in `.custom-gcl.yml`; on the first run `make lint` downloads it to `bin/` and rebuilds it as a custom build with the `logcheck` plugin (`sigs.k8s.io/logtools/logcheck/gclplugin`), which checks logging calls against the Kubernetes logging conventions. The set of linters is `.golangci.yml`.
-- Docker, kind, kubectl - for e2e.
+- Go 1.26+ (`go.mod`: `go 1.26.0`, toolchain `go1.27.5`); CI installs Go from `go.mod`.
+- **golangci-lint v2.16.0** - the version is pinned in the `Makefile` (`GOLANGCI_LINT_VERSION ?= v2.16.0`) and in `.custom-gcl.yml`; on the first run `make lint` downloads it to `bin/` and rebuilds it as a custom build with the `logcheck` plugin, which checks logging calls against the Kubernetes logging conventions. The set of linters is `.golangci.yml`.
+- Docker, kind and kubectl - for e2e. `helm` is optional: without it the rendered chart is not validated by the e2e script and the Helm scenario of the suite skips itself.
 
 ### Commands
 
 | Command | What it does |
 |---|---|
+| `make help` | The list of all targets. |
 | `make build` | `manifests generate fmt vet`, then `bin/manager` (`CGO_ENABLED=0`). |
-| `make build-plugins` | `bin/plugin-taints`. |
-| `make test` | `manifests generate fmt vet`, then `go test ./... -coverprofile cover.out` - unit tests. |
+| `make build-plugins` | `fmt vet`, then the plugin binaries `bin/plugin-taints` and `bin/plugin-params`. |
+| `make test` | `manifests generate fmt vet`, then the unit tests with a coverage profile (`cover.out`) - it rewrites the generated files, so on a shared tree run `go test ./...` directly. |
+| `make fmt`, `make vet` | `go fmt` and `go vet` over the tree. |
 | `make lint`, `make lint-fix`, `make lint-config` | golangci-lint: check, fix, check the configuration. |
-| `make e2e` | `kind-up kind-load test-integration`: cluster, images, deploy, integration tests. |
-| `make test-integration` | Only `hack/e2e.sh` against a ready kind cluster. |
-| `make kind-up`, `make kind-down`, `make kind-load` | Create / delete the kind cluster `nhe`, build the images and load them into it. |
+| `make e2e` | `kind-up kind-load test-integration`: cluster (created when missing), images, deploy, integration tests. |
+| `make test-integration` | `hack/e2e.sh` against the ready kind cluster named by `KIND_CLUSTER`; deploys the engine first. |
+| `make kind-up`, `make kind-down` | Create / delete the kind cluster of `hack/kind/cluster.yaml` (`KIND_NODE_IMAGE` picks the node image). |
+| `make kind-load` | Build the images, pull `busybox` when it is missing, load all of them into every node of the cluster. |
 | `make docker-build`, `make docker-push`, `make docker-build-plugins` | Manager and plugin images. |
 | `make deploy`, `make undeploy`, `make install`, `make uninstall` | Kustomize deploy and removal; CRDs only. |
 | `make build-installer` | One `dist/install.yaml` with the CRDs and the Deployment. |
 | `make run` | Run the manager from the host against the current kubeconfig. |
 | `make manifests`, `make generate` | CRDs and RBAC from the markers; DeepCopy. |
-| `make help` | The list of all targets. |
+| `make kustomize`, `make controller-gen`, `make golangci-lint` | Download the pinned tools into `bin/` when they are missing. |
 
 ### Tests
 
-- **Unit** - `make test`; no cluster needed. The core logic is covered in `internal/engine/*_test.go`, the controllers are tested through the controller-runtime fake client (`internal/controller/reconciler_test.go`, `reconciler_extra_test.go`).
-- **Integration** - `test/integration/`, behind the `integration` build tag; a cluster with the deployed engine and the loaded images `nodehealth-engine/plugin-taints:dev` and `busybox:1.36` is needed.
+- **Unit** - `go test -race -count=1 ./...` (what CI runs; `make test` wraps it with the generated files and a coverage profile). No cluster needed. The core logic is covered in `internal/engine/*_test.go`, the controllers are tested through the controller-runtime fake client (`internal/controller/reconciler_test.go`, `reconciler_extra_test.go`).
+- **Integration** - `test/integration/`, behind the `integration` build tag. Needs an existing kind cluster with the engine deployed and the images `nodehealth-engine/plugin-taints:dev`, `nodehealth-engine/plugin-params:dev` and `busybox:1.36` loaded into its nodes - `make e2e` does all of it, or `make kind-up kind-load` first and then `make test-integration`.
 
 ```sh
 make e2e                                    # everything at once
@@ -1202,29 +1214,31 @@ make kind-load deploy                       # or prepare the cluster separately,
 go test -tags=integration -v -count=1 -timeout=10m ./test/integration/...
 ```
 
-Integration test variables: `INTEGRATION_NAMESPACE` (`nhe-it`), `TAINTS_PLUGIN_IMAGE` (`nodehealth-engine/plugin-taints:dev`), `BUSYBOX_IMAGE` (`busybox:1.36`), `SYSTEM_NAMESPACE` (`node-health-engine-system`), `KUBECONFIG`. Scenarios: `TestDynamicTaintsPluginLifecycle`, `TestExpectationsThresholdsActionsAndRecovery`, `TestQueuePriorityAndConcurrencyLimits`, `TestFailureModesTimeoutBadImageExitCodeAndInvalidOutput`, `TestManualRunTriggerIdempotencyHistoryGCAndPluginHotSwap`, `TestCRDValidationAndImmutability`, `TestControllerRestartPreservesState`.
+`hack/e2e.sh` (what `make test-integration` runs) creates no cluster: `KIND_CLUSTER` (default `nhe`) must name one, and the kubeconfig of that cluster is exported into a private file for the duration of the run - the kubeconfig of the user is neither read nor changed. `SKIP_BUILD=true` skips the build and the image load; the CRDs and the manager are (re)deployed on every invocation.
 
-CI (`.github/workflows/`): `test.yml` - `go test -race -count=1 ./...`; `lint.yml` - building golangci-lint, `make lint-config`, `make lint` and `helm lint charts/node-health-engine`; `test-e2e.yml` - `make e2e` on kind.
+Integration test variables (read by `TestMain` in `test/integration/helpers_test.go`): `INTEGRATION_NAMESPACE` (`nhe-it`), `TAINTS_PLUGIN_IMAGE` (`nodehealth-engine/plugin-taints:dev`), `PARAMS_PLUGIN_IMAGE` (`nodehealth-engine/plugin-params:dev`), `BUSYBOX_IMAGE` (`busybox:1.36`), `SYSTEM_NAMESPACE` (`node-health-engine-system`), `KUBECONFIG`. `HELM_CHART_DIR` points at the Helm chart and switches the Helm scenario on (`hack/e2e.sh` sets it when `helm` is on the host). The load scenario is opt-in: `LOAD_TEST=true` enables it and `LOAD_TESTS` sets how many NodeTests it creates (300 by default); it loads the cluster on purpose, so `make e2e` never sets either variable.
+
+CI (`.github/workflows/`): `test.yml` - `go test -race -count=1 ./...`, then `govulncheck`; `lint.yml` - building golangci-lint, `make lint-config`, `make lint`, `helm lint charts/node-health-engine` and `shellcheck hack/*.sh`; `test-e2e.yml` - one `Run on kind (<minor>)` job per minor of `hack/k8s-versions.txt` (see [Supported Kubernetes versions](#supported-kubernetes-versions)). Dependabot opens dependency pull requests weekly, one ecosystem for the Go module and one for the actions (`.github/dependabot.yml`).
 
 ### Code generation
 
 After editing `api/v1alpha1/*_types.go` or the RBAC markers in the controllers - `make manifests generate`. Generated files are not edited by hand: `config/crd/bases/`, `config/rbac/role.yaml`, `zz_generated.deepcopy.go`, `PROJECT`. The CRD copies in `charts/node-health-engine/crds/` and the manager rules in `charts/node-health-engine/templates/clusterrole.yaml` are synced with `config/` by hand.
-
 ## Repository layout
 
 ```text
 api/v1alpha1/                 CRD types with kubebuilder markers (+ zz_generated.deepcopy.go)
-cmd/main.go                   manager: flags, field indexes, controller registration, pprof
-docs/                         architecture, plugin contract, runbook for SRE
-internal/engine/              core without API calls: names, cron, queue budget, result parsing, Pod
-internal/controller/          four controllers and field indexes
-pkg/sdk/                      Go SDK for plugins
-plugins/taints/               built-in taints plugin and its manifests
-examples/                     ready-made examples: manual runs, priorities, schedules, actions, shell plugin
+cmd/main.go                   manager: flags, field indexes, controller registration, probes
+docs/                         architecture, plugin contract, writing-a-go-plugin, runbook for SRE
+internal/engine/              core without API calls: names, cron, queue budget, result parsing, Pod builder
+internal/controller/          the four reconcilers and the field indexes
+pkg/sdk/                      Go SDK for plugin authors
+plugins/taints/               the built-in taints plugin and its Dockerfile
+examples/                     commented walkthroughs: manual runs, priorities, schedules, actions, shell plugin
 config/                       Kustomize: crd/, rbac/, manager/, default/, prometheus/, network-policy/, samples/
 charts/node-health-engine/    Helm chart: crds/, templates/, files/, values.yaml
-test/integration/             integration tests (build tag `integration`)
-hack/                         e2e.sh, kind-load.sh, kind/cluster.yaml
+test/integration/             integration suite (build tag `integration`)
+test/plugins/params/          params plugin (`package main`): reports every param with the Go type it was read as
+hack/                         e2e.sh, kind-load.sh, k8s-versions.sh, kind/cluster.yaml
 ```
 
 More about how the controllers, the queue and the scheduler are designed is in [docs/architecture.md](docs/architecture.md).

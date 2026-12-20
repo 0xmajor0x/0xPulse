@@ -461,6 +461,23 @@ spec:
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
+              nodesListed:
+                description: |-
+                  NodesListed is how many entries nodes holds. It is lower than
+                  summary.total when the test targets more nodes than the status can
+                  carry.
+                format: int32
+                type: integer
+              nodesOmitted:
+                description: |-
+                  NodesOmitted is how many target nodes have no entry in nodes. The
+                  failing nodes are kept first, then the rest by name, so a node is left
+                  out only when the test targets more nodes than fit. The state of an
+                  omitted node is not recorded here: its runs are the CheckRuns labelled
+                  nodehealth.io/node=<name>, and the NodeHealth of the node reports the
+                  tests that list it.
+                format: int32
+                type: integer
               observedGeneration:
                 description: |-
                   ObservedGeneration is the most recent metadata.generation the controller

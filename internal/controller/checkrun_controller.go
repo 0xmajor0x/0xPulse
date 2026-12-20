@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"sync"
 	"time"
@@ -59,6 +60,12 @@ const (
 	// maxPodAttempts is how many Pods the engine creates for one run before
 	// it gives up.
 	maxPodAttempts = 3
+	// dispatchCooldown is the minimum time between two dispatch passes. Every
+	// waiting run would run a pass on each of its 2 s ticks, and each pass
+	// looks at every waiting run of the cluster, so a deep queue would pay
+	// for its length many times over. Two passes a second keep a slot that
+	// frees refilled quickly enough without that.
+	dispatchCooldown = 500 * time.Millisecond
 )
 
 // CheckRunReconciler reconciles a CheckRun object. It is both the queue
@@ -90,10 +97,17 @@ type CheckRunReconciler struct {
 	// Kubernetes API and is replaced in unit tests.
 	LogReader func(ctx context.Context, namespace, name string, opts *corev1.PodLogOptions) (io.ReadCloser, error)
 
-	// dispatchMu serializes dispatch so parallel reconciles cannot admit more
-	// runs than the concurrency limits while informer cache updates lag behind.
+	// now is the clock of the dispatcher. A nil clock is the wall clock;
+	// tests replace it to drive the cooldown deterministically.
+	now func() time.Time
+
+	// dispatchMu serializes dispatch and guards lastPass, so parallel
+	// reconciles cannot admit more runs than the concurrency limits while
+	// informer cache updates lag behind, and cannot run two passes inside the
+	// cooldown.
 	dispatchMu       sync.Mutex
 	admittedInFlight map[types.NamespacedName]struct{}
+	lastPass         time.Time
 }
 
 // +kubebuilder:rbac:groups=nodehealth.io,resources=checkruns,verbs=get;list;watch;patch
@@ -112,7 +126,8 @@ func (r *CheckRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 }
 
 // reconcile gives a Pending run a chance to be dispatched, looks after the
-// Pod of a Running run and does nothing for a final run.
+// Pod of a Running run and gives a final run without a controller owner its
+// adoption once more.
 func (r *CheckRunReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
@@ -120,12 +135,21 @@ func (r *CheckRunReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 	if err := r.Get(ctx, req.NamespacedName, &run); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	if !run.DeletionTimestamp.IsZero() || run.Status.Phase.Final() {
+	if !run.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, nil
+	}
+	if run.Status.Phase.Final() {
+		// The status write that made the run final woke this reconcile; it is
+		// the last chance to give the run its NodeTest as owner, so that the
+		// run is deleted together with the test.
+		if err := r.adoptFinal(ctx, &run); err != nil {
+			return ctrl.Result{}, err
+		}
 		return ctrl.Result{}, nil
 	}
 
 	if run.Status.Phase != v1alpha1.CheckRunRunning {
-		admitted, err := r.dispatch(ctx)
+		admitted, wait, err := r.dispatch(ctx)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -134,6 +158,13 @@ func (r *CheckRunReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 		// status write.
 		started, ok := admitted[req.NamespacedName]
 		if !ok {
+			if wait > 0 {
+				// The pass was throttled by the cooldown. Come back when the
+				// next one may run, with a fixed offset per run so that the
+				// waiting runs, all throttled to the same instant, do not
+				// arrive as one burst.
+				return ctrl.Result{RequeueAfter: wait + dispatchJitter(run.Namespace, run.Name)}, nil
+			}
 			// Still queued, or failed while being dispatched. Come back with
 			// the next tick.
 			return ctrl.Result{RequeueAfter: watchInterval}, nil
@@ -149,15 +180,58 @@ func (r *CheckRunReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 }
 
 // dispatch moves Pending runs to Running while the concurrency limits allow
-// it and returns the keys of the runs it dispatched. Pending runs that can
-// never be dispatched, because their NodeTest or Plugin is gone, because
-// their params can never reach a plugin, or because refuseUntargeted turns
-// them down, fail right away instead of waiting for capacity. Every refusal
-// goes through refuse, which writes it before the owner patch. The map holds
-// the runs that were dispatched, with their updated status.
-func (r *CheckRunReconciler) dispatch(ctx context.Context) (map[types.NamespacedName]*v1alpha1.CheckRun, error) {
+// it and returns the keys of the runs it dispatched, together with the time
+// the caller has to wait for the next pass: zero once a pass ran, the rest of
+// the cooldown while a pass is throttled. Pending runs that can never be
+// dispatched, because their NodeTest or Plugin is gone, because their params
+// can never reach a plugin, or because refuseUntargeted turns them down, fail
+// right away instead of waiting for capacity. Every refusal goes through
+// refuse, which writes it before the owner patch. The map holds the runs that
+// were dispatched, with their updated status.
+//
+// At most one pass runs per dispatchCooldown, whatever the number of waiting
+// runs asks for passes: a pass that started after less than the cooldown
+// returns at once with the remaining time and no list at all, and a pass that
+// runs sets lastPass to the time it started, so a slow pass is followed at
+// once by the next and a fast one not earlier than the cooldown later.
+func (r *CheckRunReconciler) dispatch(ctx context.Context) (map[types.NamespacedName]*v1alpha1.CheckRun, time.Duration, error) {
 	r.dispatchMu.Lock()
 	defer r.dispatchMu.Unlock()
+
+	start := r.clock()
+	if rest := dispatchCooldown - start.Sub(r.lastPass); rest > 0 {
+		return nil, rest, nil
+	}
+	r.lastPass = start
+	admitted, err := r.dispatchPass(ctx)
+	engine.ObserveDispatchPass(r.clock().Sub(start).Seconds())
+	return admitted, 0, err
+}
+
+// clock reads the reconciler's clock. A nil clock is the wall clock.
+func (r *CheckRunReconciler) clock() time.Time {
+	if r.now == nil {
+		return time.Now()
+	}
+	return r.now()
+}
+
+// dispatchJitter returns a fixed offset for one waiting run: FNV-1a over its
+// namespace and name, modulo the watch interval. A throttled pass sends every
+// waiting run back at the same instant; the offset spreads the requeues over
+// the interval that follows, so the next pass sees the runs one by one
+// instead of as one burst. The offset is a pure function of the run, so a
+// retried reconcile waits for the same moment.
+func dispatchJitter(namespace, name string) time.Duration {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(namespace))
+	_, _ = h.Write([]byte(name))
+	return time.Duration(h.Sum32()%uint32(watchInterval/time.Millisecond)) * time.Millisecond
+}
+
+// dispatchPass is one pass of the dispatcher, under the cooldown and the
+// mutex of dispatch.
+func (r *CheckRunReconciler) dispatchPass(ctx context.Context) (map[types.NamespacedName]*v1alpha1.CheckRun, error) {
 
 	var pending, running v1alpha1.CheckRunList
 	if err := r.List(ctx, &pending, client.MatchingFields{CheckRunPhaseIndex: string(v1alpha1.CheckRunPending)}); err != nil {
@@ -370,7 +444,7 @@ func (r *CheckRunReconciler) start(ctx context.Context, run *v1alpha1.CheckRun, 
 // created later under the same name. A run another controller owns is left
 // to it. The patch is best effort: when it fails the error is logged and the
 // run goes on all the same; while the run is active, the executor repeats
-// the patch on every pass.
+// the patch on every pass, and once the run is final, adoptFinal does.
 func (r *CheckRunReconciler) adopt(ctx context.Context, run *v1alpha1.CheckRun, test *v1alpha1.NodeTest) {
 	if metav1.GetControllerOf(run) != nil {
 		return
@@ -378,6 +452,29 @@ func (r *CheckRunReconciler) adopt(ctx context.Context, run *v1alpha1.CheckRun, 
 	if err := r.setOwner(ctx, run, test); err != nil {
 		logf.FromContext(ctx).Error(err, "Could not make the NodeTest the owner of the CheckRun", "checkRun", run.Name, "nodeTest", test.Name)
 	}
+}
+
+// adoptFinal makes the NodeTest the controller owner of a final run that has
+// none and returns the error of the patch. A final run is never active, so
+// the executor never looks at it again; the reconcile that the status write
+// of the refusal or of the outcome woke is the last chance, and a failed
+// patch is retried with the backoff of the controller — a conflict requeues
+// at once (requeueOnConflict). A run whose NodeTest is gone can never be
+// adopted: nothing is written and no error is returned, a retry could never
+// succeed. The status of the run is never touched here.
+func (r *CheckRunReconciler) adoptFinal(ctx context.Context, run *v1alpha1.CheckRun) error {
+	if metav1.GetControllerOf(run) != nil {
+		return nil
+	}
+	test := &v1alpha1.NodeTest{}
+	err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.Test}, test)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return r.setOwner(ctx, run, test)
 }
 
 // setOwner patches the NodeTest in as the controller owner of the run.
@@ -678,8 +775,9 @@ func (r *CheckRunReconciler) collect(ctx context.Context, run *v1alpha1.CheckRun
 		return err
 	}
 	// The run freed capacity: let the next ones through instead of waiting
-	// for their next tick.
-	if _, err := r.dispatch(ctx); err != nil {
+	// for their next tick. The cooldown wait is ignored here: the requeues of
+	// the waiting runs bring the next pass within the cooldown.
+	if _, _, err := r.dispatch(ctx); err != nil {
 		return err
 	}
 	return nil

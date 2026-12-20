@@ -35,7 +35,9 @@ import (
 
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/client-go/discovery"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
@@ -45,6 +47,7 @@ import (
 
 	nodehealthv1alpha1 "github.com/nodehealth-io/node-health-engine/api/v1alpha1"
 	"github.com/nodehealth-io/node-health-engine/internal/controller"
+	"github.com/nodehealth-io/node-health-engine/internal/engine"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -115,7 +118,10 @@ func main() {
 	}
 
 	managerOpts := managerOptions(metricsServerOptions, flags.probeAddr, flags.enableLeaderElection)
-	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), managerOpts)
+	cfg := ctrl.GetConfigOrDie()
+	logServerVersion(context.Background(), cfg)
+
+	mgr, err := ctrl.NewManager(cfg, managerOpts)
 	if err != nil {
 		setupLog.Error(err, "Failed to start manager")
 		os.Exit(1)
@@ -327,6 +333,48 @@ func managerOptions(metrics metricsserver.Options, probeAddr string, enableLeade
 		LeaderElectionReleaseOnCancel: true,
 		GracefulShutdownTimeout:       new(gracefulShutdownTimeout),
 	}
+}
+
+// serverVersionTimeout bounds the single read of the API server version at
+// startup: a discovery call that does not answer within 10 s must not delay
+// the start of the manager any longer.
+const serverVersionTimeout = 10 * time.Second
+
+// couldNotReadServerVersion is the line the manager logs when the version of
+// the API server cannot be read.
+const couldNotReadServerVersion = "Could not read the Kubernetes server version"
+
+// logServerVersion reads the version of the API server cfg points at once
+// and logs it against the minors the engine supports
+// (engine.SupportedKubernetesMinors), bounded to serverVersionTimeout. A
+// server outside the minors is logged with the message that says so, and
+// nothing else happens: the list is a statement of support, not a gate, and
+// the manager keeps running. When the version cannot be read, one line
+// carries the error and the manager starts anyway. The function never exits
+// and never retries.
+func logServerVersion(ctx context.Context, cfg *rest.Config) {
+	ctx, cancel := context.WithTimeout(ctx, serverVersionTimeout)
+	defer cancel()
+	discoveryClient, err := discovery.NewDiscoveryClientForConfig(cfg)
+	if err != nil {
+		setupLog.Info(couldNotReadServerVersion, "error", err)
+		return
+	}
+	version, err := discoveryClient.ServerVersionWithContext(ctx)
+	if err != nil {
+		setupLog.Info(couldNotReadServerVersion, "error", err)
+		return
+	}
+	// version.Info.GitVersion is a string: a server that leaves it out reads
+	// as the empty string here, which CheckKubernetesVersion reports as a
+	// version it cannot read.
+	gitVersion := version.GitVersion
+	ok, message := engine.CheckKubernetesVersion(gitVersion, engine.SupportedKubernetesMinors)
+	if !ok {
+		setupLog.Info(message, "gitVersion", gitVersion, "supported", engine.SupportedKubernetesMinors)
+		return
+	}
+	setupLog.Info("Kubernetes server version", "gitVersion", gitVersion, "supported", engine.SupportedKubernetesMinors)
 }
 
 // newDebugServer serves pprof on addr. It runs on every replica, not only

@@ -98,3 +98,35 @@ jobs:
 
       - name: Lint the chart
         run: helm lint charts/node-health-engine
+
+  shellcheck:
+    name: Shellcheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+        env:
+          # The repository uses SHA-256 object ids. actions/checkout runs
+          # `git init` without an object format, and a SHA-1 workspace cannot
+          # fetch it; git reads this variable when it initializes a repository.
+          GIT_DEFAULT_HASH: sha256
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      # shellcheck is not packaged for the runner; the PyPI package ships the
+      # pinned binary (shellcheck 0.12.0) as a wheel. A finding fails the job;
+      # an exclusion lives in the script it belongs to, as a
+      # `# shellcheck disable=` annotation with its reason, never here.
+      - name: Install shellcheck
+        run: pip install shellcheck-py==0.12.0.1
+
+      - name: Run shellcheck
+        run: shellcheck hack/*.sh

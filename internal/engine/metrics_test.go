@@ -42,6 +42,8 @@ const (
 	metricPluginMetric  = metricsPrefix + "plugin_metric"
 	metricNodeHealth    = metricsPrefix + "node_health"
 	metricDispatchLimit = metricsPrefix + "dispatch_capacity"
+	metricDispatchPass  = metricsPrefix + "dispatch_passes_total"
+	metricDispatchTook  = metricsPrefix + "dispatch_duration_seconds"
 )
 
 // The registry is shared by every test of the package, so each one reads
@@ -198,6 +200,7 @@ func exerciseEverySetter() {
 	}
 	SetDispatchCapacity(20, 2)
 	ObserveDispatch(run, 1)
+	ObserveDispatchPass(0.001)
 	ObserveRun(run, string(v1alpha1.TriggerSchedule), 1)
 	SetActive(1, 1)
 	SetTestStates(test, "echo")
@@ -220,6 +223,8 @@ func TestEngineMetricsAreRegisteredOnce(t *testing.T) {
 		{metricPluginMetric, dto.MetricType_GAUGE, []string{"namespace", "test", "node", "plugin", "metric"}},
 		{metricNodeHealth, dto.MetricType_GAUGE, []string{"node", "health"}},
 		{metricDispatchLimit, dto.MetricType_GAUGE, []string{"limit"}},
+		{metricDispatchPass, dto.MetricType_COUNTER, []string{}},
+		{metricDispatchTook, dto.MetricType_HISTOGRAM, []string{}},
 	}
 	known := map[string]bool{}
 	for _, w := range want {
@@ -255,7 +260,7 @@ func TestEngineMetricsAreRegisteredOnce(t *testing.T) {
 	// Registering the collectors again is refused instead of panicking, which
 	// is what a second init would run into.
 	for _, collector := range []prometheus.Collector{checkRunsTotal, checkRunDuration, checkRunQueue, checkRunsActive,
-		nodeVerdict, pluginMetric, nodeHealth, dispatchCapacity} {
+		nodeVerdict, pluginMetric, nodeHealth, dispatchCapacity, dispatchPasses, dispatchDuration} {
 		if err := metrics.Registry.Register(collector); err == nil {
 			t.Errorf("registering %T twice was accepted", collector)
 		}
@@ -332,6 +337,31 @@ func TestObserveDispatchRecordsTheQueueTime(t *testing.T) {
 	ObserveDispatch(run, 9)
 	if added = histogram(t, metricRunQueue, other).since(before); added.count != 1 || added.sum != 9 {
 		t.Errorf("queue time of the other test: %d observations adding up to %v, want 1 adding up to 9", added.count, added.sum)
+	}
+}
+
+// ObserveDispatchPass counts one call as one pass and records the duration
+// once. Both collectors carry no labels: the pass is a property of the
+// manager process, not of a test or a node.
+func TestObserveDispatchPassCountsAndTimesThePass(t *testing.T) {
+	labels := map[string]string{}
+
+	beforePasses := value(t, metricDispatchPass, labels)
+	beforeTook := histogram(t, metricDispatchTook, labels)
+	ObserveDispatchPass(0.25)
+
+	if got := value(t, metricDispatchPass, labels) - beforePasses; got != 1 {
+		t.Errorf("one call added %v to %s, want 1", got, metricDispatchPass)
+	}
+	added := histogram(t, metricDispatchTook, labels).since(beforeTook)
+	if added.count != 1 {
+		t.Errorf("one call added %d observations to %s, want 1", added.count, metricDispatchTook)
+	}
+	if got := added.buckets[0.25]; got != 1 {
+		t.Errorf("%d passes took at most 250ms, want 1", got)
+	}
+	if got := added.buckets[0.1]; got != 0 {
+		t.Errorf("%d passes took at most 100ms, want 0", got)
 	}
 }
 

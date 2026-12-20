@@ -272,11 +272,16 @@ func controlPlaneNodeName(t *testing.T) string {
 }
 
 // workerWithoutManager returns the first Ready worker that does not run a Pod
-// of the controller manager Deployment. The manager tolerates no taint, so a
-// NoExecute taint on its node evicts it, and the cluster has no active
-// manager until the replacement holds the leader lease. The first worker is
-// returned when the Deployment or its Pods cannot be read, or when every
-// worker runs a manager Pod.
+// of the controller manager Deployment. The manager tolerates every NoExecute
+// taint (not-ready and unreachable for 300 s, then a keyless Exists/NoExecute,
+// config/manager/manager.yaml), so an engine taint on its node no longer
+// evicts it. The helper still keeps the manager off the node under test: the
+// scenario taints that node with NoSchedule, which the manager does not
+// tolerate, so a manager Pod that restarts while the taint is on cannot be
+// replaced there and the leader lease moves in the middle of the test; its
+// restarts and logs also stay out of what the scenario measures. The first
+// worker is returned when the Deployment or its Pods cannot be read, or when
+// every worker runs a manager Pod.
 func workerWithoutManager(t *testing.T, workers []string) string {
 	t.Helper()
 	ctx := context.Background()
@@ -397,6 +402,29 @@ func waitForRunFinal(t *testing.T, name string, timeout time.Duration) *nodeheal
 		return run.Status.Phase.Final(), nil
 	})
 	return &run
+}
+
+// waitForRunOwner waits until the API server serves the CheckRun with its
+// NodeTest (the one named by spec.test) as its controller owner, and returns
+// the fresh object. The engine writes the refusal of a run first and patches
+// the owner in right after, so the object waitForRunFinal returns is a
+// snapshot that can fall between the two writes; assertions about ownership
+// read the run as it is served once the owner patch is in.
+func waitForRunOwner(t *testing.T, run *nodehealthv1alpha1.CheckRun,
+	timeout time.Duration) *nodehealthv1alpha1.CheckRun {
+	t.Helper()
+	key := types.NamespacedName{Namespace: run.Namespace, Name: run.Name}
+	desc := fmt.Sprintf("CheckRun %s to be owned by its NodeTest %q (the refusal is written before the owner patch)",
+		run.Name, run.Spec.Test)
+	var fresh nodehealthv1alpha1.CheckRun
+	waitUntil(t, timeout, desc, func() (bool, error) {
+		if err := k8sClient.Get(context.Background(), key, &fresh); err != nil {
+			return false, err
+		}
+		controller := metav1.GetControllerOf(&fresh)
+		return controller != nil && controller.Name == run.Spec.Test, nil
+	})
+	return &fresh
 }
 
 // waitForQueuedBehind waits for the state a queue scenario starts from: the

@@ -66,12 +66,22 @@ var (
 		Name: metricsPrefix + "dispatch_capacity",
 		Help: "Configured concurrency limits of the queue dispatcher; 0 means unlimited.",
 	}, []string{"limit"})
+	dispatchPasses = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: metricsPrefix + "dispatch_passes_total",
+		Help: "Dispatch passes the dispatcher ran: one walk over the Pending and Running runs of the queue.",
+	})
+	dispatchDuration = prometheus.NewHistogram(prometheus.HistogramOpts{
+		Name:    metricsPrefix + "dispatch_duration_seconds",
+		Help:    "How long one dispatch pass took, from the cooldown check to the last admission.",
+		Buckets: []float64{0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10},
+	})
 )
 
 func init() {
 	metrics.Registry.MustRegister(
 		checkRunsTotal, checkRunDuration, checkRunQueue, checkRunsActive,
 		nodeVerdict, pluginMetric, nodeHealth, dispatchCapacity,
+		dispatchPasses, dispatchDuration,
 	)
 }
 
@@ -85,6 +95,13 @@ func SetDispatchCapacity(global, perNode int) {
 // ObserveDispatch records that a run left the queue.
 func ObserveDispatch(run *v1alpha1.CheckRun, waited float64) {
 	checkRunQueue.WithLabelValues(run.Namespace, run.Spec.Test).Observe(waited)
+}
+
+// ObserveDispatchPass records that the dispatcher ran one pass of the queue
+// and how long the pass took.
+func ObserveDispatchPass(duration float64) {
+	dispatchPasses.Inc()
+	dispatchDuration.Observe(duration)
 }
 
 // CountRun counts a run that reached its final phase, by phase and reason.
