@@ -61,6 +61,9 @@ var (
 	busyboxImage    string
 	systemNamespace string
 	clusterRoleName string
+	// helmChartDir is the directory of the Helm chart, set by hack/e2e.sh when
+	// helm is on the host. The Helm scenario runs only when it is set.
+	helmChartDir string
 )
 
 func envOr(key, fallback string) string {
@@ -76,6 +79,7 @@ func TestMain(m *testing.M) {
 	busyboxImage = envOr("BUSYBOX_IMAGE", defaultBusyboxImage)
 	systemNamespace = envOr("SYSTEM_NAMESPACE", defaultSystemNamespace)
 	clusterRoleName = testNamespace + "-plugin-taints"
+	helmChartDir = envOr("HELM_CHART_DIR", "")
 
 	scheme := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
