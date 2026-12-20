@@ -1,0 +1,611 @@
+# The release workflow: a tag like v0.1.0 builds the manager and the two
+# plugin images for linux/amd64 and linux/arm64, pushes them to ghcr.io,
+# packages the Helm chart, renders the Kustomize install manifest, writes
+# the release notes and opens a DRAFT GitHub release with the chart, the
+# manifest and the SBOM of every image attached. Nothing is published and
+# the repository is never committed to: the owner reads the draft and
+# publishes it (docs/releasing.md).
+#
+# The three modes (issue #51):
+# - push of a v* tag: the full run. The images are pushed, the chart is
+#   pushed to the OCI repository of the chart, the draft release is created.
+# - pull_request, with paths limited to what this workflow reads: a dry run.
+#   Nothing is pushed, nothing is released; the image archives, their SBOMs,
+#   the chart, the manifest and the notes go into artifacts.
+# - workflow_dispatch with dry_run: true: the same dry run. With
+#   dry_run: false the run publishes, and it must run on a v* tag ref.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build, package and render only: nothing is pushed, no release is created"
+        type: boolean
+        default: true
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "hack/release-notes.sh"
+      - "cmd/release_notes_test.go"
+      - "Dockerfile"
+      - "plugins/taints/Dockerfile"
+      - "test/plugins/params/Dockerfile"
+      - "charts/0xpulse/**"
+      - "config/**"
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  REGISTRY: ghcr.io
+  # The image names and the OCI chart repository of the release decision
+  # (issue #51). Literals, not derived from github.repository: a GHCR path is
+  # lowercase, the repository name is not.
+  IMAGE_PREFIX: ghcr.io/0xmajor0x/0xpulse
+  CHART_OCI: oci://ghcr.io/0xmajor0x/charts
+
+jobs:
+  # One decision for every job of the run: the push of a v* tag publishes;
+  # a pull request and a dispatch with dry_run: true do not. It also derives
+  # the image tags: the exact tag, and v<major>.<minor>, v<major> and latest
+  # only for a plain v<major>.<minor>.<patch> (a release, not a test tag).
+  decide:
+    name: Decide the mode
+    # Deleting a ref is a push event too, and the checkout of the jobs that
+    # need this one would fail on the ref that is already gone. With the
+    # guard the run of a deletion skips itself instead.
+    if: ${{ github.event.deleted != true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      publish: ${{ steps.decide.outputs.publish }}
+      tag: ${{ steps.decide.outputs.tag }}
+      image_tags: ${{ steps.decide.outputs.image_tags }}
+    steps:
+      - name: Decide the publish mode and the image tags
+        id: decide
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          DRY_RUN_INPUT: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          publish=false
+          tag=""
+          if [[ "$EVENT" == "push" ]]; then
+            publish=true
+            tag="$REF_NAME"
+          elif [[ "$EVENT" == "workflow_dispatch" && "$DRY_RUN_INPUT" != "true" ]]; then
+            if [[ "$REF" == refs/tags/v* ]]; then
+              publish=true
+              tag="$REF_NAME"
+            else
+              echo "::error::workflow_dispatch with dry_run: false publishes a release and must run on a v* tag ref; run it with dry_run: true, or dispatch the tag itself"
+              exit 1
+            fi
+          fi
+          if [[ "$publish" == "true" ]]; then
+            if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::$tag is not a v<semver> tag: v<major>.<minor>.<patch> with an optional -suffix" >&2
+              exit 1
+            fi
+          fi
+          tags="$tag"
+          if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            minor="${tag%.*}"
+            major="${minor%.*}"
+            tags="$tag,$minor,$major,latest"
+          fi
+          {
+            echo "publish=$publish"
+            echo "tag=$tag"
+            echo "image_tags=$tags"
+          } >> "$GITHUB_OUTPUT"
+
+  # One leg per platform. The Dockerfiles copy prebuilt binaries out of bin/
+  # (the images carry the dependencies locked by go.mod, and no Go toolchain
+  # runs inside the image build), so the leg cross-compiles the three
+  # binaries for its platform first and builds each image from the repository
+  # checkout with exactly that bin/. In the publish mode the image is pushed
+  # by digest; the digest file is the input of the merge job. In the dry run
+  # nothing is pushed: every image is exported as an archive and scanned for
+  # its SBOM, and both go into artifacts.
+  build:
+    name: Build the images (${{ matrix.platform }})
+    needs: decide
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      # The pushes by digest of the publish mode; a dry run pushes nothing.
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - linux/amd64
+          - linux/arm64
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+        env:
+          # The repository uses SHA-256 object ids. actions/checkout runs
+          # `git init` without an object format, and a SHA-1 workspace cannot
+          # fetch it; git reads this variable when it initializes a repository.
+          GIT_DEFAULT_HASH: sha256
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      # What `make build` and `make build-plugins` build: CGO_ENABLED=0,
+      # -trimpath, the three binaries into bin/ (T1).
+      - name: Cross-compile the binaries of the platform
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          arch="${PLATFORM#*/}"
+          export CGO_ENABLED=0 GOOS=linux GOARCH="$arch"
+          go build -trimpath -o bin/manager ./cmd
+          go build -trimpath -o bin/plugin-taints ./plugins/taints
+          go build -trimpath -o bin/plugin-params ./test/plugins/params
+
+      - name: Name the platform
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: echo "PLATFORM_PAIR=${PLATFORM//\//-}" >> "$GITHUB_ENV"
+
+      - name: Prepare the build directories
+        run: mkdir -p "$RUNNER_TEMP/images" "$RUNNER_TEMP/digests" sbom
+
+      - name: Setup QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - name: Setup buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to ghcr.io
+        if: needs.decide.outputs.publish == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Provenance and SBOM attestations are off on purpose: they would turn
+      # the pushed platform image into an index and change the digest the
+      # merge job joins, and an attestation cannot go into a docker archive.
+      # The provenance of a release comes from actions/attest-build-provenance
+      # and its SBOM from syft, both in the merge job.
+      - name: Build and push the manager image by digest
+        id: build-manager
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ matrix.platform }}
+          provenance: false
+          sbom: false
+          outputs: ${{ needs.decide.outputs.publish == 'true' && format('type=image,name={0}/manager,push-by-digest=true,name-canonical=true,push=true', env.IMAGE_PREFIX) || format('type=docker,dest={0}/images/manager-{1}.tar', runner.temp, env.PLATFORM_PAIR) }}
+
+      - name: Build and push the taints plugin image by digest
+        id: build-plugin-taints
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./plugins/taints/Dockerfile
+          platforms: ${{ matrix.platform }}
+          provenance: false
+          sbom: false
+          outputs: ${{ needs.decide.outputs.publish == 'true' && format('type=image,name={0}/plugin-taints,push-by-digest=true,name-canonical=true,push=true', env.IMAGE_PREFIX) || format('type=docker,dest={0}/images/plugin-taints-{1}.tar', runner.temp, env.PLATFORM_PAIR) }}
+
+      - name: Build and push the params plugin image by digest
+        id: build-plugin-params
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./test/plugins/params/Dockerfile
+          platforms: ${{ matrix.platform }}
+          provenance: false
+          sbom: false
+          outputs: ${{ needs.decide.outputs.publish == 'true' && format('type=image,name={0}/plugin-params,push-by-digest=true,name-canonical=true,push=true', env.IMAGE_PREFIX) || format('type=docker,dest={0}/images/plugin-params-{1}.tar', runner.temp, env.PLATFORM_PAIR) }}
+
+      - name: Keep the digest of the manager
+        if: needs.decide.outputs.publish == 'true'
+        env:
+          DIGEST: ${{ steps.build-manager.outputs.digest }}
+        run: printf '%s\n' "$DIGEST" > "$RUNNER_TEMP/digests/manager-$PLATFORM_PAIR"
+
+      - name: Keep the digest of the taints plugin
+        if: needs.decide.outputs.publish == 'true'
+        env:
+          DIGEST: ${{ steps.build-plugin-taints.outputs.digest }}
+        run: printf '%s\n' "$DIGEST" > "$RUNNER_TEMP/digests/plugin-taints-$PLATFORM_PAIR"
+
+      - name: Keep the digest of the params plugin
+        if: needs.decide.outputs.publish == 'true'
+        env:
+          DIGEST: ${{ steps.build-plugin-params.outputs.digest }}
+        run: printf '%s\n' "$DIGEST" > "$RUNNER_TEMP/digests/plugin-params-$PLATFORM_PAIR"
+
+      - name: Scan the manager archive for its SBOM
+        if: needs.decide.outputs.publish != 'true'
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: docker-archive:${{ runner.temp }}/images/manager-${{ env.PLATFORM_PAIR }}.tar
+          format: spdx-json
+          output-file: sbom/manager-${{ env.PLATFORM_PAIR }}.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Scan the taints plugin archive for its SBOM
+        if: needs.decide.outputs.publish != 'true'
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: docker-archive:${{ runner.temp }}/images/plugin-taints-${{ env.PLATFORM_PAIR }}.tar
+          format: spdx-json
+          output-file: sbom/plugin-taints-${{ env.PLATFORM_PAIR }}.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Scan the params plugin archive for its SBOM
+        if: needs.decide.outputs.publish != 'true'
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: docker-archive:${{ runner.temp }}/images/plugin-params-${{ env.PLATFORM_PAIR }}.tar
+          format: spdx-json
+          output-file: sbom/plugin-params-${{ env.PLATFORM_PAIR }}.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Upload the digests
+        if: needs.decide.outputs.publish == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digests-${{ env.PLATFORM_PAIR }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+
+      - name: Upload the image archives and their SBOMs
+        if: needs.decide.outputs.publish != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: images-${{ env.PLATFORM_PAIR }}
+          path: |
+            ${{ runner.temp }}/images/*
+            sbom/*.spdx.json
+          if-no-files-found: error
+
+  # The publish mode only: the two platform digests of an image become one
+  # manifest list under every tag of the run, the provenance of the list is
+  # attested into the registry, and the SBOM of every image is scanned for
+  # the release.
+  merge:
+    name: Join the platforms and attest
+    needs: [decide, build]
+    if: needs.decide.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download the digests of the platform builds
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digests-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+
+      - name: Setup buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to ghcr.io
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Nothing is left to delete in the registry: the platform images were
+      # pushed without tags, so joining their digests is what creates the
+      # tags, and the digest of the manifest list is what the release names.
+      - name: Join the two platforms into one manifest list per image
+        id: join
+        env:
+          TAG: ${{ needs.decide.outputs.tag }}
+          IMAGE_TAGS: ${{ needs.decide.outputs.image_tags }}
+        run: |
+          set -euo pipefail
+          IFS=',' read -r -a tags <<< "$IMAGE_TAGS"
+          mkdir -p "$RUNNER_TEMP/final"
+          cd "$RUNNER_TEMP/digests"
+          for image in manager plugin-taints plugin-params; do
+            files=( "$image"-* )
+            if [[ "${#files[@]}" -ne 2 ]]; then
+              echo "::error::expected the digests of 2 platforms for $image, got ${#files[@]}" >&2
+              exit 1
+            fi
+            args=()
+            for f in "${files[@]}"; do
+              args+=("$IMAGE_PREFIX/$image@$(cat "$f")")
+            done
+            tag_args=()
+            for t in "${tags[@]}"; do
+              tag_args+=(-t "$IMAGE_PREFIX/$image:$t")
+            done
+            # imagetools create prints nothing on stdout (its progress goes
+            # to stderr), so the digest of the list is read back after the
+            # join, and the manifest and its platforms are printed for the
+            # log: the attestation and the SBOM below are bound to this
+            # digest, and the list must be the joined pair and nothing else.
+            docker buildx imagetools create "${tag_args[@]}" "${args[@]}"
+            digest="$(docker buildx imagetools inspect "$IMAGE_PREFIX/$image:$TAG" --format '{{.Manifest.Digest}}')"
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::could not read the digest of the manifest list back: '$digest'" >&2
+              exit 1
+            fi
+            printf '%s\n' "$digest" > "$RUNNER_TEMP/final/$image"
+            echo "$image manifest: $(docker buildx imagetools inspect "$IMAGE_PREFIX/$image:$TAG" --format '{{json .Manifest}}')"
+            # For an index the platforms of the entries are under
+            # .Manifest.Manifests; .Image is a map keyed by platform, and its
+            # .Manifests is nil.
+            platforms="$(docker buildx imagetools inspect "$IMAGE_PREFIX/$image:$TAG" --format '{{range .Manifest.Manifests}}{{.Platform.OS}}/{{.Platform.Architecture}}{{"\n"}}{{end}}' | LC_ALL=C sort | tr '\n' ' ')"
+            if [[ "$platforms" != "linux/amd64 linux/arm64 " ]]; then
+              echo "::error::$IMAGE_PREFIX/$image:$TAG lists [$platforms], want exactly linux/amd64 and linux/arm64" >&2
+              exit 1
+            fi
+            echo "$image $IMAGE_PREFIX/$image:$TAG = $digest ($platforms)"
+          done
+          {
+            echo "manager=$(cat "$RUNNER_TEMP/final/manager")"
+            echo "plugin_taints=$(cat "$RUNNER_TEMP/final/plugin-taints")"
+            echo "plugin_params=$(cat "$RUNNER_TEMP/final/plugin-params")"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Attest the provenance of the manager image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE_PREFIX }}/manager
+          subject-digest: ${{ steps.join.outputs.manager }}
+          push-to-registry: true
+
+      - name: Attest the provenance of the taints plugin image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE_PREFIX }}/plugin-taints
+          subject-digest: ${{ steps.join.outputs.plugin_taints }}
+          push-to-registry: true
+
+      - name: Attest the provenance of the params plugin image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE_PREFIX }}/plugin-params
+          subject-digest: ${{ steps.join.outputs.plugin_params }}
+          push-to-registry: true
+
+      - name: Prepare the SBOM directory
+        run: mkdir -p sbom
+
+      # syft reads the pushed image out of the registry (the action carries
+      # the login and prefixes the plain image reference with its own
+      # registry: source - an explicit prefix became registry:registry:...
+      # and failed the first tag run), so the SBOM describes the manifest
+      # list the release names, not a local rebuild.
+      - name: Scan the manager image
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ env.IMAGE_PREFIX }}/manager:${{ needs.decide.outputs.tag }}
+          format: spdx-json
+          output-file: sbom/manager.spdx.json
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ secrets.GITHUB_TOKEN }}
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Scan the taints plugin image
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ env.IMAGE_PREFIX }}/plugin-taints:${{ needs.decide.outputs.tag }}
+          format: spdx-json
+          output-file: sbom/plugin-taints.spdx.json
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ secrets.GITHUB_TOKEN }}
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Scan the params plugin image
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ env.IMAGE_PREFIX }}/plugin-params:${{ needs.decide.outputs.tag }}
+          format: spdx-json
+          output-file: sbom/plugin-params.spdx.json
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ secrets.GITHUB_TOKEN }}
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Upload the SBOMs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-sboms
+          path: sbom/*.spdx.json
+          if-no-files-found: error
+
+  # Both modes: the chart is packaged with the version of the tag, the
+  # Kustomize install manifest is rendered with the released manager image,
+  # and the release notes are written. Everything goes into one artifact;
+  # the release job attaches it to the draft.
+  assets:
+    name: Package the chart, render the manifest, write the notes
+    needs: decide
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The notes script walks the first-parent chain between two tags.
+          persist-credentials: false
+          fetch-depth: 0
+        env:
+          # The repository uses SHA-256 object ids. actions/checkout runs
+          # `git init` without an object format, and a SHA-1 workspace cannot
+          # fetch it; git reads this variable when it initializes a repository.
+          GIT_DEFAULT_HASH: sha256
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Setup Helm
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v3.22.2
+
+      - name: Package the chart with the version of the tag
+        env:
+          PUBLISH: ${{ needs.decide.outputs.publish }}
+          TAG: ${{ needs.decide.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p assets
+          # The chart version and the app version are the tag without its
+          # leading v (a dry run proves the packaging with a placeholder).
+          if [[ "$PUBLISH" == "true" ]]; then
+            version="${TAG#v}"
+          else
+            version="0.0.0-dryrun"
+          fi
+          helm package charts/0xpulse --version "$version" --app-version "$version"
+          mv "0xpulse-$version.tgz" assets/
+          echo "packaged 0xpulse-$version.tgz"
+
+      - name: Render the Kustomize install manifest with the released image
+        env:
+          PUBLISH: ${{ needs.decide.outputs.publish }}
+          TAG: ${{ needs.decide.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "$PUBLISH" == "true" ]]; then
+            image="$IMAGE_PREFIX/manager:$TAG"
+          else
+            image="$IMAGE_PREFIX/manager:dryrun"
+          fi
+          # The target renders config/default with `kustomize edit set
+          # image` on a temporary copy of config/, so the tree is not
+          # rewritten (the rule of `make deploy`).
+          make build-installer IMG="$image"
+          mv dist/install.yaml assets/install-kustomize.yaml
+          grep -F -m1 "image: $image" assets/install-kustomize.yaml
+
+      - name: Write the release notes
+        env:
+          PUBLISH: ${{ needs.decide.outputs.publish }}
+          TAG: ${{ needs.decide.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p assets
+          if [[ "$PUBLISH" == "true" ]]; then
+            # The newest tag that is not this one; empty when the release is
+            # the first tag of the repository, and the script then starts at
+            # the root commit.
+            prev="$(git tag --sort=v:refname | grep -Fxv "$TAG" | tail -n 1 || true)"
+            ./hack/release-notes.sh "$prev" "$TAG"
+          else
+            ./hack/release-notes.sh "" "$(git rev-parse HEAD)"
+          fi > assets/release-notes.md
+          cat assets/release-notes.md
+
+      - name: Upload the release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: assets/*
+          if-no-files-found: error
+
+  # The publish mode only: the chart goes to the OCI registry, and the draft
+  # release carries the notes as its body and the chart, the Kustomize
+  # install manifest and the SBOMs as its assets. The owner publishes it.
+  release:
+    name: Create the draft release
+    needs: [decide, merge, assets]
+    if: needs.decide.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      packages: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Setup Helm
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v3.22.2
+
+      - name: Download the release assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: assets
+
+      - name: Download the SBOMs of the images
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-sboms
+          path: sbom
+
+      - name: Push the chart to the OCI registry
+        env:
+          ACTOR: ${{ github.actor }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$TOKEN" | helm registry login ghcr.io -u "$ACTOR" --password-stdin
+          helm push assets/0xpulse-*.tgz "$CHART_OCI"
+          helm registry logout ghcr.io
+
+      - name: Create the draft release
+        env:
+          TAG: ${{ needs.decide.outputs.tag }}
+          PREFIX: ${{ env.IMAGE_PREFIX }}
+        run: |
+          set -euo pipefail
+          if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            latest_note="The workflow moved \`latest\` and the \`v<major>\` and \`v<major.minor>\` tags to the images of this release."
+          else
+            latest_note="The workflow did not move \`latest\`: the tag of this release carries a pre-release suffix."
+          fi
+          {
+            cat assets/release-notes.md
+            echo
+            echo "## Owner checklist"
+            echo
+            echo "- [ ] Read the notes above and publish the draft (Releases, edit the draft, Publish release)."
+            echo "- [ ] The four packages \`$PREFIX/manager\`, \`$PREFIX/plugin-taints\`, \`$PREFIX/plugin-params\` and \`ghcr.io/0xmajor0x/charts/0xpulse\` are private on their first publish: set the visibility of each to public once (package page, Package settings, Danger Zone, Change visibility)."
+            echo "- [ ] $latest_note"
+            echo "- [ ] Delete the image and chart versions of test releases: the token of this workflow cannot, it has no \`delete:packages\` scope."
+          } > body.md
+          gh release create "$TAG" --draft --verify-tag --title "0xPulse $TAG" --notes-file body.md
+          gh release upload "$TAG" assets/0xpulse-*.tgz assets/install-kustomize.yaml sbom/*.spdx.json
+          gh release view "$TAG" --json isDraft,assets,url
