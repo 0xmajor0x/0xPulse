@@ -368,7 +368,7 @@ curl -sk -H "Authorization: Bearer $TOKEN" https://localhost:8443/metrics | grep
 | `node_health_engine_check_runs_total` | Counter | `namespace, test, node, trigger, phase, reason` | Runs that reached a final phase (`Succeeded/Failed/Error/TimedOut`); the runs refused at dispatch count too — they never started and carry no duration. `reason` says why the run ended (empty for `Succeeded`). Series of a deleted test or node are cleaned up |
 | `node_health_engine_check_run_duration_seconds` | Histogram | `namespace, test, node` | From dispatch to the final phase; series of a deleted test or node are cleaned up |
 | `node_health_engine_check_run_queue_seconds` | Histogram | `namespace, test` | Waiting in the queue before dispatch; stale series are cleaned up when the NodeTest is deleted |
-| `node_health_engine_check_runs_active` | Gauge | `phase` | How many runs are `Pending`/`Running` now |
+| `node_health_engine_check_runs_active` | Gauge | `phase` | How many runs are `Pending`/`Running` now; true within one watch interval after a run finished. On a fresh start the gauge has no series until the first pass or the first finished run |
 | `node_health_engine_node_verdict` | Gauge (=1) | `namespace, test, node, verdict, failing` | One series per (test, node) pair; `verdict` = `Pass/Fail/Error/None`; series of a deleted test or node are cleaned up |
 | `node_health_engine_plugin_metric` | Gauge | `namespace, test, node, plugin, metric` | Values of plugin metrics (stale series are cleaned up when a NodeTest or the node is deleted) |
 | `node_health_engine_node_health` | Gauge (=1) | `node, health` | One series per node with its `Healthy/Degraded/Unhealthy/Unknown`; series of a deleted node are cleaned up |

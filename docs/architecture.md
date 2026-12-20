@@ -381,7 +381,7 @@ Properties:
 - **The targets-only flag is not a security boundary.** Under the flag every run the engine did not shape is refused (`NotEngineMade`), but the shape is no secret: the run name is a deterministic function of public fields and, for a trigger run, of the nonce whoever creates the run picks itself, so a hand-made run can carry the shape of an engine-made one. A run that is already `Running` is not touched either.
 - **When it runs.** On every reconcile of a `CheckRun` that is not `Running` yet (phase `""` or `Pending`: a create/update event and the 2 s tick; the reconcile of a `Running` run does not call the dispatcher), and also right after `collect`. A cooldown of 500 ms under `dispatchMu` keeps this at two passes a second per manager process, whatever the number of waiting runs: a call inside the cooldown takes no list at all and returns the remaining wait, and the calling reconcile comes back after that wait plus a fixed offset of the run (FNV-1a over namespace and name, modulo the watch interval), so the throttled runs do not arrive as one burst. A pass that ran and admitted nothing still sends the run back with the 2 s tick, and `collect` ignores the wait.
 - **The cooldown costs a little latency, not correctness.** A slot that frees is refilled by the requeues of the waiting runs within one cooldown plus one offset, so between 0.5 s and 2.5 s, and the refusals of a pass (`TestNotFound`, `NodeNotTargeted`, `NotEngineMade`, `PluginNotFound`, `InvalidParams`) are only delayed by it, never skipped.
-- **The metric is a snapshot.** `node_health_engine_check_runs_active` is published at the start of a pass and in `finish`; a pass that dispatches all `Pending` runs leaves "Pending: N" until the next pass. The passes themselves are counted in `node_health_engine_dispatch_passes_total` and timed in `node_health_engine_dispatch_duration_seconds` (section 8).
+- **The metric is a snapshot.** `node_health_engine_check_runs_active` is published at the start of a pass and by the final reconcile of a run, which repeats until the informer cache stopped listing the run; a pass that dispatches all `Pending` runs leaves "Pending: N" until a run finishes or the next pass. The passes themselves are counted in `node_health_engine_dispatch_passes_total` and timed in `node_health_engine_dispatch_duration_seconds` (section 8).
 
 ## 5. Scheduler
 
@@ -569,7 +569,7 @@ The flags, their defaults and their meaning are described in the [README](../REA
 | `node_health_engine_check_runs_total` | `record` via `engine.ObserveRun` / `engine.CountRun` | the run reached a final phase (one decided by the engine included); a run that never started — refused at dispatch — counts too, through `engine.CountRun` |
 | `node_health_engine_check_run_duration_seconds` | `engine.ObserveRun` | same place |
 | `node_health_engine_check_run_queue_seconds` | `engine.ObserveDispatch` | `start`: a run is dispatched |
-| `node_health_engine_check_runs_active` | `engine.SetActive` | start of a dispatcher pass and `finish` |
+| `node_health_engine_check_runs_active` | `engine.SetActive` | start of a dispatcher pass and the final reconcile of a run |
 | `node_health_engine_node_verdict` | `engine.SetTestStates` | end of the `NodeTest` reconcile (the series of the test are replaced as a whole) |
 | `node_health_engine_plugin_metric` | `engine.SetTestStates` | same place, from `status.nodes[].metrics` |
 | `node_health_engine_node_health` | `engine.SetNodeHealth` | end of the `NodeHealth` reconcile |
