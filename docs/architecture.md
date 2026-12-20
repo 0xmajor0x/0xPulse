@@ -80,6 +80,8 @@ Ownership is expressed through owner references, and deletion cascades without a
 - `NodeTest` → `CheckRun` (controller reference through `SetControllerReference`) → the plugin Pod (controller reference to the `CheckRun`);
 - `Node` → `NodeHealth` (a plain owner reference).
 
+Every controller reference is written with `blockOwnerDeletion: false` (`setControllerOwner`): under the `OwnerReferencesPermissionEnforcement` admission plugin (on by default on OpenShift) an owner reference that blocks deletion demands the `update` verb on the `finalizers` subresource of the owner, which the generated role does not grant, while the engine has no finalizer and never deletes in the foreground, so the ordering guarantee the field buys is not needed and the garbage collector cascades the deletions all the same.
+
 A manual `CheckRun` has no owner reference when it is created. At dispatch the engine makes its `NodeTest` the controller owner (`adopt`, called in the candidate loop of `dispatch` and again on every pass of the executor while the run is active; `setOwner` is the patch itself, a failure of it is logged and costs the run nothing), so the adopted run also goes away with the test. A run that `--manual-runs-targets-only` refuses (section 4.3) gets the same owner right after the refusal. A run that already has a different controller is left alone. A final run that still has no controller owner is adopted once more on its next reconcile, as long as its NodeTest exists (`adoptFinal`); the error of the patch is returned, so the retry comes back with the backoff of the controller, and only a run whose NodeTest is gone stays ownerless, because a retry could never succeed.
 
 ## 2. Components and data flow
