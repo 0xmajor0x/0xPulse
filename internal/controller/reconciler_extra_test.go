@@ -4069,6 +4069,26 @@ func mutate[T any](obj T, f func(T)) T {
 	return obj
 }
 
+// newTestQueue is a workqueue a watch test can drain.
+func newTestQueue() workqueue.TypedRateLimitingInterface[reconcile.Request] {
+	return workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
+}
+
+// drainQueue returns the names of the requests that are waiting on the queue.
+func drainQueue(t *testing.T, q workqueue.TypedRateLimitingInterface[reconcile.Request]) []string {
+	t.Helper()
+	var got []string
+	for q.Len() > 0 {
+		item, shutdown := q.Get()
+		if shutdown {
+			t.Fatal("the queue shut down under the test")
+		}
+		got = append(got, item.Name)
+		q.Done(item)
+	}
+	return got
+}
+
 // nodeTestEvents routes the NodeTest events to the NodeHealths: the listed
 // nodes, and every NodeHealth when the status leaves nodes out.
 func TestNodeTestEventsWakeTheNodeHealths(t *testing.T) {
@@ -4078,22 +4098,8 @@ func TestNodeTestEventsWakeTheNodeHealths(t *testing.T) {
 		objects = append(objects, &v1alpha1.NodeHealth{ObjectMeta: metav1.ObjectMeta{Name: name}})
 	}
 	h := nodeTestEvents{Client: newClient(t, objects...)}
-	newQueue := func() workqueue.TypedRateLimitingInterface[reconcile.Request] {
-		return workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
-	}
-	drain := func(t *testing.T, q workqueue.TypedRateLimitingInterface[reconcile.Request]) []string {
-		t.Helper()
-		var got []string
-		for q.Len() > 0 {
-			item, shutdown := q.Get()
-			if shutdown {
-				t.Fatal("the queue shut down under the test")
-			}
-			got = append(got, item.Name)
-			q.Done(item)
-		}
-		return got
-	}
+	newQueue := newTestQueue
+	drain := drainQueue
 	testWith := func(nodes []string, omitted int32) *v1alpha1.NodeTest {
 		test := &v1alpha1.NodeTest{ObjectMeta: metav1.ObjectMeta{Name: "t", Namespace: "ns"}}
 		for _, name := range nodes {
@@ -4259,6 +4265,88 @@ func TestNodeHealthIgnoresRunsOfAnotherNamespace(t *testing.T) {
 	check := health.Status.Checks[0]
 	if check.Namespace != "ns" || check.Name != "t" || check.Verdict != v1alpha1.VerdictFail || !check.Failing {
 		t.Errorf("check = %+v, want ns/t failing: the passing run of other/t must not count", check)
+	}
+}
+
+// The NodeHealth of a node the NodeTest stops targeting is reconciled away
+// (issue #102): the update of the test wakes the nodes of the old and the new
+// report, and the reconcile derives from the spec - the check of the test
+// goes, and with it the taint and the label of its actions, while everything
+// foreign on the node stays. An update that does not move the generation
+// wakes nobody.
+func TestNodeHealthOfANodeTheTestStopsTargeting(t *testing.T) {
+	ctx := context.Background()
+	at := time.Now().Add(-time.Minute).Truncate(time.Second)
+	foreign := corev1.Taint{Key: "dedicated", Value: "gpu", Effect: corev1.TaintEffectNoSchedule}
+	n := node("n1", map[string]string{"team": "infra", "pool": "one"})
+	n.Spec.Taints = []corev1.Taint{foreign}
+	test := newTest("ns", "t", func(test *v1alpha1.NodeTest) {
+		test.Spec.NodeSelector = map[string]string{"pool": "one"}
+		test.Spec.Actions.Taint = &v1alpha1.TaintAction{Key: "nodehealth.io/unhealthy"}
+		test.Spec.Actions.Label = &v1alpha1.LabelAction{Key: "nodehealth.io/state"}
+	})
+	test.Generation = 1
+	// The report the manager would have written: the failing node first.
+	test.Status.Nodes = []v1alpha1.NodeState{{Name: "n1", Verdict: v1alpha1.VerdictFail, Failing: true}}
+	test.Status.NodesListed = 1
+	c := newClient(t, n, test, failedRun("ns", "t", "n1", "t.n1.r1", at))
+	r := newNodeHealthReconciler(c)
+
+	// The failing test put its marks on the node and its check in the health.
+	expectReconcile(t, ctx, r, req("", "n1"), ctrl.Result{}, nil)
+	requireTaints(t, ctx, c, "n1", foreign,
+		corev1.Taint{Key: "nodehealth.io/unhealthy", Value: "ns.t", Effect: corev1.TaintEffectNoSchedule})
+	if labels := fetch(t, ctx, c, client.ObjectKey{Name: "n1"}, &corev1.Node{}).Labels; !hasLabels(labels, map[string]string{
+		"team": "infra", "nodehealth.io/state": engine.DefaultLabelValue,
+	}) {
+		t.Errorf("the labels of node n1 = %v, want the foreign one kept and the action applied", labels)
+	}
+	if health := requireHealth(t, ctx, c, "n1", v1alpha1.HealthUnhealthy, engine.ReasonFailingTests); health.Status.Failing != 1 {
+		t.Errorf("status = %+v, want the one check failing", health.Status)
+	}
+
+	// The test stops targeting the node: the generation moves, the manager
+	// drops the node from its report, and the update wakes exactly the node
+	// the old report listed.
+	next := test.DeepCopy()
+	next.Generation = 2
+	next.Spec.NodeSelector = map[string]string{"pool": "two"}
+	next.Status.Nodes = nil
+	next.Status.NodesListed = 0
+	if err := c.Update(ctx, next); err != nil {
+		t.Fatalf("updating the spec of the test: %v", err)
+	}
+	q := newTestQueue()
+	nodeTestEvents{Client: c}.Update(ctx, event.TypedUpdateEvent[client.Object]{ObjectOld: test, ObjectNew: next}, q)
+	if got := drainQueue(t, q); !slices.Equal(got, []string{"n1"}) {
+		t.Errorf("requests = %v, want only the node the old report listed", got)
+	}
+
+	// The reconcile of the node: the check of the test is gone, the health
+	// reads no tests, and the engine's marks are lifted from the node while
+	// the foreign ones stay.
+	expectReconcile(t, ctx, r, req("", "n1"), ctrl.Result{}, nil)
+	health := requireHealth(t, ctx, c, "n1", v1alpha1.HealthUnknown, engine.ReasonNoTests)
+	if health.Status.Tests != 0 || health.Status.Failing != 0 || len(health.Status.Checks) != 0 {
+		t.Errorf("status = %+v, want no check and no failing test", health.Status)
+	}
+	requireTaints(t, ctx, c, "n1", foreign)
+	labels := fetch(t, ctx, c, client.ObjectKey{Name: "n1"}, &corev1.Node{}).Labels
+	if _, still := labels["nodehealth.io/state"]; still {
+		t.Errorf("the label of the engine survived the lost test: %v", labels)
+	}
+	if labels["team"] != "infra" || labels["pool"] != "one" {
+		t.Errorf("the labels of node n1 = %v, want the foreign ones untouched", labels)
+	}
+
+	// A write that does not move the generation - a verdict-only status
+	// update - wakes nobody.
+	stale := next.DeepCopy()
+	stale.Status.Nodes = []v1alpha1.NodeState{{Name: "n1", Verdict: v1alpha1.VerdictPass}}
+	q = newTestQueue()
+	nodeTestEvents{Client: c}.Update(ctx, event.TypedUpdateEvent[client.Object]{ObjectOld: next, ObjectNew: stale}, q)
+	if got := drainQueue(t, q); len(got) != 0 {
+		t.Errorf("requests = %v, want none for an update that did not move the generation", got)
 	}
 }
 
