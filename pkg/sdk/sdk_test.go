@@ -233,3 +233,51 @@ func TestDecodeParamsRejectsUnknownKeysExactly(t *testing.T) {
 		t.Error("DecodeParams() accepted a pointer to a non-struct")
 	}
 }
+
+func TestDecodeParamsRejectsWrongCaseKeysInsideMapStructValues(t *testing.T) {
+	type inner struct {
+		MaxTaints int `json:"maxTaints"`
+	}
+	type config struct {
+		Groups  map[string]inner            `json:"groups"`
+		Ptrs    map[string]*inner           `json:"ptrs"`
+		Lists   map[string][]inner          `json:"lists"`
+		Nested  map[string]map[string]inner `json:"nested"`
+	}
+
+	badCases := map[string]map[string]any{
+		"wrong-case in map struct value": {
+			"groups": map[string]any{"ArbitraryKey": map[string]any{"maxtaints": float64(5)}},
+		},
+		"wrong-case in map pointer struct value": {
+			"ptrs": map[string]any{"k": map[string]any{"MAXTAINTS": float64(2)}},
+		},
+		"wrong-case in map slice struct value": {
+			"lists": map[string]any{"k": []any{map[string]any{"maxtaints": float64(3)}}},
+		},
+		"wrong-case in nested map struct value": {
+			"nested": map[string]any{"outer": map[string]any{"inner": map[string]any{"maxtaints": float64(4)}}},
+		},
+	}
+	for name, params := range badCases {
+		err := (&Input{Params: params}).DecodeParams(&config{})
+		if err == nil || !strings.Contains(err.Error(), "unknown field") {
+			t.Errorf("%s: DecodeParams() error = %v, want unknown field error", name, err)
+		}
+	}
+
+	var cfg config
+	err := (&Input{Params: map[string]any{
+		"groups": map[string]any{"Any-Case-Key": map[string]any{"maxTaints": float64(5)}},
+		"ptrs":   map[string]any{"p": map[string]any{"maxTaints": float64(2)}},
+		"lists":  map[string]any{"l": []any{map[string]any{"maxTaints": float64(3)}}},
+		"nested": map[string]any{"o": map[string]any{"i": map[string]any{"maxTaints": float64(4)}}},
+	}}).DecodeParams(&cfg)
+	if err != nil {
+		t.Fatalf("DecodeParams() unexpected error: %v", err)
+	}
+	if cfg.Groups["Any-Case-Key"].MaxTaints != 5 || cfg.Ptrs["p"].MaxTaints != 2 ||
+		cfg.Lists["l"][0].MaxTaints != 3 || cfg.Nested["o"]["i"].MaxTaints != 4 {
+		t.Errorf("DecodeParams() decoded unexpected values: %+v", cfg)
+	}
+}

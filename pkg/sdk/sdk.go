@@ -275,6 +275,20 @@ func checkValue(raw json.RawMessage, targetType reflect.Type, path string) error
 				return err
 			}
 		}
+	case reflect.Map:
+		if !strings.HasPrefix(trimmed, "{") {
+			return nil
+		}
+		var entries map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &entries); err != nil {
+			return fmt.Errorf("field %q: %w", path, err)
+		}
+		elemType := targetType.Elem()
+		for k, val := range entries {
+			if err := checkValue(val, elemType, fmt.Sprintf("%s[%q]", path, k)); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
