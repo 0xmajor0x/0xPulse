@@ -77,6 +77,15 @@ type CheckRunReconciler struct {
 	Scheme   *runtime.Scheme
 	Recorder record.EventRecorder
 
+	// APIReader reads straight from the API server, without the informer
+	// cache. The dispatcher uses it to confirm a miss of the cache before the
+	// miss counts as a deletion: a run is refused as TestNotFound,
+	// PluginNotFound or NodeNotTargeted only when the API server does not
+	// have the object either. A nil reader behaves as before (the cache
+	// decides), so a reconciler built without one keeps working and does not
+	// panic.
+	APIReader client.Reader
+
 	// MaxConcurrentRuns limits the runs that are Running at the same time
 	// across all NodeTests. Zero means unlimited.
 	MaxConcurrentRuns int
@@ -150,6 +159,16 @@ func (r *CheckRunReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 		// here.
 		if err := r.cleanupFinalPod(ctx, &run); err != nil {
 			return ctrl.Result{}, err
+		}
+		// The two lists of refreshActive come from the informer cache, which
+		// lags behind the status write that made the run final (T8): a
+		// refresh taken in the reconcile that wrote the status reads the
+		// past, and the gauge would keep counting this run as active. Repeat
+		// until the cache stopped listing the run; that is the moment the
+		// picture is right. A list that failed published nothing and reports
+		// the run as gone, which ends the loop here.
+		if r.refreshActive(ctx, req.NamespacedName) {
+			return ctrl.Result{RequeueAfter: watchInterval}, nil
 		}
 		return ctrl.Result{}, nil
 	}
@@ -386,14 +405,32 @@ func (r *CheckRunReconciler) candidatesOf(ctx context.Context, pending []v1alpha
 	return candidates, nil
 }
 
-// lookupPlugin returns the Plugin of a test, or nil when it does not exist.
+// getConfirmed reads obj at key, first from the informer cache. A NotFound
+// of the cache is confirmed with one read through the APIReader before it
+// counts as a deletion: the cache lags behind the API server (T8), and a run
+// whose NodeTest, Plugin or Node is still on its way into the cache must not
+// be refused for the miss. The error returned is NotFound only when the API
+// server said so too (or when there is no APIReader, in which case the cache
+// decides, as it always has).
+func (r *CheckRunReconciler) getConfirmed(ctx context.Context, key types.NamespacedName, obj client.Object) error {
+	err := r.Get(ctx, key, obj)
+	if apierrors.IsNotFound(err) && r.APIReader != nil {
+		err = r.APIReader.Get(ctx, key, obj)
+	}
+	return err
+}
+
+// lookupPlugin returns the Plugin of a test, or nil when it does not exist:
+// a miss of the informer cache is confirmed with the API server before it
+// counts as one, and an object only the API server has is used for this pass
+// and put into the cache of the pass.
 func (r *CheckRunReconciler) lookupPlugin(ctx context.Context, namespace, name string, cache map[types.NamespacedName]*v1alpha1.Plugin) (*v1alpha1.Plugin, error) {
 	key := types.NamespacedName{Namespace: namespace, Name: name}
 	if plugin, ok := cache[key]; ok {
 		return plugin, nil
 	}
 	plugin := &v1alpha1.Plugin{}
-	err := r.Get(ctx, key, plugin)
+	err := r.getConfirmed(ctx, key, plugin)
 	if apierrors.IsNotFound(err) {
 		cache[key] = nil
 		return nil, nil
@@ -405,14 +442,17 @@ func (r *CheckRunReconciler) lookupPlugin(ctx context.Context, namespace, name s
 	return plugin, nil
 }
 
-// lookupTest returns the NodeTest of a run, or nil when it was deleted.
+// lookupTest returns the NodeTest of a run, or nil when it does not exist:
+// a miss of the informer cache is confirmed with the API server before it
+// counts as one, and an object only the API server has is used for this pass
+// and put into the cache of the pass.
 func (r *CheckRunReconciler) lookupTest(ctx context.Context, run *v1alpha1.CheckRun, cache map[types.NamespacedName]*v1alpha1.NodeTest) (*v1alpha1.NodeTest, error) {
 	key := types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.Test}
 	if test, ok := cache[key]; ok {
 		return test, nil
 	}
 	test := &v1alpha1.NodeTest{}
-	err := r.Get(ctx, key, test)
+	err := r.getConfirmed(ctx, key, test)
 	if apierrors.IsNotFound(err) {
 		cache[key] = nil
 		return nil, nil
@@ -466,14 +506,16 @@ func (r *CheckRunReconciler) adopt(ctx context.Context, run *v1alpha1.CheckRun, 
 // of the refusal or of the outcome woke is the last chance, and a failed
 // patch is retried with the backoff of the controller — a conflict requeues
 // at once (requeueOnConflict). A run whose NodeTest is gone can never be
-// adopted: nothing is written and no error is returned, a retry could never
-// succeed. The status of the run is never touched here.
+// adopted: the miss of the cache is confirmed with the API server first
+// (getConfirmed), and only a NotFound of both ends the pass without a write
+// and without an error, because a retry could never succeed. The status of
+// the run is never touched here.
 func (r *CheckRunReconciler) adoptFinal(ctx context.Context, run *v1alpha1.CheckRun) error {
 	if metav1.GetControllerOf(run) != nil {
 		return nil
 	}
 	test := &v1alpha1.NodeTest{}
-	err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.Test}, test)
+	err := r.getConfirmed(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.Test}, test)
 	if apierrors.IsNotFound(err) {
 		return nil
 	}
@@ -558,15 +600,17 @@ func (r *CheckRunReconciler) refuse(ctx context.Context, run *v1alpha1.CheckRun,
 // Nothing happens while ManualTargetsOnly is off, and runs the engine
 // scheduled itself are not checked: they come from the target list.
 //
-// The node is read from the informer cache, and a node the engine does not
-// know is not a target either. The returned error kept the engine from
-// deciding, that is the node could not be read.
+// The node is read from the informer cache, and a miss of the cache is
+// confirmed with the API server before the node counts as unknown: the note
+// "(the engine does not know the node)" is written only when the API server
+// says NotFound too. The returned error kept the engine from deciding, that
+// is the node could not be read.
 func (r *CheckRunReconciler) refuseUntargeted(ctx context.Context, run *v1alpha1.CheckRun, test *v1alpha1.NodeTest) (bool, error) {
 	if !r.ManualTargetsOnly || run.Spec.Trigger != v1alpha1.TriggerManual {
 		return false, nil
 	}
 	node := &corev1.Node{}
-	err := r.Get(ctx, types.NamespacedName{Name: run.Spec.Node}, node)
+	err := r.getConfirmed(ctx, types.NamespacedName{Name: run.Spec.Node}, node)
 	note := ""
 	switch {
 	case apierrors.IsNotFound(err):
@@ -686,9 +730,25 @@ func (r *CheckRunReconciler) execute(ctx context.Context, run *v1alpha1.CheckRun
 		return r.ensurePod(ctx, run, test, plugin, settings)
 	case err != nil:
 		return err
-	case !pod.DeletionTimestamp.IsZero():
-		// The Pod is going away; the next look either finds it gone and
-		// recreates it, or sees the run time out.
+	}
+
+	// The deadline is judged before anything else is decided about the Pod: a
+	// Pod that is being deleted — a drain, an eviction, a manual delete — can
+	// stay in Terminating indefinitely, and a run that waited for it past the
+	// deadline would hold its queue slot forever (#103).
+	elapsed := time.Since(startedAt(run))
+	if !pod.DeletionTimestamp.IsZero() {
+		if elapsed > settings.Timeout+podGrace {
+			if err := r.finish(ctx, run, v1alpha1.CheckRunTimedOut, engine.ReasonDeadlineExceeded,
+				fmt.Sprintf("the plugin Pod is being deleted and did not go away within %s", settings.Timeout)); err != nil {
+				return err
+			}
+			return r.cleanupFailedPod(ctx, pod)
+		}
+		// Inside the deadline the Pod is waited for: once it is gone it is
+		// recreated (ensurePod, PodLost after three attempts). PodStuck and
+		// the fatal waiting reasons do not apply — the Pod is not stuck, it is
+		// on its way out — and the next Pod is judged by them.
 		return nil
 	}
 
@@ -696,7 +756,6 @@ func (r *CheckRunReconciler) execute(ctx context.Context, run *v1alpha1.CheckRun
 		return r.collect(ctx, run, test, pod)
 	}
 
-	elapsed := time.Since(startedAt(run))
 	if reason := engine.FatalWaitingReason(pod); reason != "" {
 		if err := r.finish(ctx, run, v1alpha1.CheckRunError, reason, waitingMessage(pod)); err != nil {
 			return err
@@ -837,21 +896,37 @@ func (r *CheckRunReconciler) finish(ctx context.Context, run *v1alpha1.CheckRun,
 		return err
 	}
 	r.record(run)
-	r.refreshActive(ctx)
 	return nil
 }
 
-// refreshActive updates the active CheckRuns gauge without acquiring the
-// dispatch budget.
-func (r *CheckRunReconciler) refreshActive(ctx context.Context) {
+// refreshActive republishes the active-runs gauge from the phase index and
+// reports whether the run with the given key is still listed as pending or
+// running. It is called from the final branch of reconcile: the lists come
+// from the informer cache, which lags behind the status write that made the
+// run final (T8), so the caller repeats until the run dropped out of both
+// lists. A list that fails publishes nothing and reports false, which ends
+// the loop; the next dispatcher pass or the next finished run publishes
+// again.
+func (r *CheckRunReconciler) refreshActive(ctx context.Context, key types.NamespacedName) bool {
 	var pending, running v1alpha1.CheckRunList
 	if err := r.List(ctx, &pending, client.MatchingFields{CheckRunPhaseIndex: string(v1alpha1.CheckRunPending)}); err != nil {
-		return
+		return false
 	}
 	if err := r.List(ctx, &running, client.MatchingFields{CheckRunPhaseIndex: string(v1alpha1.CheckRunRunning)}); err != nil {
-		return
+		return false
 	}
 	engine.SetActive(len(pending.Items), len(running.Items))
+	for i := range pending.Items {
+		if client.ObjectKeyFromObject(&pending.Items[i]) == key {
+			return true
+		}
+	}
+	for i := range running.Items {
+		if client.ObjectKeyFromObject(&running.Items[i]) == key {
+			return true
+		}
+	}
+	return false
 }
 
 // record exports the outcome of a finalised run to Prometheus and Events.

@@ -417,7 +417,7 @@ The `value` of a taint and of a label must match the pattern of a valid label va
 
 Each element of `status.nodes[]`: `name`, `verdict` (`Pass` / `Fail` / `Error`, empty - there were no runs yet), `failing`, `consecutiveFailures`, `consecutiveSuccesses`, `since` (when the current verdict streak began), `lastRunTime`, `lastRun`, `reason`, `summary`, `metrics` (the values of the latest run).
 
-On a large cluster a NodeTest keeps `nodes[]` at 1000 entries - the failing nodes first, then the rest by name - because a bigger status stops fitting into one API request; `summary` still counts every target, `nodesListed` and `nodesOmitted` say how the list is cut. For a node without an entry, its `CheckRun`s (label `nodehealth.io/node=<name>`) carry its runs; the `NodeHealth` of the node reports only the tests that list it.
+On a large cluster a NodeTest keeps `nodes[]` at 1000 entries - the failing nodes first, then the rest by name - because a bigger status stops fitting into one API request; `summary` still counts every target, `nodesListed` and `nodesOmitted` say how the list is cut. The report is only a report: the `NodeHealth` of every node carries every test that targets it, listed or not, derived from the finished runs of the node; a node without an entry reads its runs from its `CheckRun`s (label `nodehealth.io/node=<name>`).
 
 After a change to a `Plugin`, wait for `observedPluginResourceVersion` to equal the `resourceVersion` the `Plugin` has at that moment, not the one the update returned: right after a change of the spec the Plugin controller writes the status of the `Plugin`, which moves its `resourceVersion` on.
 
@@ -732,6 +732,8 @@ Applies when the node already has an active (`Pending` or `Running`) run of *thi
 | `Replace` | The active run is deleted, a new one is created. |
 | `Allow` | One more run is created. |
 
+A trigger annotation that fires in the same reconcile that schedules a cron slot is judged against the run of that slot: `Forbid` skips the trigger (the nonce is consumed anyway), `Replace` deletes the run of the slot, `Allow` creates both.
+
 ### suspend
 
 `spec.suspend: true` stops scheduling: no new cron runs are created, `status.nextScheduleTime` is empty. Active runs continue, the node status and the actions do not change, and the trigger annotation still works. After it is lifted, one catch-up is made for the most recent missed slot (within `startingDeadlineSeconds`).
@@ -936,7 +938,7 @@ All the engine's own metrics have the prefix `node_health_engine_` and are regis
 | `node_health_engine_check_runs_total` | Counter | `namespace`, `test`, `node`, `trigger`, `phase`, `reason` | Runs that reached a final phase, the ones refused at dispatch included. `trigger`: `Schedule` / `Trigger` / `Manual`; `phase`: `Succeeded` / `Failed` / `Error` / `TimedOut`; `reason`: why the run ended, empty for `Succeeded`. Series of a deleted test or node are removed. |
 | `node_health_engine_check_run_duration_seconds` | Histogram | `namespace`, `test`, `node` | Time from dispatch to the final phase. Series of a deleted test or node are removed. |
 | `node_health_engine_check_run_queue_seconds` | Histogram | `namespace`, `test` | Time in the queue before dispatch. Stale series are removed when the `NodeTest` is deleted. |
-| `node_health_engine_check_runs_active` | Gauge | `phase` | How many `Pending` and `Running` runs the dispatcher saw in the latest pass (a snapshot at the start of the pass). |
+| `node_health_engine_check_runs_active` | Gauge | `phase` | How many `Pending` and `Running` runs there are; exact within one watch interval (2 s) after a run finished. |
 | `node_health_engine_node_verdict` | Gauge | `namespace`, `test`, `node`, `verdict`, `failing` | `1` for each (test, node) pair. `verdict`: `Pass` / `Fail` / `Error` / `None` (no finished run); `failing`: `true` / `false`. Series of a deleted test or node are removed. |
 | `node_health_engine_plugin_metric` | Gauge | `namespace`, `test`, `node`, `plugin`, `metric` | Metrics from the result of the latest run (`metric` is a key from `result.metrics`). Stale series are removed when the `NodeTest` or the node is deleted. |
 | `node_health_engine_node_health` | Gauge | `node`, `health` | `1` for every node; `health`: `Healthy` / `Degraded` / `Unhealthy` / `Unknown`. Series of deleted nodes are removed. |
@@ -1222,7 +1224,7 @@ go test -tags=integration -v -count=1 -timeout=10m ./test/integration/...
 
 Integration test variables (read by `TestMain` in `test/integration/helpers_test.go`): `INTEGRATION_NAMESPACE` (`nhe-it`), `TAINTS_PLUGIN_IMAGE` (`nodehealth-engine/plugin-taints:dev`), `PARAMS_PLUGIN_IMAGE` (`nodehealth-engine/plugin-params:dev`), `BUSYBOX_IMAGE` (`busybox:1.36`), `SYSTEM_NAMESPACE` (`node-health-engine-system`), `KUBECONFIG`. `HELM_CHART_DIR` points at the Helm chart and switches the Helm scenario on (`hack/e2e.sh` sets it when `helm` is on the host). The load scenario is opt-in: `LOAD_TEST=true` enables it and `LOAD_TESTS` sets how many NodeTests it creates (300 by default); it loads the cluster on purpose, so `make e2e` never sets either variable.
 
-CI (`.github/workflows/`): `test.yml` - `go test -race -count=1 ./...`, then `govulncheck`; `lint.yml` - building golangci-lint, `make lint-config`, `make lint`, `helm lint charts/node-health-engine` and `shellcheck hack/*.sh`; `test-e2e.yml` - one `Run on kind (<minor>)` job per minor of `hack/k8s-versions.txt` (see [Supported Kubernetes versions](#supported-kubernetes-versions)). Dependabot opens dependency pull requests weekly, one ecosystem for the Go module and one for the actions (`.github/dependabot.yml`).
+CI (`.github/workflows/`): `test.yml` - `go test -race -count=1 ./...`, then `govulncheck`; `lint.yml` - building golangci-lint, `make lint-config`, `make lint`, `helm lint charts/node-health-engine` and `shellcheck hack/*.sh`; `test-e2e.yml` - one `Run on kind (<minor>)` job per minor of `hack/k8s-versions.txt` (see [Supported Kubernetes versions](#supported-kubernetes-versions)); `dependencies.yml` - the daily report issue `Dependency report: vulnerabilities or drift`, whose body carries the outputs of both checks under one budget of 65000 bytes (the logs share it and are cut at a line boundary when they exceed their share, and the body says so), with the step failing loudly when the create or the edit fails. Dependabot opens dependency pull requests weekly, one ecosystem for the Go module and one for the actions (`.github/dependabot.yml`).
 
 ### Code generation
 

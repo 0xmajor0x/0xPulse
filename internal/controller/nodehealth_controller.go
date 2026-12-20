@@ -26,14 +26,12 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
-	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/nodehealth-io/node-health-engine/api/v1alpha1"
 	"github.com/nodehealth-io/node-health-engine/internal/engine"
@@ -51,6 +49,7 @@ type NodeHealthReconciler struct {
 // +kubebuilder:rbac:groups=nodehealth.io,resources=nodehealths,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups=nodehealth.io,resources=nodehealths/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=nodehealth.io,resources=nodetests,verbs=get;list;watch
+// +kubebuilder:rbac:groups=nodehealth.io,resources=checkruns,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 
@@ -60,7 +59,11 @@ func (r *NodeHealthReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 }
 
 // reconcile aggregates the tests of the node named in the request and
-// applies the actions of the tests it is failing.
+// applies the actions of the tests it is failing. The state of every test is
+// derived from the finished runs of the node - the CheckRuns the spec.node
+// index lists, judged the way the NodeTest controller judges them - so a
+// node the status report of a test leaves out (status.nodes[] is capped,
+// issue #80) keeps its check, its health and its actions (#90).
 func (r *NodeHealthReconciler) reconcile(ctx context.Context, req ctrl.Request) error {
 	key := req.NamespacedName
 
@@ -81,14 +84,27 @@ func (r *NodeHealthReconciler) reconcile(ctx context.Context, req ctrl.Request) 
 		return err
 	}
 
+	// The finished runs of this node, in every namespace: NodeHealth is
+	// cluster-scoped and the tests of several namespaces run on one node.
+	var runs v1alpha1.CheckRunList
+	if err := r.List(ctx, &runs, client.MatchingFields{CheckRunNodeIndex: node.Name}); err != nil {
+		return err
+	}
+	history := historyByTest(runs.Items)
+
 	status := v1alpha1.NodeHealthStatus{}
 	plan := engine.NodePlan{}
 	for i := range tests.Items {
 		test := &tests.Items[i]
-		state, ok := stateOnNode(test, node.Name)
-		if !ok {
+		// A test counts for the node when it targets it, whether or not the
+		// node has an entry in its status report.
+		if !engine.Targets(&node, &test.Spec) {
 			continue
 		}
+		runsOfTest := history[client.ObjectKey{Namespace: test.Namespace, Name: test.Name}]
+		engine.SortRuns(runsOfTest)
+		settings := engine.SettingsOf(test)
+		state := engine.DeriveNodeState(runsOfTest, settings.FailureThreshold, settings.SuccessThreshold)
 		status.Tests++
 		status.Checks = append(status.Checks, v1alpha1.NodeCheckState{
 			Namespace:   test.Namespace,
@@ -166,15 +182,22 @@ func (r *NodeHealthReconciler) reconcile(ctx context.Context, req ctrl.Request) 
 	return nil
 }
 
-// stateOnNode returns the state of a NodeTest on a node and whether the test
-// targets the node.
-func stateOnNode(test *v1alpha1.NodeTest, node string) (v1alpha1.NodeState, bool) {
-	for _, state := range test.Status.Nodes {
-		if state.Name == node {
-			return state, true
+// historyByTest groups the finished runs of one node by the NodeTest they
+// belong to (namespace and name), converting each into the RunView the node
+// state is replayed from. Runs that are not final, or final without a
+// finishedTime, are not history and are left out.
+func historyByTest(runs []v1alpha1.CheckRun) map[client.ObjectKey][]engine.RunView {
+	history := make(map[client.ObjectKey][]engine.RunView, len(runs))
+	for i := range runs {
+		run := &runs[i]
+		view, finished := runViewOf(run)
+		if !finished {
+			continue
 		}
+		key := client.ObjectKey{Namespace: run.Namespace, Name: run.Spec.Test}
+		history[key] = append(history[key], view)
 	}
-	return v1alpha1.NodeState{}, false
+	return history
 }
 
 // announce reports a change of health as an Event on the NodeHealth.
@@ -190,26 +213,16 @@ func (r *NodeHealthReconciler) announce(health *v1alpha1.NodeHealth, previous v1
 }
 
 // SetupWithManager sets up the controller with the Manager. A NodeHealth is
-// reconciled when its node, any NodeTest status or the NodeHealth itself
-// changes.
+// reconciled when its node, the NodeHealth itself, a run of its node changes
+// phase, or a NodeTest changes what the derivation reads from it.
 func (r *NodeHealthReconciler) SetupWithManager(mgr ctrl.Manager, concurrency int) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.NodeHealth{}).
 		Named("nodehealth").
 		Watches(&corev1.Node{}, &handler.EnqueueRequestForObject{}, builder.WithPredicates(nodeUpdatesOnly())).
-		Watches(&v1alpha1.NodeTest{}, handler.EnqueueRequestsFromMapFunc(testToNodes)).
+		Watches(&v1alpha1.CheckRun{}, handler.EnqueueRequestsFromMapFunc(checkRunToNodeHealth),
+			builder.WithPredicates(checkRunPhaseChanged())).
+		Watches(&v1alpha1.NodeTest{}, nodeTestEvents{Client: r.Client}).
 		WithOptions(controller.Options{MaxConcurrentReconciles: concurrency}).
 		Complete(r)
-}
-
-func testToNodes(_ context.Context, obj client.Object) []reconcile.Request {
-	test, ok := obj.(*v1alpha1.NodeTest)
-	if !ok {
-		return nil
-	}
-	requests := make([]reconcile.Request, 0, len(test.Status.Nodes))
-	for _, state := range test.Status.Nodes {
-		requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Name: state.Name}})
-	}
-	return requests
 }
