@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -51,6 +52,14 @@ const (
 	pollInterval           = 500 * time.Millisecond
 	defaultWaitTimeout     = 90 * time.Second
 	defaultLoadTestCount   = 300
+	// scenarioLabel is the one marker of the suite on cluster-scoped
+	// objects: every Node a scenario creates on purpose carries it, whatever
+	// the value of the label - the key alone is the marker, so a new
+	// scenario only has to set it. The guard of TestMain
+	// (removeStaleScenarioNodes) removes whatever a killed run left behind;
+	// a Node of a user of the cluster never carries a key under nhe.io/, so
+	// the guard cannot touch one.
+	scenarioLabel = "nhe.io/scenario"
 )
 
 // managerDeploymentName is the name of the Deployment of the engine in the
@@ -123,6 +132,14 @@ func TestMain(m *testing.M) {
 	}
 
 	ctx := context.Background()
+	// The net under the cleanups of the scenarios runs before anything is
+	// created: what a killed run of the suite left behind joins the targets
+	// of every NodeTest without a nodeSelector, so this run would measure
+	// the wrong thing over it (#144).
+	if _, err := removeStaleScenarioNodes(ctx); err != nil {
+		fmt.Fprintf(os.Stderr, "stale scenario Nodes are left on the cluster: %v\n", err)
+		os.Exit(1)
+	}
 	if err := setupTestNamespace(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "failed to set up integration namespace %q: %v\n", testNamespace, err)
 		os.Exit(1)
@@ -204,6 +221,73 @@ func waitForNamespaceGone(ctx context.Context) error {
 		}
 		time.Sleep(pollInterval)
 	}
+}
+
+// staleScenarioTimeout bounds how long removeStaleScenarioNodes waits for
+// the Nodes it deleted to be gone from the API.
+const staleScenarioTimeout = 60 * time.Second
+
+// removeStaleScenarioNodes deletes every Node that carries scenarioLabel, the
+// marker of the suite, whatever the value of the label, and waits until they
+// are gone: the net under the cleanups of the scenarios, which a killed run
+// (a timeout, a cancelled job, a Ctrl-C) never runs. A fake Node that leaks
+// joins the targets of every NodeTest without a nodeSelector, so a run of
+// the suite over the leftovers of the last one measures the wrong thing
+// (#144). A Node without the label is never touched. It returns how many
+// distinct Nodes it deleted and logs that count, 0 on a clean cluster. An
+// error - a delete that failed, Nodes still there at the deadline - names
+// what was left, and TestMain ends the suite over it: over leftover targets
+// the suite would lie.
+func removeStaleScenarioNodes(ctx context.Context) (int, error) {
+	deadline := time.Now().Add(staleScenarioTimeout)
+	removed := 0
+	counted := map[string]bool{}
+	for {
+		var stale corev1.NodeList
+		if err := k8sClient.List(ctx, &stale, client.HasLabels([]string{scenarioLabel})); err != nil {
+			return removed, fmt.Errorf("listing stale scenario Nodes: %w", err)
+		}
+		if len(stale.Items) == 0 {
+			fmt.Printf("removed %d stale scenario Node(s)\n", removed)
+			return removed, nil
+		}
+		if time.Now().After(deadline) {
+			return removed, fmt.Errorf("%d stale scenario Node(s) still present after %s: %s",
+				len(stale.Items), staleScenarioTimeout, staleNodeNames(stale.Items))
+		}
+		for i := range stale.Items {
+			node := &stale.Items[i]
+			if err := k8sClient.Delete(ctx, node); err != nil && !apierrors.IsNotFound(err) {
+				return removed, fmt.Errorf("deleting stale scenario Node %s: %w", node.Name, err)
+			}
+			// A Node whose delete hangs on a finalizer is listed again on
+			// the next pass: it is counted once, whatever it costs the
+			// deadline.
+			if !counted[node.Name] {
+				counted[node.Name] = true
+				removed++
+			}
+		}
+		time.Sleep(pollInterval)
+	}
+}
+
+// staleNodeNames renders up to five names of the given Nodes and, when there
+// are more, how many, so the message of the guard stays bounded even when a
+// whole fleet of fake Nodes survived.
+func staleNodeNames(nodes []corev1.Node) string {
+	const maxNames = 5
+	names := make([]string, 0, min(len(nodes), maxNames))
+	for i := range nodes {
+		if len(names) == maxNames {
+			break
+		}
+		names = append(names, nodes[i].Name)
+	}
+	if len(nodes) > maxNames {
+		return fmt.Sprintf("%s, and %d more", strings.Join(names, ", "), len(nodes)-maxNames)
+	}
+	return strings.Join(names, ", ")
 }
 
 func teardownTestNamespace(ctx context.Context) error {
