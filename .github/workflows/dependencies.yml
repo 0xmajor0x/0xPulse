@@ -86,6 +86,24 @@ jobs:
           today="$(date -u +%Y-%m-%d)"
           touch "$RUNNER_TEMP/vuln.log" "$RUNNER_TEMP/tidy.log"
 
+          # An issue body is limited to 65536 characters: a longer one makes
+          # `gh issue create` and `gh issue edit` fail, and under
+          # continue-on-error nobody would learn of it. Cap both logs and say
+          # so in the body when a log was cut.
+          cap=60000
+          vuln_cut=false
+          tidy_cut=false
+          if [ "$(wc -c < "$RUNNER_TEMP/vuln.log")" -gt "$cap" ]; then
+            head -c "$cap" "$RUNNER_TEMP/vuln.log" > "$RUNNER_TEMP/vuln.log.cut"
+            mv "$RUNNER_TEMP/vuln.log.cut" "$RUNNER_TEMP/vuln.log"
+            vuln_cut=true
+          fi
+          if [ "$(wc -c < "$RUNNER_TEMP/tidy.log")" -gt "$cap" ]; then
+            head -c "$cap" "$RUNNER_TEMP/tidy.log" > "$RUNNER_TEMP/tidy.log.cut"
+            mv "$RUNNER_TEMP/tidy.log.cut" "$RUNNER_TEMP/tidy.log"
+            tidy_cut=true
+          fi
+
           number="$(gh issue list --state open --limit 200 --json number,title \
             --jq "map(select(.title == \"$title\")) | .[0].number // empty")"
 
@@ -106,12 +124,20 @@ jobs:
             echo '```'
             cat "$RUNNER_TEMP/vuln.log"
             echo '```'
+            if [ "$vuln_cut" = true ]; then
+              echo
+              echo "_The govulncheck output was longer than $cap characters and is cut._"
+            fi
             echo
             echo "## go mod tidy -diff output"
             echo
             echo '```'
             cat "$RUNNER_TEMP/tidy.log"
             echo '```'
+            if [ "$tidy_cut" = true ]; then
+              echo
+              echo "_The go mod tidy -diff output was longer than $cap characters and is cut._"
+            fi
           } > "$body"
 
           if [ "$dirty" = true ]; then
