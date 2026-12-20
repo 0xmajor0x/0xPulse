@@ -75,12 +75,20 @@ test: manifests generate fmt vet ## Run unit tests.
 
 KIND_CLUSTER ?= nhe
 
+# `kind create cluster` also writes the kubeconfig that kubectl uses by default
+# and makes the new cluster its current context. That is how kind works, and it
+# is accepted here, for a cluster that is created on purpose. Nothing else
+# depends on it: hack/e2e.sh exports the kubeconfig of KIND_CLUSTER into a
+# private file before it deploys anything, so an existing cluster is used
+# without a write to the kubeconfig of the user.
 .PHONY: kind-up
 kind-up: ## Create the kind cluster of hack/kind/cluster.yaml, unless it exists.
-	@case "$$($(KIND) get clusters)" in \
-		*"$(KIND_CLUSTER)"*) echo "Kind cluster '$(KIND_CLUSTER)' already exists." ;; \
-		*) $(KIND) create cluster --name $(KIND_CLUSTER) --config hack/kind/cluster.yaml ;; \
-	esac
+	@clusters="$$($(KIND) get clusters)"; \
+	if grep -qx -- "$(KIND_CLUSTER)" <<<"$$clusters"; then \
+		echo "Kind cluster '$(KIND_CLUSTER)' already exists."; \
+	else \
+		$(KIND) create cluster --name $(KIND_CLUSTER) --config hack/kind/cluster.yaml; \
+	fi
 
 .PHONY: kind-down
 kind-down: ## Delete the kind cluster.
@@ -92,7 +100,7 @@ e2e: kind-up kind-load test-integration ## Build everything, deploy it to kind a
 e2e: export SKIP_BUILD = true
 
 .PHONY: test-integration
-test-integration: ## Run the integration tests against the kind cluster; deploys the engine first.
+test-integration: ## Run the integration tests against the kind cluster (make kind-up first); deploys the engine first.
 	IMG=$(IMG) PLUGIN_TAINTS_IMG=$(PLUGIN_TAINTS_IMG) PLUGIN_PARAMS_IMG=$(PLUGIN_PARAMS_IMG) BUSYBOX_IMG=$(BUSYBOX_IMG) KIND_CLUSTER=$(KIND_CLUSTER) SKIP_BUILD=$(SKIP_BUILD) ./hack/e2e.sh
 
 .PHONY: lint
@@ -146,11 +154,20 @@ kind-load: docker-build docker-build-plugins ## Build the images, pull busybox w
 	./hack/kind-load.sh --cluster $(KIND_CLUSTER) $(IMG) $(PLUGIN_TAINTS_IMG) $(PLUGIN_PARAMS_IMG) $(BUSYBOX_IMG)
 
 
+# `kustomize edit set image` rewrites the file it is given, and an image other
+# than the default must not be left in the tree. The image is therefore set on
+# a copy of config/ in a temporary directory, which is removed when the recipe
+# ends. The argument is the image; the macro prints config/default with it.
+# The macro is one line on purpose: make runs every line of a multi-line
+# variable as a recipe line of its own, in a shell of its own.
+define render_with_image
+tmp="$$(mktemp -d)" && trap 'rm -rf "$$tmp"' EXIT && cp -R config "$$tmp/" && ( cd "$$tmp/config/manager" && "$(KUSTOMIZE)" edit set image controller=$(1) ) && "$(KUSTOMIZE)" build "$$tmp/config/default"
+endef
+
 .PHONY: build-installer
 build-installer: manifests generate kustomize ## Generate a consolidated YAML with CRDs and deployment.
 	mkdir -p dist
-	cd config/manager && "$(KUSTOMIZE)" edit set image controller=${IMG}
-	"$(KUSTOMIZE)" build config/default > dist/install.yaml
+	$(call render_with_image,$(IMG)) > dist/install.yaml
 
 ##@ Deployment
 
@@ -170,8 +187,7 @@ uninstall: manifests kustomize ## Uninstall CRDs from the K8s cluster specified 
 
 .PHONY: deploy
 deploy: manifests kustomize ## Deploy controller to the K8s cluster specified in ~/.kube/config.
-	cd config/manager && "$(KUSTOMIZE)" edit set image controller=${IMG}
-	"$(KUSTOMIZE)" build config/default | "$(KUBECTL)" apply -f -
+	$(call render_with_image,$(IMG)) | "$(KUBECTL)" apply -f -
 
 .PHONY: undeploy
 undeploy: kustomize ## Undeploy controller from the K8s cluster specified in ~/.kube/config. Call with ignore-not-found=true to ignore resource not found errors during deletion.
