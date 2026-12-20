@@ -1,0 +1,55 @@
+name: Bug report
+description: Report a defect in node-health-engine. Security issues go through private vulnerability reporting instead.
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a defect. Fill in the form so that someone else can replay what you saw.
+        Security-sensitive problems do not belong here: use the [private vulnerability reporting](https://github.com/0xmajor0x/0xPulse/security/advisories/new) instead.
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      description: The image tag, or the commit you built from (`git rev-parse --short HEAD`).
+      placeholder: e.g. manager:dev built from 892d514
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What you did, what the engine did, and in what order.
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Exact output
+      description: The exact commands you ran and their exact output - logs, `kubectl get`, events - pasted verbatim, not paraphrased.
+      placeholder: |
+        $ kubectl get nhrun -A
+        <the real output>
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+      description: What the engine should have done instead.
+    validations:
+      required: true
+  - type: dropdown
+    id: cluster-kind
+    attributes:
+      label: Kind of cluster
+      description: Where the engine was running.
+      options:
+        - kind (local development cluster)
+        - minikube, k3s or another local cluster
+        - managed (EKS, GKE, AKS, ...)
+        - self-managed or a distribution
+    validations:
+      required: true
