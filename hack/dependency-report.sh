@@ -26,6 +26,12 @@
 # log), GH_TOKEN and GH_REPO for `gh`, and REPORT_DIR for the directory the
 # body is written to (default: the directory of the logs).
 #
+# A third check runs here: the newest released minor of
+# sigs.k8s.io/controller-runtime on the module proxy (timeout 60) against
+# the version go.mod requires. A newer minor, or a check that could not
+# run, keeps the report issue open; the section links docs/dependencies.md,
+# the document the upgrade pull request is made from.
+#
 # An issue body is limited to 65536 characters, and both logs go into one
 # body. They therefore share one budget: the body is rendered once with
 # empty logs and no notice to measure the fixed part, and what is left of
@@ -76,15 +82,72 @@ tidy_src="$(resolve_log "$tidy_log" "$tidy_empty")"
 
 today="$(date -u +%Y-%m-%d)"
 
-# render_body VULN_FILE TIDY_FILE VULN_NOTICE TIDY_NOTICE
+# The third check, run before the budget is measured so that the section it
+# may add is part of the measured fixed part of the body: the newest
+# released minor of controller-runtime on the module proxy against the
+# version go.mod requires. The Kubernetes libraries move together with it
+# (docs/dependencies.md), so a newer minor keeps the report issue open, and
+# so does a check that could not run - a report that could not run is not a
+# clean report.
+cr_module="sigs.k8s.io/controller-runtime"
+cr_stderr="$report_dir/cr-stderr.log"
+cr_step="the list of versions"
+cr_status=0
+cr_versions="$(timeout 60 go list -m -versions "$cr_module" 2>"$cr_stderr")" || cr_status=$?
+cr_required=""
+if [[ "$cr_status" -eq 0 ]]; then
+  cr_step="the required version"
+  cr_required="$(timeout 60 go list -m -f '{{.Version}}' "$cr_module" 2>>"$cr_stderr")" || cr_status=$?
+fi
+
+# Final releases only: a pre-release tag does not make a minor released.
+cr_newest="$(printf '%s\n' "$cr_versions" | cut -d' ' -f2- | tr ' ' '\n' |
+  { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | LC_ALL=C sort -V | tail -n 1)"
+cr_newest_minor=""
+if [[ "$cr_newest" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  cr_newest_minor="${cr_newest%.*}"
+fi
+cr_required_minor=""
+if [[ "$cr_required" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  cr_required_minor="${cr_required%.*}"
+fi
+
+cr_dirty=false
+cr_summary="the check could not run"
+cr_section=""
+if [[ -z "$cr_newest_minor" || -z "$cr_required_minor" ]]; then
+  cr_dirty=true
+  if [[ "$cr_status" -ne 0 ]]; then
+    reason="$(head -c 300 "$cr_stderr" | tr '\n' ' ' | awk '{$1=$1; print}')"
+    reason="the go list call for $cr_step exited $cr_status: ${reason:-no output}"
+  elif [[ -z "$cr_newest_minor" ]]; then
+    reason="the module proxy named no released version of $cr_module"
+  else
+    reason="$cr_required is not a released version"
+  fi
+  cr_section="The controller-runtime check could not run: $reason.
+A report that could not run is not a clean report, so this issue stays open until the check has run once."
+elif [[ "$cr_newest_minor" != "$cr_required_minor" ]]; then
+  cr_dirty=true
+  cr_summary="newest minor $cr_newest_minor, this tree on $cr_required"
+  cr_section="controller-runtime $cr_newest_minor is released; this tree is on $cr_required.
+The Kubernetes libraries move with it: controller-runtime, k8s.io/api, k8s.io/apimachinery and k8s.io/client-go are built against one minor each and move in one step, and one library bumped alone does not compile.
+The upgrade is one pull request; the work list and the acceptance live in [docs/dependencies.md](docs/dependencies.md)."
+else
+  cr_summary="newest minor $cr_newest_minor, this tree on $cr_required"
+fi
+
+# render_body VULN_FILE TIDY_FILE VULN_NOTICE TIDY_NOTICE CR_SUMMARY CR_SECTION
 # A notice is "kept of total" for a log that was cut, empty for one that was
-# not.
+# not. The summary names the minors of controller-runtime; the section is
+# empty when the tree is on the newest released minor and the check ran.
 render_body() {
   {
     echo "Automated dependency report of $today."
     echo
     echo "- \`govulncheck ./...\` — exit ${VULN_EXIT:-unknown}"
     echo "- \`go mod tidy -diff\` — exit ${TIDY_EXIT:-unknown}"
+    echo "- \`controller-runtime\` — $5"
     echo
     echo "## govulncheck output"
     echo
@@ -105,6 +168,12 @@ render_body() {
       echo
       echo "_The go mod tidy -diff output was cut: $4 bytes kept._"
     fi
+    if [[ -n "$6" ]]; then
+      echo
+      echo "## controller-runtime"
+      echo
+      echo "$6"
+    fi
   } > "$body"
 }
 
@@ -112,7 +181,7 @@ render_body() {
 # logs and no notice.
 : > "$vuln_cut"
 : > "$tidy_cut"
-render_body "$vuln_cut" "$tidy_cut" "" ""
+render_body "$vuln_cut" "$tidy_cut" "" "" "$cr_summary" "$cr_section"
 overhead="$(wc -c < "$body")"
 
 budget=$((max_body - overhead - notice_allowance))
@@ -172,7 +241,7 @@ if [[ "$tidy_kept" -lt "$tidy_len" ]]; then
   tidy_notice="$tidy_kept of $tidy_len"
 fi
 
-render_body "$vuln_cut" "$tidy_cut" "$vuln_notice" "$tidy_notice"
+render_body "$vuln_cut" "$tidy_cut" "$vuln_notice" "$tidy_notice" "$cr_summary" "$cr_section"
 
 # The guard before every `gh` call: nothing is created or edited above the
 # limit, and the message says by how much.
@@ -201,7 +270,7 @@ number="$(gh issue list --state open --limit 200 --json number,title |
     }')"
 
 dirty=false
-if [[ "${VULN_EXIT:-1}" != "0" || "${TIDY_EXIT:-1}" != "0" ]]; then
+if [[ "${VULN_EXIT:-1}" != "0" || "${TIDY_EXIT:-1}" != "0" || "$cr_dirty" == true ]]; then
   dirty=true
 fi
 
@@ -215,9 +284,9 @@ if [[ "$dirty" == true ]]; then
   fi
 else
   if [[ -n "$number" ]]; then
-    gh issue close "$number" --comment "Both checks are clean as of $today. Closing."
+    gh issue close "$number" --comment "All three checks are clean as of $today. Closing."
     echo "Closed the report issue #$number"
   else
-    echo "Both checks are clean, nothing to report"
+    echo "All three checks are clean, nothing to report"
   fi
 fi
