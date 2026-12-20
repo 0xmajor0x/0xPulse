@@ -79,7 +79,8 @@ func TestPluginUsageFollowsItsNodeTests(t *testing.T) {
 	// within the default timeout.
 	usageIs := func(name string, want int32) {
 		t.Helper()
-		waitUntil(t, defaultWaitTimeout, fmt.Sprintf("status.tests of Plugin %s to report %d", name, want), func() (bool, error) {
+		desc := fmt.Sprintf("status.tests of Plugin %s to report %d", name, want)
+		waitUntil(t, defaultWaitTimeout, desc, func() (bool, error) {
 			var plugin nodehealthv1alpha1.Plugin
 			if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: name}, &plugin); err != nil {
 				return false, err
@@ -125,7 +126,8 @@ func TestPluginUsageFollowsItsNodeTests(t *testing.T) {
 	usageIs(secondPlugin, 1)
 
 	// Deleting the test drops the count of the plugin it used last.
-	if err := k8sClient.Delete(ctx, &nodehealthv1alpha1.NodeTest{ObjectMeta: metav1.ObjectMeta{Name: testName, Namespace: testNamespace}}); err != nil {
+	test := &nodehealthv1alpha1.NodeTest{ObjectMeta: metav1.ObjectMeta{Name: testName, Namespace: testNamespace}}
+	if err := k8sClient.Delete(ctx, test); err != nil {
 		t.Fatalf("deleting NodeTest %s: %v", testName, err)
 	}
 	usageIs(secondPlugin, 0)
