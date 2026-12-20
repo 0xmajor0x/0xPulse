@@ -41,18 +41,16 @@ import (
 
 // Lease timings of the manager. cmd/main.go sets none of them, so the
 // defaults of controller-runtime apply (pkg/manager/internal.go), which
-// cmd/main_test.go pins. client-go spaces the attempts of a candidate on the
-// Lease, and the renewals of a holder, by the retry period stretched by up to
-// JitterFactor times itself (k8s.io/client-go, tools/leaderelection).
+// cmd/main_test.go pins. client-go spaces the attempts of a candidate on
+// the Lease by the retry period stretched by up to JitterFactor times
+// itself (wait.JitterUntilWithContext, k8s.io/client-go
+// tools/leaderelection); the renewals of a holder run every retry period
+// flat, without jitter (wait.UntilWithContext).
 const (
 	handoverLeaseDuration = 15 * time.Second
 	handoverRenewDeadline = 10 * time.Second
 	handoverRetryPeriod   = 2 * time.Second
 	handoverRetryJitter   = 1.2
-
-	// handoverMarginPolls is the margin of the bound, in poll intervals of a
-	// candidate: the API stores timestamps in whole seconds.
-	handoverMarginPolls = 1
 
 	// restartAnnotation is the annotation `kubectl rollout restart` writes
 	// into the Pod template of a Deployment.
@@ -139,7 +137,9 @@ func TestHandoverOnRollingRestartIsBounded(t *testing.T) {
 	if seconds := deploy.Spec.Template.Spec.TerminationGracePeriodSeconds; seconds != nil {
 		grace = time.Duration(*seconds) * time.Second
 	}
-	bound, earliestExpiry := handoverBound(grace)
+	longestPoll := engine.LongestLeasePoll(handoverRetryPeriod, handoverRetryJitter)
+	bound, earliestExpiry := engine.LeaseHandoverBound(handoverLeaseDuration, handoverRenewDeadline,
+		handoverRetryPeriod, handoverRetryJitter, grace)
 	if bound >= earliestExpiry {
 		t.Fatalf("the bound of %s is not below the %s at which a Lease that was not released can be "+
 			"taken over at the earliest: the scenario could not tell a handover by release from one by expiry",
@@ -253,20 +253,27 @@ func TestHandoverOnRollingRestartIsBounded(t *testing.T) {
 	// When the old manager broke the connection: once it was asked to stop,
 	// when it exited or when the kubelet killed it. This is evidence about the
 	// premise, not the measurement, so a connection that never breaks is only
-	// reported.
+	// reported. Only a break that was observed sets the moment: while the
+	// connection is held, the condition of the helper carries the moment of
+	// its establishment, and remembering that would accuse the manager of a
+	// break it did not make.
+	timeout := grace + 2*longestPoll
 	var dropped time.Time
-	if handoverPoll(grace+2*handoverLongestPoll(), func() (bool, error) {
+	if handoverPoll(timeout, func() (bool, error) {
 		held, changed, err := connectionHeld(ctx, helper)
-		dropped = changed
+		if err == nil && !held {
+			dropped = changed
+		}
 		return !held, err
 	}) && dropped.Before(heldSince) {
 		dropped = time.Time{}
 	}
-	broke := fmt.Sprintf("the connection held on it did not break within %s", grace+2*handoverLongestPoll())
-	if !dropped.IsZero() {
-		broke = fmt.Sprintf("the connection held on it broke %s after its Killing", dropped.Sub(killing).Round(time.Second))
+	accusation, brokeBefore := engine.DiagnoseBrokenConnection(killing, dropped)
+	broke := fmt.Sprintf("the connection held on it did not break within %s", timeout)
+	if accusation != "" {
+		broke = accusation
 	}
-	if !dropped.IsZero() && dropped.Before(killing.Add(-time.Second)) {
+	if brokeBefore {
 		t.Errorf("Pod %s broke the connection of Pod %s at %s, before it was asked to stop at %s: "+
 			"the old manager had nothing to wait for, so this handover says nothing about the release of the Lease",
 			oldPod.Name, holdPodName, dropped.Format(time.RFC3339), killing.Format(time.RFC3339))
@@ -278,7 +285,6 @@ func TestHandoverOnRollingRestartIsBounded(t *testing.T) {
 		acquired = taken.Spec.AcquireTime.Time
 	}
 	withoutLeader := acquired.Sub(killing)
-	longestPoll := handoverLongestPoll()
 	facts := fmt.Sprintf("old holder %s (Pod %s, asked to stop at %s, %s); "+
 		"new holder %s (Pod %s, took the Lease at %s, became leader at %s); an unreleased Lease could not "+
 		"have been taken before %s; %s",
@@ -298,32 +304,6 @@ func TestHandoverOnRollingRestartIsBounded(t *testing.T) {
 
 	// The NodeTest created before the restart still produces runs.
 	runHandoverProbe(t, worker, "after-restart")
-}
-
-// handoverLongestPoll is the longest a candidate waits between two attempts on
-// the Lease, and a holder between two renewals: the retry period stretched by
-// JitterFactor.
-func handoverLongestPoll() time.Duration {
-	return time.Duration(float64(handoverRetryPeriod) * (1 + handoverRetryJitter))
-}
-
-// handoverBound returns how long a rolling restart may leave the cluster
-// without a leader, and the earliest moment after the old manager was asked
-// to stop at which a Lease that was not released can be taken over instead. A
-// manager that is asked to stop releases its Lease at once (cmd/main.go);
-// client-go gives the release up to the renew deadline and the kubelet kills
-// the Pod after its grace period, so the release is over after the shorter of
-// the two. The successor takes a released Lease at its next poll. One more
-// poll interval is the margin. A Lease whose holder died waits the lease
-// duration, counted from the last renewal its successor saw, which is up to
-// one poll interval old when the holder dies: it cannot be taken before the
-// grace period of the Pod minus one poll interval plus the lease duration.
-// The bound lies between the two, or the scenario cannot tell a handover by
-// release from one by expiry.
-func handoverBound(grace time.Duration) (bound, earliestExpiry time.Duration) {
-	release := min(grace, handoverRenewDeadline)
-	return release + time.Duration(handoverMarginPolls+1)*handoverLongestPoll(),
-		grace - handoverLongestPoll() + handoverLeaseDuration
 }
 
 // handoverPoll runs check every pollInterval until it returns true or the

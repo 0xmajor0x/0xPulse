@@ -233,10 +233,11 @@ priorityClassName: ""
 
 # -- Seconds the kubelet waits between SIGTERM and SIGKILL of the manager
 # Pod. On SIGTERM the manager releases its leader lease at once and exits;
-# client-go gives the release up to the renew deadline (10 s). Keep this at
-# 10 or more: a manager killed before it released leaves the cluster without
-# a manager until the lease expires (15 s more).
-terminationGracePeriodSeconds: 10
+# client-go gives the release up to the renew deadline (10 s). The default
+# of 15 covers that with 5 s to spare: a manager killed before it released
+# leaves the cluster without a manager until the lease expires (about 13 to
+# 24 s more).
+terminationGracePeriodSeconds: 15
 
 # -- Security context of the manager Pod. The defaults comply with the
 # restricted Pod Security Standard.

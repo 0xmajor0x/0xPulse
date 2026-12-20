@@ -292,12 +292,19 @@ func TestManagerOptionsReleaseTheLeaseWithoutWaitingForRunnables(t *testing.T) {
 	}
 }
 
-// The grace period of the manager Pod must cover the whole stop of the
-// manager: the graceful shutdown timeout, then the release of the lease,
-// which client-go bounds by the renew deadline (10 s, the default).
+// The grace period of the manager Pod must cover the release of the lease
+// with room to spare. The release is bounded by the renew deadline (10 s,
+// the default); 15 s leave 5 s between the last permitted millisecond of
+// the release and the SIGKILL of the Pod, so the kubelet never races the
+// release, and a manager killed before it released — which leaves the
+// cluster without a manager until the lease expires — stays an accident
+// that only a hung API server can cause.
 func TestManagerPodOutlivesTheLease(t *testing.T) {
-	const releaseOfTheLease = 10 * time.Second
-	needed := gracefulShutdownTimeout + releaseOfTheLease
+	const (
+		releaseOfTheLease = 10 * time.Second
+		headroom          = 5 * time.Second
+	)
+	needed := gracefulShutdownTimeout + releaseOfTheLease + headroom
 
 	kustomize := managerDeployment(t, filepath.Join("..", "config", "manager", "manager.yaml"))
 	chart := chartPodGracePeriod(t, filepath.Join("..", "charts", "node-health-engine"))
@@ -315,8 +322,8 @@ func TestManagerPodOutlivesTheLease(t *testing.T) {
 			}
 			if got := time.Duration(*tc.grace) * time.Second; got < needed {
 				t.Errorf("terminationGracePeriodSeconds gives the manager Pod %s in %s, want at least %s: "+
-					"%s of graceful shutdown plus %s for the release of the lease",
-					got, tc.where, needed, gracefulShutdownTimeout, releaseOfTheLease)
+					"%s of graceful shutdown, %s for the release of the lease and %s of headroom before SIGKILL",
+					got, tc.where, needed, gracefulShutdownTimeout, releaseOfTheLease, headroom)
 			}
 		})
 	}
