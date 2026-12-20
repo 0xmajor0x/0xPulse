@@ -870,7 +870,7 @@ Rules:
 - The default taint value is `<namespace>.<NodeTest>` (longer than 63 characters - shortened with a hash suffix), the default label value is `failing`.
 - The actions stay applied while the node is `failing` for at least one test that declared them. As soon as `failing` goes down or the test (or its `spec.actions`) is deleted - the engine removes its own actions on the next reconcile.
 - The engine owns the **whole prefix** `nodehealth.io/` on nodes: it leaves taints and labels with other prefixes alone, but also deletes any `nodehealth.io/*` that is not part of the plan of the failing tests. A manually added `nodehealth.io/*` does not survive a reconcile, and a manually removed taint comes back while the test is `failing`.
-- Tests that declared a taint with the same `key` and `effect` collapse into one taint.
+- Tests that declared a taint with the same `key` and `effect` collapse into one taint, and tests that declared a label with the same `key` into one label. The winner is the action of the lexically first `namespace/name` among the failing tests: the reconcile sorts the tests by namespace and name before the plan is built, so the value on the node - and the order of the `InvalidAction` events for skipped actions - is the same on every reconcile and on every replica.
 - `suspend` does not remove the actions: it stops only new runs; the `failing` status holds until the next successful run.
 
 **Trap: the `taints` plugin together with `actions.taint`.** The plugin counts all the taints of the node, including the ones added by the engine. If a test with `actions.taint` uses this plugin, then as soon as the node becomes `failing`, the engine adds the taint - the next run counts it, the test fails again, and the node can no longer recover. Add the action key to `params.ignoreKeys`:
@@ -1213,6 +1213,7 @@ Before you change anything, read [CONTRIBUTING.md](CONTRIBUTING.md): how a defec
 | `make build-installer` | One `dist/install.yaml` with the CRDs and the Deployment. |
 | `make run` | Run the manager from the host against the current kubeconfig. |
 | `make manifests`, `make generate` | CRDs and RBAC from the markers; DeepCopy. |
+| `make verify-generated` | Compare every generated file with what the markers produce: CRDs, RBAC, deepcopy, and their copies under `charts/`. CI runs it on every pull request. |
 | `make kustomize`, `make controller-gen`, `make golangci-lint` | Download the pinned tools into `bin/` when they are missing. |
 
 ### Tests
@@ -1232,11 +1233,11 @@ Integration test variables (read by `TestMain` in `test/integration/helpers_test
 
 At the start of every run `TestMain` also removes what a killed earlier run left behind: every Node that carries the marker of the suite, the label key `nhe.io/scenario` (`scenarioLabel`; the fake Nodes are created with `nhe.io/scenario=omitted`), is deleted and waited for (60 s), the log names the count (`removed 0 stale scenario Node(s)` on a clean cluster), and the run fails when some survive the deadline.
 
-CI (`.github/workflows/`): `test.yml` - `go test -race -count=1 ./...`, then `govulncheck`; `lint.yml` - building golangci-lint, `make lint-config`, `make lint`, `helm lint charts/node-health-engine` and `shellcheck hack/*.sh`; `test-e2e.yml` - one `Run on kind (<minor>)` job per minor of `hack/k8s-versions.txt` (see [Supported Kubernetes versions](#supported-kubernetes-versions)); `dependencies.yml` - the daily report issue `Dependency report: vulnerabilities or drift`, whose body carries the outputs of both checks under one budget of 65000 bytes (the logs share it and are cut at a line boundary when they exceed their share, and the body says so), with the step failing loudly when the create or the edit fails. Dependabot opens dependency pull requests weekly, one ecosystem for the Go module and one for the actions (`.github/dependabot.yml`).
+CI (`.github/workflows/`): `test.yml` - `go test -race -count=1 ./...`, then `govulncheck`; `lint.yml` - building golangci-lint, `make lint-config`, `make lint`, `helm lint charts/node-health-engine`, `shellcheck hack/*.sh` and `make verify-generated`; `test-e2e.yml` - one `Run on kind (<minor>)` job per minor of `hack/k8s-versions.txt` (see [Supported Kubernetes versions](#supported-kubernetes-versions)); `dependencies.yml` - the daily report issue `Dependency report: vulnerabilities or drift`, whose body carries the outputs of both checks under one budget of 65000 bytes (the logs share it and are cut at a line boundary when they exceed their share, and the body says so), with the step failing loudly when the create or the edit fails. Dependabot opens dependency pull requests weekly, one ecosystem for the Go module and one for the actions (`.github/dependabot.yml`).
 
 ### Code generation
 
-After editing `api/v1alpha1/*_types.go` or the RBAC markers in the controllers - `make manifests generate`. Generated files are not edited by hand: `config/crd/bases/`, `config/rbac/role.yaml`, `zz_generated.deepcopy.go`, `PROJECT`. The CRD copies in `charts/node-health-engine/crds/` and the manager rules in `charts/node-health-engine/templates/clusterrole.yaml` are synced with `config/` by hand.
+After editing `api/v1alpha1/*_types.go` or the RBAC markers in the controllers - `make manifests generate`. Generated files are not edited by hand: `config/crd/bases/`, `config/rbac/role.yaml`, `zz_generated.deepcopy.go`, `PROJECT`. The CRD copies in `charts/node-health-engine/crds/` and the manager rules in `charts/node-health-engine/templates/clusterrole.yaml` are synced with `config/` by hand; `make verify-generated` compares all of them with what the markers produce, and CI runs it on every pull request.
 ## Repository layout
 
 ```text

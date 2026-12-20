@@ -723,8 +723,13 @@ func logWriteFailure(ctx context.Context, err error, what, name string) {
 
 // execute drives the plugin Pod of a Running run.
 func (r *CheckRunReconciler) execute(ctx context.Context, run *v1alpha1.CheckRun) error {
+	// The NodeTest and the Plugin are read through the same confirming read
+	// as at dispatch (#137): the dispatch that made the run Running may have
+	// confirmed the object with the API server alone, and the cache still
+	// misses it when this pass reads it again. Only a NotFound of both counts
+	// as a deletion and ends the run.
 	test := &v1alpha1.NodeTest{}
-	err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.Test}, test)
+	err := r.getConfirmed(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.Test}, test)
 	if apierrors.IsNotFound(err) {
 		return r.finish(ctx, run, v1alpha1.CheckRunError, engine.ReasonTestNotFound,
 			fmt.Sprintf("NodeTest %q was deleted while the run was active", run.Spec.Test))
@@ -736,7 +741,7 @@ func (r *CheckRunReconciler) execute(ctx context.Context, run *v1alpha1.CheckRun
 	// every pass while it is active.
 	r.adopt(ctx, run, test)
 	plugin := &v1alpha1.Plugin{}
-	err = r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: test.Spec.Plugin}, plugin)
+	err = r.getConfirmed(ctx, types.NamespacedName{Namespace: run.Namespace, Name: test.Spec.Plugin}, plugin)
 	if apierrors.IsNotFound(err) {
 		return r.finish(ctx, run, v1alpha1.CheckRunError, engine.ReasonPluginNotFound,
 			fmt.Sprintf("Plugin %q was deleted while the run was active", test.Spec.Plugin))
