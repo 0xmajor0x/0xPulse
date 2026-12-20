@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"io"
@@ -180,6 +181,14 @@ func (r *CheckRunReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 
 	if err := r.execute(ctx, &run); err != nil {
+		if errors.Is(err, errLogsNotReady) {
+			// A failed read of the logs inside the grace is a poll, not a
+			// reconcile error: an error would send the key through the
+			// exponential backoff of the queue, away from the 2 s tick, and
+			// the run would hold a slot long past the grace (#104).
+			log.Info("Waiting for the logs of the plugin Pod", "checkRun", run.Name, "error", err)
+			return ctrl.Result{RequeueAfter: watchInterval}, nil
+		}
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{RequeueAfter: watchInterval}, nil
@@ -766,6 +775,15 @@ func (r *CheckRunReconciler) ensurePod(ctx context.Context, run *v1alpha1.CheckR
 	return r.Status().Update(ctx, run)
 }
 
+// errLogsNotReady marks a failed read of the logs of a finished Pod inside
+// the grace period: the kubelet has not produced them yet. It is a poll, not
+// a reconcile error — an error would send the key through the exponential
+// backoff of the queue instead of the 2 s tick, and the run would hold a slot
+// long past the grace (#104). reconcile turns it into a requeue on the watch
+// interval; past the grace collect ends the run as Error/LogsUnavailable, so
+// the grace stays a bound.
+var errLogsNotReady = errors.New("the logs of the plugin Pod are not ready yet")
+
 // collect reads the output of a finished plugin Pod and records the outcome.
 func (r *CheckRunReconciler) collect(ctx context.Context, run *v1alpha1.CheckRun, test *v1alpha1.NodeTest, pod *corev1.Pod) error {
 	output, err := r.readLogs(ctx, pod)
@@ -773,8 +791,9 @@ func (r *CheckRunReconciler) collect(ctx context.Context, run *v1alpha1.CheckRun
 		if time.Since(startedAt(run)) > engine.SettingsOf(test).Timeout+logGrace {
 			return r.finish(ctx, run, v1alpha1.CheckRunError, engine.ReasonLogsUnavailable, err.Error())
 		}
-		// The kubelet may not have the logs ready yet; try again.
-		return err
+		// The kubelet may not have the logs ready yet; poll again on the next
+		// tick, wrapped so the reconcile can tell it from a real failure.
+		return fmt.Errorf("%w: %w", errLogsNotReady, err)
 	}
 	outcome := engine.Outcome{Output: output, PodReason: pod.Status.Reason, PodMessage: pod.Status.Message}
 	if terminated, ok := engine.TerminatedState(pod); ok {
