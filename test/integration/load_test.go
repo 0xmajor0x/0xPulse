@@ -87,25 +87,42 @@ const (
 	// rule of the deployed metrics-reader role
 	// (config/rbac/metrics_reader_role.yaml).
 	metricsScraperName = "load-metrics-scraper"
+	// The exposition lines the scenarios measure beyond the request counters:
+	// the CPU of the manager process, and the two collectors of the dispatch
+	// passes (the latter only on a manager that has the cooldown of #8).
+	processCPULine = "process_cpu_seconds_total"
+	passesLine     = "node_health_engine_dispatch_passes_total"
+	tookSumLine    = "node_health_engine_dispatch_duration_seconds_sum"
+	tookCountLine  = "node_health_engine_dispatch_duration_seconds_count"
+	// restClientLine is the counter of the requests the manager's own clients
+	// made, one line per host, method and response code.
+	restClientLine = "rest_client_requests_total"
 )
 
-// restClientLineRe matches one rest_client_requests_total exposition line of
-// the Prometheus text format.
-var restClientLineRe = regexp.MustCompile(`^rest_client_requests_total\{(.*)\}\s+(\S+)\s*$`)
+// metricLineRe matches one exposition line of the Prometheus text format that
+// carries labels.
+var metricLineRe = regexp.MustCompile(`^(\w+)\{(.*)\}\s+(\S+)\s*$`)
 
-// labelRe matches one label of such a line, with Prometheus escaping.
+// bareMetricLineRe matches one exposition line of the Prometheus text format
+// without labels.
+var bareMetricLineRe = regexp.MustCompile(`^(\w+)\s+(\S+)\s*$`)
+
+// labelRe matches one label of an exposition line, with Prometheus escaping.
 var labelRe = regexp.MustCompile(`(\w+)="((?:[^"\\]|\\.)*)"`)
 
-// TestDispatcherLoad measures how many API requests the manager makes while
-// runs wait in the queue: it creates a few hundred NodeTests whose runs all
-// want to execute at once, keeps most of them Pending for a minute and
-// reports the request rate of the manager in total and per method.
+// TestDispatcherLoad measures how many API requests the manager makes and how
+// much CPU it burns while runs wait in the queue: it creates a few hundred
+// NodeTests whose runs all want to execute at once, keeps most of them
+// Pending for a minute and reports the request rate of the manager in total
+// and per method, the CPU cores it used, and the dispatch passes of the
+// window with their mean duration.
 //
 // The scenario is opt-in by design (LOAD_TEST=1, LOAD_TESTS=<n>): it loads
 // the cluster on purpose, so it never runs as part of the regular suite and
 // `make e2e` never sets the variable. It asserts nothing about the numbers:
-// issue #8 is open, and the table it prints is the baseline the fix has to
-// beat and then turn into a bound.
+// the table it prints is the before and after of the dispatcher cooldown
+// (#8). A manager without the cooldown exports no pass counters; the table
+// then says so instead of failing.
 func TestDispatcherLoad(t *testing.T) {
 	if !loadTestEnabled {
 		t.Logf("dispatcher load test skipped: opt-in through LOAD_TEST=1 (LOAD_TESTS=<n>, default %d), "+
@@ -171,12 +188,13 @@ func TestDispatcherLoad(t *testing.T) {
 	if err != nil {
 		t.Fatalf("counting load CheckRuns: %v", err)
 	}
-	start, startAt := sampleManagerRequests(t, fetcher)
+	scrapeLines := []string{processCPULine, passesLine, tookSumLine, tookCountLine}
+	start, startAt := sampleManager(t, fetcher, scrapeLines...)
 
 	t.Logf("queue is full: measuring the manager API requests over %s; this wait is deliberate", loadWindow)
 	time.Sleep(loadWindow)
 
-	end, endAt := sampleManagerRequests(t, fetcher)
+	end, endAt := sampleManager(t, fetcher, scrapeLines...)
 	after, err := loadRunPhases(ctx)
 	if err != nil {
 		t.Fatalf("counting load CheckRuns: %v", err)
@@ -194,17 +212,22 @@ type loadRunCounts struct {
 
 func (c loadRunCounts) total() int { return c.pending + c.running + c.finished }
 
-// loadRunPhases counts the CheckRuns of the load NodeTests by phase. A run
-// without a phase counts as Pending: that is how a run waits until it is
-// dispatched for the first time.
+// loadRunPhases counts the CheckRuns of the load NodeTests by phase.
 func loadRunPhases(ctx context.Context) (loadRunCounts, error) {
+	return runPhasesByTestPrefix(ctx, loadTestPrefix)
+}
+
+// runPhasesByTestPrefix counts the CheckRuns whose nodehealth.io/test label
+// carries prefix, by phase. A run without a phase counts as Pending: that is
+// how a run waits until it is dispatched for the first time.
+func runPhasesByTestPrefix(ctx context.Context, prefix string) (loadRunCounts, error) {
 	var counts loadRunCounts
 	var runs nodehealthv1alpha1.CheckRunList
 	if err := k8sClient.List(ctx, &runs, client.InNamespace(testNamespace)); err != nil {
 		return counts, err
 	}
 	for i := range runs.Items {
-		if !strings.HasPrefix(runs.Items[i].Labels[nodehealthv1alpha1.LabelTest], loadTestPrefix) {
+		if !strings.HasPrefix(runs.Items[i].Labels[nodehealthv1alpha1.LabelTest], prefix) {
 			continue
 		}
 		switch runs.Items[i].Status.Phase {
@@ -227,18 +250,31 @@ type managerRequests struct {
 	total     float64
 }
 
-// sampleManagerRequests reads the metrics endpoint of the manager and returns
-// its rest_client_requests_total counters, with the time of the reading.
+// metricsSample holds the values of the exposition lines a scenario named,
+// each summed over the series of its name. A name the manager does not
+// export is simply absent; the callers decide whether that is a failure.
+type metricsSample map[string]float64
+
+// managerSample is one reading of the metrics endpoint of the manager: the
+// request counters of its clients and the extra lines the scenario named.
+type managerSample struct {
+	requests managerRequests
+	lines    metricsSample
+}
+
+// sampleManager reads the metrics endpoint of the manager once and returns
+// the rest_client_requests_total counters and the values of the named lines,
+// with the time of the reading.
 //
-// The measure is the counter of the manager itself, not the counter of the
-// API server: apiserver_request_total carries no userAgent label on
+// The request measure is the counter of the manager itself, not the counter
+// of the API server: apiserver_request_total carries no userAgent label on
 // Kubernetes 1.37 (its labels are code, component, dry_run, group, resource,
 // scope, subresource, verb, version), so its rows cannot isolate the traffic
 // of the manager from the traffic of every other client.
 // rest_client_requests_total is exported by client-go on the metrics endpoint
 // of the manager, one row per (host, method, code) of every request the
 // manager made.
-func sampleManagerRequests(t *testing.T, fetcher *metricsFetcher) (managerRequests, time.Time) {
+func sampleManager(t *testing.T, fetcher *metricsFetcher, names ...string) (managerSample, time.Time) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), metricsReadTimeout)
 	defer cancel()
@@ -247,16 +283,28 @@ func sampleManagerRequests(t *testing.T, fetcher *metricsFetcher) (managerReques
 		t.Fatalf("reading the metrics of the manager: %v", err)
 	}
 	now := time.Now()
-	sample := managerRequests{perMethod: map[string]float64{}}
+	sample := managerSample{
+		requests: managerRequests{perMethod: map[string]float64{}},
+		lines:    metricsSample{},
+	}
+	wanted := make(map[string]bool, len(names))
+	for _, name := range names {
+		wanted[name] = true
+	}
 	for _, line := range strings.Split(out, "\n") {
-		value, method, ok := parseRestClientLine(line)
+		name, labels, value, ok := parseMetricLine(line)
 		if !ok {
 			continue
 		}
-		sample.perMethod[method] += value
-		sample.total += value
+		if name == restClientLine {
+			sample.requests.perMethod[labels["method"]] += value
+			sample.requests.total += value
+		}
+		if wanted[name] {
+			sample.lines[name] += value
+		}
 	}
-	if sample.total == 0 {
+	if sample.requests.total == 0 {
 		t.Fatal("no rest_client_requests_total lines in the metrics of the manager")
 	}
 	return sample, now
@@ -447,33 +495,38 @@ func kubectlRun(t *testing.T, args ...string) string {
 	return string(out)
 }
 
-// parseRestClientLine parses one line of the metrics of the manager. For a
-// rest_client_requests_total line it returns the counter value and the
-// method of the request; host and response code are summed away by the
-// caller.
-func parseRestClientLine(line string) (value float64, method string, ok bool) {
-	m := restClientLineRe.FindStringSubmatch(line)
-	if m == nil {
-		return 0, "", false
-	}
-	labels := map[string]string{}
-	for _, lm := range labelRe.FindAllStringSubmatch(m[1], -1) {
-		decoded, err := strconv.Unquote(`"` + lm[2] + `"`)
-		if err != nil {
-			decoded = lm[2]
+// parseMetricLine parses one line of the metrics of the manager and returns
+// the name of the line, its labels and its value. ok is false for comments,
+// HELP and TYPE lines and anything else that is not one exposition sample.
+func parseMetricLine(line string) (name string, labels map[string]string, value float64, ok bool) {
+	var labelPart, valuePart string
+	if m := metricLineRe.FindStringSubmatch(line); m != nil {
+		name, labelPart, valuePart = m[1], m[2], m[3]
+		labels = map[string]string{}
+		for _, lm := range labelRe.FindAllStringSubmatch(labelPart, -1) {
+			decoded, err := strconv.Unquote(`"` + lm[2] + `"`)
+			if err != nil {
+				decoded = lm[2]
+			}
+			labels[lm[1]] = decoded
 		}
-		labels[lm[1]] = decoded
+	} else if m := bareMetricLineRe.FindStringSubmatch(line); m != nil {
+		name, valuePart = m[1], m[2]
 	}
-	value, err := strconv.ParseFloat(m[2], 64)
+	if name == "" {
+		return "", nil, 0, false
+	}
+	value, err := strconv.ParseFloat(valuePart, 64)
 	if err != nil {
-		return 0, "", false
+		return "", nil, 0, false
 	}
-	return value, labels["method"], true
+	return name, labels, value, true
 }
 
-// printLoadTable reports the runs and the request rate of the manager over
-// the window. It asserts nothing: the table is the baseline for issue #8.
-func printLoadTable(t *testing.T, start, end managerRequests, elapsed time.Duration, before, after loadRunCounts) {
+// printLoadTable reports the runs, the request rate, the CPU and the dispatch
+// passes of the manager over the window. It asserts nothing: the table is the
+// baseline for issue #8.
+func printLoadTable(t *testing.T, start, end managerSample, elapsed time.Duration, before, after loadRunCounts) {
 	t.Helper()
 	t.Logf("--- dispatcher load baseline ---")
 	t.Logf("runs at window start: %d pending, %d running, %d finished; at window end: %d pending, %d running, %d finished",
@@ -482,21 +535,42 @@ func printLoadTable(t *testing.T, start, end managerRequests, elapsed time.Durat
 		t.Fatalf("measurement window is %s", elapsed)
 	}
 	t.Logf("window %s: %.0f manager requests in total, %.1f requests/s",
-		elapsed.Round(time.Millisecond), end.total-start.total, counterRate(end.total, start.total, elapsed))
+		elapsed.Round(time.Millisecond), end.requests.total-start.requests.total,
+		counterRate(end.requests.total, start.requests.total, elapsed))
 
 	type methodRate struct {
 		method string
 		rate   float64
 	}
-	rates := make([]methodRate, 0, len(end.perMethod))
-	for method, endValue := range end.perMethod {
-		rates = append(rates, methodRate{method, counterRate(endValue, start.perMethod[method], elapsed)})
+	rates := make([]methodRate, 0, len(end.requests.perMethod))
+	for method, endValue := range end.requests.perMethod {
+		rates = append(rates, methodRate{method, counterRate(endValue, start.requests.perMethod[method], elapsed)})
 	}
 	slices.SortFunc(rates, func(a, b methodRate) int { return cmp.Compare(b.rate, a.rate) })
 	t.Logf("requests per second per method (host and code summed), highest first:")
 	for _, mr := range rates {
 		t.Logf("  %-8s %9.2f/s", mr.method, mr.rate)
 	}
+
+	// The CPU the manager used over the window, in cores.
+	t.Logf("manager CPU over the window: %.3f cores (%s)",
+		counterRate(end.lines[processCPULine], start.lines[processCPULine], elapsed), processCPULine)
+
+	// The dispatch passes over the window and their mean duration. A manager
+	// without the cooldown of #8 exports neither: the missing line is
+	// reported, never failed on.
+	if _, ok := end.lines[passesLine]; !ok {
+		t.Logf("dispatch passes over the window: not exported by this manager")
+		return
+	}
+	passes := end.lines[passesLine] - start.lines[passesLine]
+	line := fmt.Sprintf("dispatch passes over the window: %d", int64(passes))
+	count := end.lines[tookCountLine] - start.lines[tookCountLine]
+	if count > 0 {
+		mean := time.Duration((end.lines[tookSumLine] - start.lines[tookSumLine]) / count * float64(time.Second))
+		line += fmt.Sprintf(", mean duration %s", mean.Round(time.Microsecond))
+	}
+	t.Logf("%s", line)
 }
 
 // counterRate turns the delta of two counter readings into a rate per
@@ -510,22 +584,31 @@ func counterRate(end, start float64, elapsed time.Duration) float64 {
 }
 
 // deleteLoadTestObjects removes the NodeTests and the Plugin of the load
-// scenario and waits until their CheckRuns are gone. Deleting the NodeTests
-// deletes their runs through the owner reference, so nothing of the scenario
-// survives to disturb the scenarios after it.
+// scenario and waits until their CheckRuns are gone.
 func deleteLoadTestObjects(t *testing.T) {
+	t.Helper()
+	deleteScenarioObjects(t, loadScenarioLabel, loadPluginName, loadTestPrefix)
+}
+
+// deleteScenarioObjects removes the NodeTests that carry label, the Plugin of
+// the scenario and every CheckRun of the tests named by prefix, and waits
+// until those runs are gone. Deleting the NodeTests deletes their runs
+// through the owner reference, so nothing of the scenario survives to
+// disturb the scenarios after it.
+func deleteScenarioObjects(t *testing.T, label, pluginName, prefix string) {
 	t.Helper()
 	ctx := context.Background()
 	if err := k8sClient.DeleteAllOf(ctx, &nodehealthv1alpha1.NodeTest{},
-		client.InNamespace(testNamespace), client.MatchingLabels{loadScenarioLabel: "true"}); err != nil {
-		t.Errorf("deleting the load NodeTests: %v", err)
+		client.InNamespace(testNamespace), client.MatchingLabels{label: "true"}); err != nil {
+		t.Errorf("deleting the NodeTests of %s: %v", label, err)
 	}
-	plugin := &nodehealthv1alpha1.Plugin{ObjectMeta: metav1.ObjectMeta{Name: loadPluginName, Namespace: testNamespace}}
+	plugin := &nodehealthv1alpha1.Plugin{ObjectMeta: metav1.ObjectMeta{Name: pluginName, Namespace: testNamespace}}
 	if err := client.IgnoreNotFound(k8sClient.Delete(ctx, plugin)); err != nil {
-		t.Errorf("deleting Plugin %s: %v", loadPluginName, err)
+		t.Errorf("deleting Plugin %s: %v", pluginName, err)
 	}
-	waitUntil(t, loadCleanupTimeout, "the CheckRuns of the load NodeTests to be gone", func() (bool, error) {
-		counts, err := loadRunPhases(ctx)
+	desc := fmt.Sprintf("the CheckRuns of the %s NodeTests to be gone", prefix)
+	waitUntil(t, loadCleanupTimeout, desc, func() (bool, error) {
+		counts, err := runPhasesByTestPrefix(ctx, prefix)
 		if err != nil {
 			return false, err
 		}
