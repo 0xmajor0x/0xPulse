@@ -2,7 +2,8 @@
 
 A practical Day-2 guide for SREs: quick node diagnosis, a walkthrough of all the
 `status.reason` codes, operations on the run queue, PromQL for a dashboard and
-emergency operations on the taints/labels that the engine puts on nodes.
+emergency operations on the taints/labels that the engine puts on nodes, and how
+an installation made before the rename is removed (§6).
 
 **Engine objects** (all belong to the `nodehealth` category, each has a shortName):
 
@@ -557,3 +558,61 @@ spec:
   failureThreshold: 3   # 3 failures in a row before the taint takes effect
   successThreshold: 2
 ```
+
+---
+
+## 6. Removing an installation made before the rename
+
+The rename of the project changed the names of what gets installed from now on - the
+namespace `0xpulse-system`, the Kustomize prefix `0xpulse-`, the chart `charts/0xpulse` -
+and renamed nothing that is installed already: a cluster that ran a build made before the
+rename keeps its manager in the namespace `node-health-engine-system`, and `make deploy`,
+`hack/e2e.sh` and `helm install` of the current tree apply into `0xpulse-system` and prune
+nothing. Left in place, two managers run against the same CRDs, each the leader of the
+lease of its own namespace, so both schedule and both dispatch, and the queue limits
+(`--max-concurrent-runs`, `--max-concurrent-per-node`) are counted per manager process and
+are therefore doubled. Remove the former installation before the current tree is deployed;
+the removal does not touch the CRDs (`nodehealth.io_*`), the custom resources (Plugin,
+NodeTest, CheckRun, NodeHealth) or the labels and taints under `nodehealth.io/` on the
+Nodes (§5 has the commands that remove those by hand).
+
+### Kustomize
+
+The kustomize deployment of the former tree created the namespace `node-health-engine-system`
+with the Deployment `node-health-engine-controller-manager` in it, and 17 cluster-scoped
+objects whose names begin with `node-health-engine-`. Deleting the namespace takes the
+namespaced objects with it (ServiceAccount, leader-election Role and RoleBinding, metrics
+Service); the ClusterRoles and ClusterRoleBindings go by name, because 13 of the 17 carry
+the label `app.kubernetes.io/name=node-health-engine` but four carry no label at all
+(`node-health-engine-manager-role`, `node-health-engine-metrics-auth-role`,
+`node-health-engine-metrics-reader`, `node-health-engine-metrics-auth-rolebinding`) and a
+label selector would miss them:
+
+```sh
+kubectl delete namespace node-health-engine-system
+kubectl get clusterrole,clusterrolebinding -o name | grep -- '/node-health-engine-' | xargs -r kubectl delete
+```
+
+The check afterwards: exactly one Deployment of the engine is left, in the new namespace.
+
+```sh
+kubectl get deploy -A | grep -E 'node-health-engine-controller-manager|0xpulse-controller-manager'
+# one line is wanted: 0xpulse-system  0xpulse-controller-manager  1/1
+```
+
+### Helm
+
+Every object of a Helm release is named after the chart (`templates/_helpers.tpl` joins the
+name of the release with the name of the chart), so the objects of a release of the former
+chart `node-health-engine` carry the old name even when the release itself has a new one,
+and `helm uninstall` removes them. Uninstall the release of the former chart before the
+current chart is installed into the same namespace:
+
+```sh
+helm list -A                    # the CHART column names the chart of a release
+helm uninstall <release> -n <namespace>
+```
+
+The CRDs stay: the former chart installed them from its `crds/` directory, Helm does not
+upgrade or delete a CRD from there, and the current chart carries the same four files;
+so does every Plugin, NodeTest, CheckRun and NodeHealth.
