@@ -707,9 +707,9 @@ The transition events only cover the nodes the status lists: a test with `nodesO
 - 5 fields - `minute hour day_of_month month day_of_week`, for example `*/5 * * * *` (there is no seconds field);
 - descriptors: `@yearly` (also `@annually`), `@monthly`, `@weekly`, `@daily` (also `@midnight`), `@hourly`;
 - `@every <duration>` - for example `@every 1m`, `@every 1h30m`: the interval after the previous slot, not tied to the wall clock; after downtime the catch-up is made immediately and the grid starts counting anew;
-- time zone prefix: `CRON_TZ=Europe/Moscow */5 * * * *` (the parser also accepts `TZ=`). Without the prefix the local zone of the manager process is used, so it is better to set the zone explicitly.
+- time zone prefix: `CRON_TZ=Europe/Moscow */5 * * * *` (the parser also accepts `TZ=`). The zone is the text between `=` and the first space, and the expression follows the space: a prefix without a zone, without the space or without the expression behind it (`CRON_TZ=Europe/Moscow`, `TZ=UTC`, `CRON_TZ=`), or with a tab instead of the space, is rejected before it reaches the parser. Without the prefix the local zone of the manager process is used, so it is better to set the zone explicitly.
 
-An unparsable schedule does not break the test silently: `Ready=False` with reason `InvalidSchedule`, `status.nextScheduleTime` is empty, scheduled runs are not created (the trigger annotation still works). The same goes for an expression that parses but has no occurrence in the five years after now, such as `0 0 31 2 *`: without the check such a test would be looked at again every second.
+An unparsable schedule does not break the test silently: `Ready=False` with reason `InvalidSchedule`, `status.nextScheduleTime` is empty, scheduled runs are not created (the trigger annotation still works). The same goes for an expression that parses but has no occurrence in the five years after now, such as `0 0 31 2 *`: without the check such a test would be looked at again every second. A malformed prefix is such an error too, and `ParseSchedule` never panics: a panic of the parser itself is turned into the same `InvalidSchedule` condition.
 
 ### First run
 
