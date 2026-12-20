@@ -1187,6 +1187,12 @@ Where it is tested: the e2e workflow (`.github/workflows/test-e2e.yml`) reads th
 
 How the list is kept current: the scheduled workflow `k8s-matrix-drift.yml` (daily at 03:17 UTC, and on `workflow_dispatch`) resolves the stable version from `https://dl.k8s.io/release/stable.txt`, derives the three minors upstream supports, and checks that every listed image still resolves in its registry (a staging image is not an immutable release). When the minors differ from the file, or an image no longer resolves, it opens - or updates with a comment - the issue `Kubernetes support matrix is behind upstream` holding both lists, every missing image with its minor, and the fix. The workflow never fails: the issue is the signal.
 
+## Releases
+
+A push of a tag `v*` runs the release workflow (`.github/workflows/release.yml`): the manager and the two plugin images are built for `linux/amd64` and `linux/arm64` and pushed to `ghcr.io/0xmajor0x/0xpulse/` (`manager`, `plugin-taints`, `plugin-params`), the Helm chart is packaged with the version of the tag and pushed to `oci://ghcr.io/0xmajor0x/charts/0xpulse`, and a **draft** GitHub release is created with the chart archive, the Kustomize install manifest (`install-kustomize.yaml`, `config/default` rendered with the released manager image) and an SPDX SBOM per image attached; every image also carries build provenance in the registry. The notes of the draft come from `hack/release-notes.sh` - the merge titles since the previous tag - and the workflow never publishes and never commits to the repository: the owner reads the draft and publishes it.
+
+A plain `v<major>.<minor>.<patch>` tag moves `latest` and the floating tags (`v0.1`, `v0`) to its images; a tag with a pre-release suffix (`v0.1.0-test`) gets its exact tag only. A pull request that touches the files the workflow reads, or a manual dispatch (`dry_run` defaults to true), runs the same pipeline without pushing anything: the image archives, their SBOMs, the chart, the manifest and the notes go into artifacts. How a release is cut, what the dry run proves, and the two things only the owner can do (the visibility of the new packages, deleting the versions of test releases) are in [docs/releasing.md](docs/releasing.md).
+
 ## Development and testing
 
 Before you change anything, read [CONTRIBUTING.md](CONTRIBUTING.md): how a defect is reported, how a change is proposed, and where the rules of the project live.
