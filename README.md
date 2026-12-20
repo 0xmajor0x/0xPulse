@@ -1204,7 +1204,7 @@ go test -tags=integration -v -count=1 -timeout=10m ./test/integration/...
 
 Integration test variables: `INTEGRATION_NAMESPACE` (`nhe-it`), `TAINTS_PLUGIN_IMAGE` (`nodehealth-engine/plugin-taints:dev`), `BUSYBOX_IMAGE` (`busybox:1.36`), `SYSTEM_NAMESPACE` (`node-health-engine-system`), `KUBECONFIG`. Scenarios: `TestDynamicTaintsPluginLifecycle`, `TestExpectationsThresholdsActionsAndRecovery`, `TestQueuePriorityAndConcurrencyLimits`, `TestFailureModesTimeoutBadImageExitCodeAndInvalidOutput`, `TestManualRunTriggerIdempotencyHistoryGCAndPluginHotSwap`, `TestCRDValidationAndImmutability`, `TestControllerRestartPreservesState`.
 
-CI (`.github/workflows/`): `test.yml` - `go test -race -count=1 ./...`; `lint.yml` - building golangci-lint, `make lint-config`, `make lint` and `helm lint charts/node-health-engine`; `test-e2e.yml` - `make e2e` on kind.
+CI (`.github/workflows/`): `test.yml` - `go test -race -count=1 ./...`; `lint.yml` - building golangci-lint, `make lint-config`, `make lint`, `helm lint charts/node-health-engine` and `shellcheck hack/*.sh`; `test-e2e.yml` - `make e2e` on kind.
 
 ### Code generation
 
