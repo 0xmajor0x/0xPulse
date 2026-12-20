@@ -467,6 +467,17 @@ spec:
                   has processed.
                 format: int64
                 type: integer
+              observedPluginResourceVersion:
+                description: |-
+                  ObservedPluginResourceVersion is the resourceVersion of the Plugin the
+                  controller read last. The dispatcher reads Plugins from the same cache,
+                  so once this equals the resourceVersion of the Plugin, every CheckRun
+                  created from then on runs the Plugin as of that version or a later one.
+                  Empty until a Plugin was seen. A missing Plugin leaves the last value
+                  in place.
+                maxLength: 128
+                minLength: 1
+                type: string
               summary:
                 description: Summary counts the target nodes by their state.
                 properties:
