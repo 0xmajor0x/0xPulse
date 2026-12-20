@@ -149,7 +149,7 @@ A result with `status: Fail` is a **normal completion** (exit code 0): the plugi
 
 In short: **`0` - the result on stdout is accepted (both `Pass` and `Fail`); any other code - `Error`**, whatever was printed.
 
-**Go SDK exit codes.** `sdk.Main` ends the process with code `0` when the result has been printed and with code `2` when the input could not be read, the check returned an error, the result is invalid (`status` is not `Pass`/`Fail`) or the write to stdout failed. (The comment on `Main` in `pkg/sdk/run.go` gives code 1 for a check error, but in fact `Fatalf` exits with code 2; for the engine it makes no difference - only non-zero matters.)
+**Go SDK exit codes.** `sdk.Main` ends the process with code `0` when the result has been printed and with code `2` when the input could not be read, the check returned an error, the result is invalid (`status` is not `Pass`/`Fail`) or the write to stdout failed. (The comment on `Main` in `pkg/sdk/run.go` says the same.)
 
 ## 6. Deadline and timeout
 

@@ -55,8 +55,10 @@ func rulesBlock(t *testing.T, path string) []string {
 // rule that a new RBAC marker adds must reach it, or a manager installed
 // through Helm loses the verb. The comparison starts at the "rules:" line,
 // so everything around it (the name of the chart role among them) may differ
-// freely. hack/verify-generated.sh compares the same two files the same way;
-// this test needs no tool to run.
+// freely. hack/verify-generated.sh compares role.yaml and the CRDs with what
+// the markers generate and its drift message says to copy the rules into the
+// chart; it never diffs the chart template itself. This test is that check,
+// and it needs no tool to run.
 func TestChartClusterRoleMirrorsRoleYaml(t *testing.T) {
 	rolePath := filepath.Join("..", "config", "rbac", "role.yaml")
 	chartPath := filepath.Join("..", "charts", "node-health-engine", "templates", "clusterrole.yaml")

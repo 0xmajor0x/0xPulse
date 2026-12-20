@@ -77,7 +77,8 @@ func TestTruncateUTF8(t *testing.T) {
 
 // The two events whose message is built from data the controller does not
 // control keep the byte contract of events: the message passes through
-// truncateUTF8(msg, 1000), the way record and emitTransitions do it.
+// truncateUTF8(msg, 1000), the way record does it for the events
+// transitionsOf computed.
 func TestPluginUpdatedStaysWithinTheByteContract(t *testing.T) {
 	ctx := context.Background()
 
