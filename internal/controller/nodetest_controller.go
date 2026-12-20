@@ -368,6 +368,15 @@ func nodeStates(targets []string, runs []v1alpha1.CheckRun, settings engine.Sett
 		if !run.Status.Phase.Final() || run.Status.FinishedTime == nil {
 			continue
 		}
+		// A run that ended Error/TestNotFound is the history of no NodeTest,
+		// whichever test carries that name later (#109): it was refused
+		// because no NodeTest existed, or finished after its own was deleted.
+		// It has no owner, and a NodeTest created later under the same name is
+		// another test, not the owner it never got — the same hole that the
+		// adoption at dispatch closes for runs whose test exists.
+		if run.Status.Phase == v1alpha1.CheckRunError && run.Status.Reason == engine.ReasonTestNotFound {
+			continue
+		}
 		var metrics map[string]float64
 		if run.Status.Result != nil {
 			metrics = run.Status.Result.Metrics

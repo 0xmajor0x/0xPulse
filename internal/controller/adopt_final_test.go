@@ -87,6 +87,26 @@ func countingPatches(c client.Client, fail bool) (client.WithWatch, *int) {
 	}), count
 }
 
+// countingWrites wraps c so that every Patch and Update on a CheckRun is
+// counted: the pass over a final run must reach for nothing but reads.
+func countingWrites(c client.Client) (client.WithWatch, *int) {
+	count := new(int)
+	return intercepting(c, interceptor.Funcs{
+		Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, isRun := obj.(*v1alpha1.CheckRun); isRun {
+				*count++
+			}
+			return cl.Patch(ctx, obj, patch, opts...)
+		},
+		Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if _, isRun := obj.(*v1alpha1.CheckRun); isRun {
+				*count++
+			}
+			return cl.Update(ctx, obj, opts...)
+		},
+	}), count
+}
+
 // A final run is never active, so the executor never repeats its adoption:
 // the reconcile that the status write of the refusal or of the outcome woke
 // is the last chance. It adopts a final run that has no controller owner as
@@ -203,5 +223,39 @@ func TestCheckRunAdoptsAFinalRunWithoutController(t *testing.T) {
 			}
 			requirePods(t, ctx, base, "ns", tc.wantPods)
 		})
+	}
+}
+
+// TestCheckRunLeavesARunRefusedForAMissingTestAlone pins that a run refused
+// with Error/TestNotFound is never adopted, not even when a NodeTest now
+// carries the name it was created for (#109): the run is the history of no
+// test, so adopting it would hand it to that test for the garbage collector
+// to delete, and a retry could never make it right. The pass writes nothing.
+func TestCheckRunLeavesARunRefusedForAMissingTestAlone(t *testing.T) {
+	ctx := context.Background()
+	test := newTest("ns", "t", func(test *v1alpha1.NodeTest) { test.Spec.IncludeControlPlane = enginePtr(false) })
+	now := metav1.NewTime(time.Now())
+	run := manualRun("probe", "w1", v1alpha1.TriggerManual)
+	run.Status = v1alpha1.CheckRunStatus{
+		Phase:        v1alpha1.CheckRunError,
+		Reason:       engine.ReasonTestNotFound,
+		Message:      `NodeTest "t" was deleted before the run was dispatched`,
+		FinishedTime: &now,
+	}
+	base := newClient(t, node("w1", nil), echoPlugin("ns"), test, run)
+	c, writes := countingWrites(base)
+	r := newRunReconciler(c, passLine, nil)
+	key := client.ObjectKey{Namespace: run.Namespace, Name: run.Name}
+
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+	if *writes != 0 {
+		t.Errorf("%d writes on CheckRuns, want 0: the pass leaves the orphan as it is", *writes)
+	}
+	after := fetch(t, ctx, base, key, &v1alpha1.CheckRun{})
+	if len(after.OwnerReferences) != 0 {
+		t.Errorf("owner references = %+v, want none: a NodeTest created later under the same name never adopts the run",
+			after.OwnerReferences)
 	}
 }
