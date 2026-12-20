@@ -272,11 +272,16 @@ func controlPlaneNodeName(t *testing.T) string {
 }
 
 // workerWithoutManager returns the first Ready worker that does not run a Pod
-// of the controller manager Deployment. The manager tolerates no taint, so a
-// NoExecute taint on its node evicts it, and the cluster has no active
-// manager until the replacement holds the leader lease. The first worker is
-// returned when the Deployment or its Pods cannot be read, or when every
-// worker runs a manager Pod.
+// of the controller manager Deployment. The manager tolerates every NoExecute
+// taint (not-ready and unreachable for 300 s, then a keyless Exists/NoExecute,
+// config/manager/manager.yaml), so an engine taint on its node no longer
+// evicts it. The helper still keeps the manager off the node under test: the
+// scenario taints that node with NoSchedule, which the manager does not
+// tolerate, so a manager Pod that restarts while the taint is on cannot be
+// replaced there and the leader lease moves in the middle of the test; its
+// restarts and logs also stay out of what the scenario measures. The first
+// worker is returned when the Deployment or its Pods cannot be read, or when
+// every worker runs a manager Pod.
 func workerWithoutManager(t *testing.T, workers []string) string {
 	t.Helper()
 	ctx := context.Background()
