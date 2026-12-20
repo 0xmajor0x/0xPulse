@@ -2564,6 +2564,13 @@ func manualRunOf(name, test, node string) *v1alpha1.CheckRun {
 	return run
 }
 
+// oversizedParams returns params whose JSON is total bytes long: one key
+// whose value is a string of the length that fills the object up to total
+// (the frame {"pad":""} around the value is 10 bytes).
+func oversizedParams(total int) *runtime.RawExtension {
+	return &runtime.RawExtension{Raw: []byte(`{"pad":"` + strings.Repeat("a", total-10) + `"}`)}
+}
+
 // engineScheduledRun is the CheckRun the engine schedules for a cron slot of
 // the test t: the name of the slot, the slot itself and the trigger.
 func engineScheduledRun(node string, slot time.Time) *v1alpha1.CheckRun {
@@ -2934,6 +2941,25 @@ func TestCheckRunCountsARunRefusedAtDispatch(t *testing.T) {
 			},
 		},
 		{
+			name: "a run whose params are too big to reach the plugin",
+			objects: func() []client.Object {
+				return []client.Object{
+					node("w1", nil), echoPlugin("ns"),
+					newTest("ns", "t", func(test *v1alpha1.NodeTest) {
+						test.Spec.Params = oversizedParams(200 << 10)
+					}),
+					newTest("ns", "t2", nil),
+				}
+			},
+			probe:      func() *v1alpha1.CheckRun { return probeOf("t", "w1") },
+			next:       func() *v1alpha1.CheckRun { return manualRunOf("next", "t2", "w1") },
+			wantReason: engine.ReasonInvalidParams,
+			series: map[string]string{
+				"namespace": "ns", "test": "t", "node": "w1", "trigger": string(v1alpha1.TriggerSchedule),
+				"phase": string(v1alpha1.CheckRunError), "reason": engine.ReasonInvalidParams,
+			},
+		},
+		{
 			// With --manual-runs-targets-only a run that claims the trigger of
 			// the engine is refused as well, unless it is shaped like one the
 			// engine makes (#31). This one carries a slot, but the name of a
@@ -3112,6 +3138,20 @@ func TestCheckRunDoesNotRefuseTwiceForAMissingPlugin(t *testing.T) {
 			probe:      func() *v1alpha1.CheckRun { return probeOf("t", "w1") },
 			wantReason: engine.ReasonInvalidParams,
 		},
+		{
+			name: "the params of the NodeTest are too big to reach the plugin",
+			objects: func() []client.Object {
+				return []client.Object{
+					node("w1", nil), echoPlugin("ns"),
+					newTest("ns", "t", func(test *v1alpha1.NodeTest) {
+						test.Spec.Params = oversizedParams(200 << 10)
+					}),
+					newTest("ns", "t2", nil),
+				}
+			},
+			probe:      func() *v1alpha1.CheckRun { return probeOf("t", "w1") },
+			wantReason: engine.ReasonInvalidParams,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			probe := tc.probe()
@@ -3154,6 +3194,62 @@ func TestCheckRunDoesNotRefuseTwiceForAMissingPlugin(t *testing.T) {
 			requirePhase(t, ctx, underlying, client.ObjectKeyFromObject(next), v1alpha1.CheckRunRunning, "")
 		})
 	}
+}
+
+// Params that cannot reach a plugin are refused once, at dispatch, before the
+// capacity check and before the owner patch: one pass over the queue refuses
+// both manual runs of an oversized NodeTest — two Error runs with the size in
+// the message, no Pod, one status write and one owner patch each, the counter
+// counts both — and a second pass over the final runs writes nothing more.
+func TestCheckRunRefusesOversizedParamsOnce(t *testing.T) {
+	ctx := context.Background()
+	ticked := ctrl.Result{RequeueAfter: watchInterval}
+	test := newTest("ns", "t", func(test *v1alpha1.NodeTest) {
+		test.Spec.Params = oversizedParams(200 << 10)
+	})
+	underlying := newClient(t, node("w1", nil), echoPlugin("ns"), test,
+		manualRun("first", "w1", v1alpha1.TriggerManual),
+		manualRun("second", "w1", v1alpha1.TriggerManual),
+	)
+	c, firstWrites := countWritesOf(underlying, "first")
+	c, secondWrites := countWritesOf(c, "second")
+	r := newRunReconciler(c, passLine, nil)
+
+	series := map[string]string{
+		"namespace": "ns", "test": "t", "node": "w1", "trigger": string(v1alpha1.TriggerManual),
+		"phase": string(v1alpha1.CheckRunError), "reason": engine.ReasonInvalidParams,
+	}
+	before := runsCounted(t, series)
+	// One reconcile is one dispatch pass over the whole queue: both runs are
+	// refused by it.
+	expectReconcile(t, ctx, r, req("ns", "first"), ticked, nil)
+	for _, name := range []string{"first", "second"} {
+		run := requirePhase(t, ctx, underlying, client.ObjectKey{Namespace: "ns", Name: name},
+			v1alpha1.CheckRunError, engine.ReasonInvalidParams)
+		if !strings.Contains(run.Status.Message, fmt.Sprintf("%d", engine.MaxParamsBytes)) ||
+			!strings.Contains(run.Status.Message, "bytes as JSON") {
+			t.Errorf("message = %q, want it to name the size of the Input and the limit %d", run.Status.Message, engine.MaxParamsBytes)
+		}
+	}
+	if got := runsCounted(t, series) - before; got != 2 {
+		t.Errorf("check_runs_total under %v grew by %v, want 2", series, got)
+	}
+	requirePods(t, ctx, underlying, "ns", 0)
+	want := writes{patch: 1, status: 1}
+	if *firstWrites != want || *secondWrites != want {
+		t.Errorf("writes = %+v/%+v, want %+v for each run", *firstWrites, *secondWrites, want)
+	}
+	// Each refusal announced itself once.
+	requireEvents(t, r.Recorder,
+		"Warning "+engine.ReasonInvalidParams, "Warning "+engine.ReasonInvalidParams)
+
+	// The pass that woke through the second run finds both final: the refusal
+	// is written once, the owner is already in, nothing is written again.
+	expectReconcile(t, ctx, r, req("ns", "second"), ctrl.Result{}, nil)
+	if *firstWrites != want || *secondWrites != want {
+		t.Errorf("writes = %+v/%+v after the second pass, want %+v for each run", *firstWrites, *secondWrites, want)
+	}
+	requireEvents(t, r.Recorder)
 }
 
 // A refused run takes no capacity: being the older run of the pass, it would
