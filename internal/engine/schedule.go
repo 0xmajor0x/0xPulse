@@ -29,9 +29,16 @@ import (
 // "CRON_TZ=<zone>". An expression without an occurrence in the five years
 // after now, such as "0 0 31 2 *", is rejected: the cron library reports no
 // slot for it, and without the check such a test would be retried every
-// second for good.
+// second for good. A prefix that carries no zone, no space or no expression
+// behind it is rejected before the library is called: the library slices the
+// zone out of the spec and panics when the separator is missing. ParseSchedule
+// never panics.
 func ParseSchedule(spec string, now time.Time) (cron.Schedule, error) {
-	sched, err := cron.ParseStandard(strings.TrimSpace(spec))
+	trimmed := strings.TrimSpace(spec)
+	if err := checkTimezonePrefix(trimmed); err != nil {
+		return nil, err
+	}
+	sched, err := parseWith(cron.ParseStandard, trimmed)
 	if err != nil {
 		return nil, err
 	}
@@ -39,6 +46,39 @@ func ParseSchedule(spec string, now time.Time) (cron.Schedule, error) {
 		return nil, fmt.Errorf("no occurrence in the five years after %s", now.Format(time.RFC3339))
 	}
 	return sched, nil
+}
+
+// checkTimezonePrefix rejects a spec that carries a timezone prefix and
+// nothing behind it the library could parse. The library reads the zone from
+// the text between "=" and the first space and panics when the spec carries
+// no space at all, so the shape is checked here first: the zone must be
+// non-empty, followed by at least one space and then the expression. A tab is
+// not the separator the library looks for, and the name of the zone itself is
+// validated by the library (time.LoadLocation).
+func checkTimezonePrefix(spec string) error {
+	for _, prefix := range []string{"CRON_TZ=", "TZ="} {
+		if !strings.HasPrefix(spec, prefix) {
+			continue
+		}
+		zone, expr, _ := strings.Cut(spec[len(prefix):], " ")
+		if strings.TrimSpace(zone) == "" || strings.TrimSpace(expr) == "" {
+			return fmt.Errorf("a timezone prefix needs a zone, a space and an expression: %q", spec)
+		}
+		return nil
+	}
+	return nil
+}
+
+// parseWith calls the parser and turns a panic of it into an error, so that
+// the next malformed spec of the same kind costs one error line instead of a
+// panic on every reconcile.
+func parseWith(parse func(string) (cron.Schedule, error), spec string) (sched cron.Schedule, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			sched, err = nil, fmt.Errorf("the schedule parser failed: %v", r)
+		}
+	}()
+	return parse(spec)
 }
 
 // MissedSlot returns the latest slot in (earliest, now] and whether there is

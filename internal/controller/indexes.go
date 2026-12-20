@@ -33,6 +33,8 @@ const (
 	CheckRunTestIndex = "spec.test"
 	// CheckRunPhaseIndex lists CheckRuns by status.phase across namespaces.
 	CheckRunPhaseIndex = "status.phase"
+	// CheckRunNodeIndex lists CheckRuns by spec.node across namespaces.
+	CheckRunNodeIndex = "spec.node"
 	// NodeTestPluginIndex lists NodeTests by spec.plugin within a namespace.
 	NodeTestPluginIndex = "spec.plugin"
 )
@@ -58,6 +60,15 @@ func IndexCheckRunPhase(obj client.Object) []string {
 		phase = v1alpha1.CheckRunPending
 	}
 	return []string{string(phase)}
+}
+
+// IndexCheckRunNode extracts spec.node of a CheckRun.
+func IndexCheckRunNode(obj client.Object) []string {
+	run, ok := obj.(*v1alpha1.CheckRun)
+	if !ok || run.Spec.Node == "" {
+		return nil
+	}
+	return []string{run.Spec.Node}
 }
 
 // IndexNodeTestPlugin extracts spec.plugin of a NodeTest.
