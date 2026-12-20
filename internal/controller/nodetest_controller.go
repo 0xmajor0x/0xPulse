@@ -129,6 +129,13 @@ func (r *NodeTestReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 
 	status := *test.Status.DeepCopy()
 	status.ObservedGeneration = test.Generation
+	if found {
+		// Report the version of the Plugin this reconcile read from the cache
+		// of the manager. The dispatcher builds the Pod of a run from the same
+		// cache, so a run created after this version is reported cannot pick up
+		// the Plugin as it was before. A missing Plugin leaves the last value.
+		status.ObservedPluginResourceVersion = plugin.ResourceVersion
+	}
 
 	now := time.Now()
 	var requeue time.Duration

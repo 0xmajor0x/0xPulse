@@ -231,6 +231,17 @@ type NodeTestStatus struct {
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
+	// ObservedPluginResourceVersion is the resourceVersion of the Plugin the
+	// controller read last. The dispatcher reads Plugins from the same cache,
+	// so once this equals the resourceVersion of the Plugin, every CheckRun
+	// created from then on runs the Plugin as of that version or a later one.
+	// Empty until a Plugin was seen. A missing Plugin leaves the last value
+	// in place.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	// +optional
+	ObservedPluginResourceVersion string `json:"observedPluginResourceVersion,omitempty"`
+
 	// Active is the number of Pending and Running CheckRuns of this test.
 	Active int32 `json:"active,omitempty"`
 
