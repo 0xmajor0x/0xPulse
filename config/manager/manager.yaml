@@ -84,6 +84,9 @@ spec:
           # node. Pending CheckRuns wait for a free slot.
           - --max-concurrent-runs=20
           - --max-concurrent-per-node=2
+          # Readable timestamps in the logs, as the chart sets them too
+          # (logging.timeEncoding); the epoch default of zap is unreadable.
+          - --zap-time-encoding=rfc3339
         image: controller:latest
         name: manager
         ports:

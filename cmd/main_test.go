@@ -22,15 +22,19 @@ import (
 	"errors"
 	"flag"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/yaml"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -291,7 +295,7 @@ func TestManagerOptionsReleaseTheLeaseWithoutWaitingForRunnables(t *testing.T) {
 // The grace period of the manager Pod must cover the whole stop of the
 // manager: the graceful shutdown timeout, then the release of the lease,
 // which client-go bounds by the renew deadline (10 s, the default).
-func TestManagerPodOutlivesTheReleaseOfTheLease(t *testing.T) {
+func TestManagerPodOutlivesTheLease(t *testing.T) {
 	const releaseOfTheLease = 10 * time.Second
 	needed := gracefulShutdownTimeout + releaseOfTheLease
 
@@ -318,6 +322,57 @@ func TestManagerPodOutlivesTheReleaseOfTheLease(t *testing.T) {
 	}
 }
 
+// parseFlags builds a fresh FlagSet for args and returns the parsed values.
+func parseManagerArgs(t *testing.T, args []string) (*managerFlags, *flag.FlagSet) {
+	t.Helper()
+	fs := flag.NewFlagSet("manager", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	f, err := parseFlags(fs, args)
+	if err != nil {
+		t.Fatalf("Parse(%q): %v", args, err)
+	}
+	return f, fs
+}
+
+// The manager logs in production mode unless --zap-devel says otherwise:
+// the default of the flag is the value of zap.Options.Development, so the
+// option decides what a plain command line resolves to. Development was
+// true once, which turned every deployment into the console encoder at
+// Debug with stack traces from Warn (#39).
+func TestProductionLoggingIsTheDefault(t *testing.T) {
+	def := flag.NewFlagSet("manager", flag.ContinueOnError)
+	def.SetOutput(io.Discard)
+	registered, err := parseFlags(def, nil)
+	if err != nil {
+		t.Fatalf("Parse() without arguments: %v", err)
+	}
+	if registered.zapOpts.Development {
+		t.Error("a plain command line resolves to development logging, " +
+			"want production (JSON, Info, stack traces from Error)")
+	}
+	if flagDef := def.Lookup("zap-devel"); flagDef == nil || flagDef.DefValue != "false" {
+		t.Errorf("--zap-devel = %+v, want a flag whose default is false: "+
+			"the default of the flag is the value of zap.Options.Development", flagDef)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		wantDevl bool
+	}{
+		{"no flag keeps production mode", nil, false},
+		{"--zap-devel switches development mode on", []string{"--zap-devel"}, true},
+		{"--zap-devel=false keeps production mode", []string{"--zap-devel=false"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, _ := parseManagerArgs(t, tc.args)
+			if f.zapOpts.Development != tc.wantDevl {
+				t.Errorf("after %q Development = %t, want %t", tc.name, f.zapOpts.Development, tc.wantDevl)
+			}
+		})
+	}
+}
+
 // managerDeployment returns the Deployment of a manifest that holds one or
 // more documents.
 func managerDeployment(t *testing.T, path string) appsv1.Deployment {
@@ -326,18 +381,197 @@ func managerDeployment(t *testing.T, path string) appsv1.Deployment {
 	if err != nil {
 		t.Fatalf("reading %s: %v", path, err)
 	}
+	return firstDeployment(t, path, data)
+}
+
+// firstDeployment returns the first Deployment document of a manifest and
+// fails when the manifest holds none.
+func firstDeployment(t *testing.T, source string, data []byte) appsv1.Deployment {
+	t.Helper()
 	decoder := yaml.NewYAMLToJSONDecoder(bytes.NewReader(data))
 	for {
 		var deploy appsv1.Deployment
 		err := decoder.Decode(&deploy)
 		if errors.Is(err, io.EOF) {
-			t.Fatalf("%s holds no Deployment", path)
+			t.Fatalf("%s holds no Deployment", source)
 		}
 		if err != nil {
-			t.Fatalf("decoding %s: %v", path, err)
+			t.Fatalf("decoding %s: %v", source, err)
 		}
 		if deploy.Kind == "Deployment" {
 			return deploy
+		}
+	}
+}
+
+// managerContainer returns the container named manager of a Deployment and
+// fails when it is missing.
+func managerContainer(t *testing.T, deploy appsv1.Deployment) *corev1.Container {
+	t.Helper()
+	for i := range deploy.Spec.Template.Spec.Containers {
+		if deploy.Spec.Template.Spec.Containers[i].Name == "manager" {
+			return &deploy.Spec.Template.Spec.Containers[i]
+		}
+	}
+	t.Fatal("the Deployment has no container named manager")
+	return nil
+}
+
+// parseManagerContainerArgs turns the args of the manager container into
+// flag/value pairs. It rejects what the helper
+// node-health-engine.managerArgs promises never to produce: an argument that
+// is not a flag, a flag passed twice, and a boolean flag without an explicit
+// value. flagDefaults carries the default of every registered flag, so a
+// boolean is recognised by its default of true or false.
+func parseManagerContainerArgs(t *testing.T, source string,
+	flagDefaults map[string]string, args []string,
+) map[string]string {
+	t.Helper()
+	parsed := make(map[string]string, len(args))
+	for _, arg := range args {
+		if !strings.HasPrefix(arg, "--") {
+			t.Errorf("%s passes %q to the manager, want a flag that starts with --", source, arg)
+			continue
+		}
+		name, value, hasValue := strings.Cut(strings.TrimPrefix(arg, "--"), "=")
+		if _, dup := parsed[name]; dup {
+			t.Errorf("%s passes --%s twice", source, name)
+			continue
+		}
+		if !hasValue {
+			if def, known := flagDefaults[name]; known && (def == "true" || def == "false") {
+				t.Errorf("%s passes --%s without a value, want --%s=true or --%s=false: "+
+					"the helper passes booleans with an explicit value", source, name, name, name)
+				continue
+			}
+		}
+		parsed[name] = value
+	}
+	return parsed
+}
+
+// TestChartRendersEveryManagerFlag keeps the chart and the command line in
+// agreement (#37): every flag the manager registers is passed by the chart in
+// at least one render, every flag a render passes is registered by the
+// manager, and every flag the chart passes by default carries the value that
+// values.yaml documents. The names come from the registration function
+// (parseFlags), never from a list that can rot: a flag the binary registers
+// without a value in the chart fails here by name, and so does a flag the
+// chart passes that the binary does not know.
+func TestChartRendersEveryManagerFlag(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not on PATH: the chart and the command line are not compared here")
+	}
+
+	// The flags of the binary and the default of each, straight from the
+	// registration function.
+	fs := flag.NewFlagSet("manager", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	if _, err := parseFlags(fs, nil); err != nil {
+		t.Fatalf("Parse() without arguments: %v", err)
+	}
+	flagDefaults := map[string]string{}
+	fs.VisitAll(func(f *flag.Flag) { flagDefaults[f.Name] = f.DefValue })
+
+	// Flags the chart never renders on purpose; the reason says why each is
+	// left to extraArgs (values.yaml documents the same). Every other flag
+	// must appear in some render.
+	leftToExtraArgs := map[string]string{
+		"zap-encoder":          "the chart picks no encoder: --zap-devel chooses json or console",
+		"zap-stacktrace-level": "the chart moves no stack traces: --zap-devel chooses Error or Warn",
+	}
+
+	chart := filepath.Join("..", "charts", "node-health-engine")
+	renders := []struct {
+		name string
+		sets []string
+	}{
+		{"the defaults", nil},
+		{"metrics.certPath set", []string{"--set", "metrics.certPath=/tmp/k8s-metrics-server/metrics-certs"}},
+		{"logging.development=true", []string{"--set", "logging.development=true"}},
+		{"pprof.enabled=true", []string{"--set", "pprof.enabled=true"}},
+		{"leaderElection.enabled=false", []string{"--set", "leaderElection.enabled=false"}},
+	}
+
+	rendered := make(map[string]map[string]string, len(renders))
+	for _, render := range renders {
+		out, err := exec.Command("helm", append([]string{"template", "node-health-engine", chart}, render.sets...)...).
+			CombinedOutput()
+		if err != nil {
+			t.Fatalf("helm template, %s: %v\n%s", render.name, err, out)
+		}
+		source := "helm template, " + render.name
+		deploy := firstDeployment(t, source, out)
+		args := parseManagerContainerArgs(t, source, flagDefaults, managerContainer(t, deploy).Args)
+		for name := range args {
+			if _, ok := flagDefaults[name]; !ok {
+				t.Errorf("%s passes --%s, a flag the binary does not register", source, name)
+				delete(args, name)
+			}
+		}
+		rendered[render.name] = args
+	}
+
+	// Every flag of the binary must appear in some render, unless the test
+	// exempts it: the exemptions are the flags that stay reachable through
+	// extraArgs, each with its reason.
+	for _, name := range slices.Sorted(maps.Keys(flagDefaults)) {
+		seen := false
+		for _, args := range rendered {
+			if _, ok := args[name]; ok {
+				seen = true
+				break
+			}
+		}
+		if seen {
+			continue
+		}
+		if _, exempt := leftToExtraArgs[name]; exempt {
+			continue
+		}
+		t.Errorf("the flag --%s is registered by the manager but appears in none of the renders "+
+			"(the defaults, metrics.certPath, logging.development, pprof.enabled, leaderElection.enabled): "+
+			"give it a value in values.yaml and the helper, or exempt it in leftToExtraArgs with a reason", name)
+	}
+
+	// What the default render must pass, flag by flag. A value whose default
+	// is the default of the flag (wantDefault) is compared against the
+	// default the registration reports, so a default that drifts on either
+	// side fails here by name. The rest differ on purpose and carry their
+	// value; the comment of the value in values.yaml says the same.
+	for _, tc := range []struct {
+		flag        string
+		wantDefault bool
+		want        string
+	}{
+		{flag: "health-probe-bind-address", wantDefault: true},
+		{flag: "leader-elect", want: "true"}, // differs on purpose: the chart elects a leader across replicas
+		{flag: "max-concurrent-runs", wantDefault: true},
+		{flag: "max-concurrent-per-node", wantDefault: true},
+		{flag: "pod-start-timeout", wantDefault: true},
+		{flag: "keep-failed-pods", wantDefault: true},
+		{flag: "manual-runs-targets-only", wantDefault: true},
+		{flag: "nodetest-concurrency", wantDefault: true},
+		{flag: "checkrun-concurrency", wantDefault: true},
+		{flag: "nodehealth-concurrency", wantDefault: true},
+		{flag: "metrics-bind-address", want: ":8443"}, // differs on purpose: the chart serves the metrics
+		{flag: "metrics-secure", wantDefault: true},
+		{flag: "enable-http2", wantDefault: true},
+		{flag: "zap-devel", wantDefault: true},
+		{flag: "zap-log-level", want: "info"},        // differs on purpose: the flag is unset, Info is production
+		{flag: "zap-time-encoding", want: "rfc3339"}, // differs on purpose: the epoch default is unreadable
+	} {
+		got, ok := rendered["the defaults"][tc.flag]
+		want := tc.want
+		if tc.wantDefault {
+			want = flagDefaults[tc.flag]
+		}
+		if !ok {
+			t.Errorf("the default render does not pass --%s, want --%s=%s", tc.flag, tc.flag, want)
+			continue
+		}
+		if got != want {
+			t.Errorf("the default render passes --%s=%s, want --%s=%s", tc.flag, got, tc.flag, want)
 		}
 	}
 }

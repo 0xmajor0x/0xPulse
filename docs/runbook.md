@@ -135,6 +135,15 @@ kubectl get events -A --field-selector type=Warning --sort-by=.lastTimestamp | g
 kubectl -n node-health-engine-system logs deploy/node-health-engine-controller-manager -c manager --tail=100 -f
 ```
 
+The manager logs JSON at `Info` with stack traces from `Error`: the production settings of controller-runtime's zap logger are the default of the binary, and only `--zap-devel` turns development mode on. For a live debugging session append `--zap-devel` to the args of the Deployment to get the console encoder at `Debug` (stack traces from `Warn`):
+
+```sh
+kubectl -n node-health-engine-system patch deploy/node-health-engine-controller-manager \
+  --type=json -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--zap-devel"}]'
+```
+
+`hack/e2e.sh` does exactly that before the integration suite runs, so a failed scenario still prints the debug lines.
+
 | Source | Reason | Meaning |
 |----------|--------|-------|
 | `CheckRun` | `=<status.reason>` | Warning on every unsuccessful final phase |

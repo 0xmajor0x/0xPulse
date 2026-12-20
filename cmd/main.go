@@ -59,60 +59,17 @@ func init() {
 	// +kubebuilder:scaffold:scheme
 }
 
-// nolint:gocyclo
 func main() {
-	var metricsAddr string
-	var metricsCertPath, metricsCertName, metricsCertKey string
-	var enableLeaderElection bool
-	var probeAddr string
-	var secureMetrics bool
-	var enableHTTP2 bool
-	var pprofAddr string
-	var maxConcurrentRuns int
-	var maxConcurrentPerNode int
-	var podStartTimeout time.Duration
-	var keepFailedPods bool
-	var manualRunsTargetsOnly bool
-	var testConcurrency, runConcurrency, healthConcurrency int
 	var tlsOpts []func(*tls.Config)
-	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
-		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
-	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
-	flag.BoolVar(&enableLeaderElection, "leader-elect", false,
-		"Enable leader election for controller manager. "+
-			"Enabling this will ensure there is only one active controller manager.")
-	flag.BoolVar(&secureMetrics, "metrics-secure", true,
-		"If set, the metrics endpoint is served securely via HTTPS. Use --metrics-secure=false to use HTTP instead.")
-	flag.BoolVar(&enableHTTP2, "enable-http2", false,
-		"If set, HTTP/2 will be enabled for the metrics server")
-	flag.StringVar(&pprofAddr, "pprof-bind-address", "",
-		"The address the pprof endpoint binds to. Leave empty to disable pprof.")
-	flag.StringVar(&metricsCertPath, "metrics-cert-path", "",
-		"The directory that contains the metrics server certificate.")
-	flag.StringVar(&metricsCertName, "metrics-cert-name", "tls.crt", "The name of the metrics server certificate file.")
-	flag.StringVar(&metricsCertKey, "metrics-cert-key", "tls.key", "The name of the metrics server key file.")
-
-	// Queue and executor settings. The limits are the queue: CheckRuns wait
-	// in Pending until a slot is free.
-	flag.IntVar(&maxConcurrentRuns, "max-concurrent-runs", 20,
-		"Maximum number of CheckRuns running at the same time across all NodeTests. 0 means unlimited.")
-	flag.IntVar(&maxConcurrentPerNode, "max-concurrent-per-node", 2,
-		"Maximum number of CheckRuns running at the same time on one node. 0 means unlimited.")
-	flag.DurationVar(&podStartTimeout, "pod-start-timeout", 30*time.Second,
-		"How long a plugin Pod may take to start its container before the CheckRun fails as stuck.")
-	flag.BoolVar(&keepFailedPods, "keep-failed-pods", false,
-		"Keep the plugin Pods of CheckRuns that did not succeed, for debugging. They are removed with the CheckRun.")
-	registerManualRunsTargetsOnly(flag.CommandLine, &manualRunsTargetsOnly)
-	flag.IntVar(&testConcurrency, "nodetest-concurrency", 4, "Number of NodeTests reconciled in parallel.")
-	flag.IntVar(&runConcurrency, "checkrun-concurrency", 8, "Number of CheckRuns reconciled in parallel.")
-	flag.IntVar(&healthConcurrency, "nodehealth-concurrency", 4, "Number of NodeHealths reconciled in parallel.")
-	opts := zap.Options{
-		Development: true,
+	flags, err := parseFlags(flag.CommandLine, os.Args[1:])
+	if err != nil {
+		// flag.CommandLine parses with ExitOnError: it has printed the
+		// problem and the usage and exited before Parse returns. Only a
+		// FlagSet of its own lands here.
+		os.Exit(2)
 	}
-	opts.BindFlags(flag.CommandLine)
-	flag.Parse()
 
-	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&flags.zapOpts)))
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
 	// due to its vulnerabilities. More specifically, disabling http/2 will
@@ -125,7 +82,7 @@ func main() {
 		c.NextProtos = []string{"http/1.1"}
 	}
 
-	if !enableHTTP2 {
+	if !flags.enableHTTP2 {
 		tlsOpts = append(tlsOpts, disableHTTP2)
 	}
 
@@ -134,12 +91,12 @@ func main() {
 	// - https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.25.0/pkg/metrics/server
 	// - https://book.kubebuilder.io/reference/metrics.html
 	metricsServerOptions := metricsserver.Options{
-		BindAddress:   metricsAddr,
-		SecureServing: secureMetrics,
+		BindAddress:   flags.metricsAddr,
+		SecureServing: flags.secureMetrics,
 		TLSOpts:       tlsOpts,
 	}
 
-	if secureMetrics {
+	if flags.secureMetrics {
 		// FilterProvider is used to protect the metrics endpoint with authn/authz.
 		// These configurations ensure that only authorized users and service accounts
 		// can access the metrics endpoint. The RBAC are configured in 'config/rbac/kustomization.yaml'. More info:
@@ -147,16 +104,17 @@ func main() {
 		metricsServerOptions.FilterProvider = filters.WithAuthenticationAndAuthorization
 	}
 
-	if len(metricsCertPath) > 0 {
+	if len(flags.metricsCertPath) > 0 {
 		setupLog.Info("Initializing metrics certificate watcher using provided certificates",
-			"metrics-cert-path", metricsCertPath, "metrics-cert-name", metricsCertName, "metrics-cert-key", metricsCertKey)
+			"metrics-cert-path", flags.metricsCertPath, "metrics-cert-name", flags.metricsCertName,
+			"metrics-cert-key", flags.metricsCertKey)
 
-		metricsServerOptions.CertDir = metricsCertPath
-		metricsServerOptions.CertName = metricsCertName
-		metricsServerOptions.KeyName = metricsCertKey
+		metricsServerOptions.CertDir = flags.metricsCertPath
+		metricsServerOptions.CertName = flags.metricsCertName
+		metricsServerOptions.KeyName = flags.metricsCertKey
 	}
 
-	managerOpts := managerOptions(metricsServerOptions, probeAddr, enableLeaderElection)
+	managerOpts := managerOptions(metricsServerOptions, flags.probeAddr, flags.enableLeaderElection)
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), managerOpts)
 	if err != nil {
 		setupLog.Error(err, "Failed to start manager")
@@ -182,8 +140,8 @@ func main() {
 		}
 	}
 
-	if pprofAddr != "" {
-		if err := mgr.Add(newDebugServer(pprofAddr)); err != nil {
+	if flags.pprofAddr != "" {
+		if err := mgr.Add(newDebugServer(flags.pprofAddr)); err != nil {
 			setupLog.Error(err, "Failed to set up pprof server")
 			os.Exit(1)
 		}
@@ -203,7 +161,7 @@ func main() {
 		Client:   mgr.GetClient(),
 		Scheme:   mgr.GetScheme(),
 		Recorder: recorder,
-	}).SetupWithManager(mgr, testConcurrency); err != nil {
+	}).SetupWithManager(mgr, flags.testConcurrency); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "NodeTest")
 		os.Exit(1)
 	}
@@ -211,12 +169,12 @@ func main() {
 		Client:               mgr.GetClient(),
 		Scheme:               mgr.GetScheme(),
 		Recorder:             recorder,
-		MaxConcurrentRuns:    maxConcurrentRuns,
-		MaxConcurrentPerNode: maxConcurrentPerNode,
-		PodStartTimeout:      podStartTimeout,
-		KeepFailedPods:       keepFailedPods,
-		ManualTargetsOnly:    manualRunsTargetsOnly,
-	}).SetupWithManager(mgr, runConcurrency); err != nil {
+		MaxConcurrentRuns:    flags.maxConcurrentRuns,
+		MaxConcurrentPerNode: flags.maxConcurrentPerNode,
+		PodStartTimeout:      flags.podStartTimeout,
+		KeepFailedPods:       flags.keepFailedPods,
+		ManualTargetsOnly:    flags.manualRunsTargetsOnly,
+	}).SetupWithManager(mgr, flags.runConcurrency); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "CheckRun")
 		os.Exit(1)
 	}
@@ -224,7 +182,7 @@ func main() {
 		Client:   mgr.GetClient(),
 		Scheme:   mgr.GetScheme(),
 		Recorder: recorder,
-	}).SetupWithManager(mgr, healthConcurrency); err != nil {
+	}).SetupWithManager(mgr, flags.healthConcurrency); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "NodeHealth")
 		os.Exit(1)
 	}
@@ -240,14 +198,90 @@ func main() {
 	}
 
 	setupLog.Info("Starting manager",
-		"maxConcurrentRuns", maxConcurrentRuns,
-		"maxConcurrentPerNode", maxConcurrentPerNode,
-		"podStartTimeout", podStartTimeout.String(),
+		"maxConcurrentRuns", flags.maxConcurrentRuns,
+		"maxConcurrentPerNode", flags.maxConcurrentPerNode,
+		"podStartTimeout", flags.podStartTimeout.String(),
 	)
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)
 	}
+}
+
+// managerFlags carries every value the command line sets. It is not usable
+// in its zero form: build it with parseFlags.
+type managerFlags struct {
+	metricsAddr           string
+	metricsCertPath       string
+	metricsCertName       string
+	metricsCertKey        string
+	enableLeaderElection  bool
+	probeAddr             string
+	secureMetrics         bool
+	enableHTTP2           bool
+	pprofAddr             string
+	maxConcurrentRuns     int
+	maxConcurrentPerNode  int
+	podStartTimeout       time.Duration
+	keepFailedPods        bool
+	manualRunsTargetsOnly bool
+	testConcurrency       int
+	runConcurrency        int
+	healthConcurrency     int
+	zapOpts               zap.Options
+}
+
+// parseFlags registers every flag of the manager on fs, zap's five included
+// (zap.Options.BindFlags), parses args and returns the values. main passes
+// flag.CommandLine, which parses with ExitOnError: on a bad flag it prints
+// the problem and the usage and exits, exactly as flag.Parse did before the
+// registration moved here. A caller with a FlagSet of its own gets the parse
+// error back.
+func parseFlags(fs *flag.FlagSet, args []string) (*managerFlags, error) {
+	f := &managerFlags{}
+	fs.StringVar(&f.metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
+		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
+	fs.StringVar(&f.probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
+	fs.BoolVar(&f.enableLeaderElection, "leader-elect", false,
+		"Enable leader election for controller manager. "+
+			"Enabling this will ensure there is only one active controller manager.")
+	fs.BoolVar(&f.secureMetrics, "metrics-secure", true,
+		"If set, the metrics endpoint is served securely via HTTPS. Use --metrics-secure=false to use HTTP instead.")
+	fs.BoolVar(&f.enableHTTP2, "enable-http2", false,
+		"If set, HTTP/2 will be enabled for the metrics server")
+	fs.StringVar(&f.pprofAddr, "pprof-bind-address", "",
+		"The address the pprof endpoint binds to. Leave empty to disable pprof.")
+	fs.StringVar(&f.metricsCertPath, "metrics-cert-path", "",
+		"The directory that contains the metrics server certificate.")
+	fs.StringVar(&f.metricsCertName, "metrics-cert-name", "tls.crt", "The name of the metrics server certificate file.")
+	fs.StringVar(&f.metricsCertKey, "metrics-cert-key", "tls.key", "The name of the metrics server key file.")
+
+	// Queue and executor settings. The limits are the queue: CheckRuns wait
+	// in Pending until a slot is free.
+	fs.IntVar(&f.maxConcurrentRuns, "max-concurrent-runs", 20,
+		"Maximum number of CheckRuns running at the same time across all NodeTests. 0 means unlimited.")
+	fs.IntVar(&f.maxConcurrentPerNode, "max-concurrent-per-node", 2,
+		"Maximum number of CheckRuns running at the same time on one node. 0 means unlimited.")
+	fs.DurationVar(&f.podStartTimeout, "pod-start-timeout", 30*time.Second,
+		"How long a plugin Pod may take to start its container before the CheckRun fails as stuck.")
+	fs.BoolVar(&f.keepFailedPods, "keep-failed-pods", false,
+		"Keep the plugin Pods of CheckRuns that did not succeed, for debugging. They are removed with the CheckRun.")
+	registerManualRunsTargetsOnly(fs, &f.manualRunsTargetsOnly)
+	fs.IntVar(&f.testConcurrency, "nodetest-concurrency", 4, "Number of NodeTests reconciled in parallel.")
+	fs.IntVar(&f.runConcurrency, "checkrun-concurrency", 8, "Number of CheckRuns reconciled in parallel.")
+	fs.IntVar(&f.healthConcurrency, "nodehealth-concurrency", 4, "Number of NodeHealths reconciled in parallel.")
+
+	// Development is false on purpose: controller-runtime registers
+	// --zap-devel with the value of this option as the default of the flag,
+	// so the option is what a plain command line resolves to. The manager
+	// therefore logs in production mode (JSON at Info, stack traces from
+	// Error), and only --zap-devel turns development mode on.
+	f.zapOpts = zap.Options{
+		Development: false,
+	}
+	f.zapOpts.BindFlags(fs)
+	err := fs.Parse(args)
+	return f, err
 }
 
 // flagManualRunsTargetsOnly is the flag that keeps runs created by hand on

@@ -84,9 +84,7 @@ Booleans are always passed with an explicit value (--flag=true or
 */}}
 {{- define "node-health-engine.managerArgs" -}}
 - --health-probe-bind-address=:{{ .Values.healthProbePort }}
-{{- if .Values.leaderElection.enabled }}
-- --leader-elect
-{{- end }}
+- --leader-elect={{ .Values.leaderElection.enabled }}
 - --max-concurrent-runs={{ .Values.queue.maxConcurrentRuns }}
 - --max-concurrent-per-node={{ .Values.queue.maxConcurrentPerNode }}
 - --pod-start-timeout={{ .Values.queue.podStartTimeout }}
@@ -101,9 +99,19 @@ Booleans are always passed with an explicit value (--flag=true or
 {{- else }}
 - --metrics-bind-address=0
 {{- end }}
+{{- /* The certificate flags are rendered only when a path is set: a non-empty metrics.certPath is the switch. */}}
+{{- with .Values.metrics.certPath }}
+- --metrics-cert-path={{ . }}
+- --metrics-cert-name={{ $.Values.metrics.certName }}
+- --metrics-cert-key={{ $.Values.metrics.certKey }}
+{{- end }}
+- --enable-http2={{ .Values.metrics.enableHttp2 }}
 {{- if .Values.pprof.enabled }}
 - --pprof-bind-address=:{{ .Values.pprof.port }}
 {{- end }}
+- --zap-devel={{ .Values.logging.development }}
+- --zap-log-level={{ .Values.logging.level }}
+- --zap-time-encoding={{ .Values.logging.timeEncoding }}
 {{- with .Values.extraArgs }}
 {{ toYaml . | nindent 0 }}
 {{- end }}
