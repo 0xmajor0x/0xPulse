@@ -79,8 +79,9 @@ kubectl get nhtest <name> -n <ns> -o jsonpath='{range .status.nodes[*]}{.name}{"
 kubectl get nhrun -n <ns> -l nodehealth.io/node=<node>
 # and the per-test check in its NodeHealth is
 kubectl get nodehealth <node> -o jsonpath='{.status.checks[?(@.name=="<test>")]}'
-# (the NodeHealth of a node reports only the tests that list it, so a test that
-# trimmed the node has no check there; the CheckRuns above always exist).
+# (the NodeHealth of the node carries every test that targets it, listed in
+# status.nodes[] or not; the CheckRuns above are still the way to read the
+# runs of a node the report trimmed).
 
 # Plugins: image, how many tests use them, Ready
 kubectl get nhplug -A -o custom-columns='NS:.metadata.namespace,NAME:.metadata.name,IMAGE:.spec.pod.image,TESTS:.status.tests,READY:.status.conditions[?(@.type=="Ready")].status'

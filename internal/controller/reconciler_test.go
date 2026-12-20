@@ -63,6 +63,7 @@ func newClient(t *testing.T, objects ...client.Object) client.Client {
 		WithStatusSubresource(&v1alpha1.NodeTest{}, &v1alpha1.CheckRun{}, &v1alpha1.Plugin{}, &v1alpha1.NodeHealth{}).
 		WithIndex(&v1alpha1.CheckRun{}, CheckRunTestIndex, IndexCheckRunTest).
 		WithIndex(&v1alpha1.CheckRun{}, CheckRunPhaseIndex, IndexCheckRunPhase).
+		WithIndex(&v1alpha1.CheckRun{}, CheckRunNodeIndex, IndexCheckRunNode).
 		WithIndex(&v1alpha1.NodeTest{}, NodeTestPluginIndex, IndexNodeTestPlugin).
 		WithObjects(objects...).
 		Build()
@@ -510,11 +511,11 @@ func TestCheckRunFailsWhenTheNodeTestIsGone(t *testing.T) {
 
 func TestNodeHealthAggregatesAndActsOnTheNode(t *testing.T) {
 	ctx := context.Background()
+	at := time.Now().Add(-time.Minute).Truncate(time.Second)
 	test := newTest("ns", "t", func(test *v1alpha1.NodeTest) {
 		test.Spec.Actions.Label = &v1alpha1.LabelAction{Key: "nodehealth.io/unhealthy"}
 	})
-	test.Status.Nodes = []v1alpha1.NodeState{{Name: "n1", Verdict: v1alpha1.VerdictFail, Failing: true, Summary: "1 taint"}}
-	c := newClient(t, node("n1", map[string]string{"team": "infra"}), test)
+	c := newClient(t, node("n1", map[string]string{"team": "infra"}), test, failedRun("ns", "t", "n1", "t.n1.r1", at))
 	r := &NodeHealthReconciler{Client: c, Scheme: testScheme(), Recorder: record.NewFakeRecorder(64)}
 	key := types.NamespacedName{Name: "n1"}
 
@@ -535,9 +536,9 @@ func TestNodeHealthAggregatesAndActsOnTheNode(t *testing.T) {
 		t.Errorf("node labels = %v, want the action applied and the rest kept", n.Labels)
 	}
 
-	// The node recovers: the label goes away and the node is Healthy again.
-	test.Status.Nodes = []v1alpha1.NodeState{{Name: "n1", Verdict: v1alpha1.VerdictPass}}
-	if err := c.Status().Update(ctx, test); err != nil {
+	// The node recovers: the passing run ends the failure, the label goes
+	// away and the node is Healthy again.
+	if err := c.Create(ctx, passedRun("ns", "t", "n1", "t.n1.r2", at.Add(time.Second))); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
