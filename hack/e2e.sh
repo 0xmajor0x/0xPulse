@@ -87,12 +87,16 @@ make deploy IMG="$IMG"
 kubectl -n "$SYSTEM_NAMESPACE" rollout restart deploy/node-health-engine-controller-manager >/dev/null
 
 # helm lint cannot tell a Kubernetes field from a typo: the rendered chart is
-# validated by the API server, with strict field validation.
+# validated by the API server, with strict field validation. HELM_CHART_DIR
+# tells the integration suite to install the chart as well; without it that
+# scenario skips itself.
+HELM_CHART_DIR=""
 if command -v helm >/dev/null 2>&1; then
   echo "==> Validating the rendered Helm chart against the API server"
   helm template node-health-engine charts/node-health-engine | kubectl apply --dry-run=server -f - >/dev/null
+  HELM_CHART_DIR="$ROOT_DIR/charts/node-health-engine"
 else
-  echo "==> helm not found: the rendered chart is not validated"
+  echo "==> helm not found: the rendered chart is neither validated nor installed by the suite"
 fi
 
 echo "==> Waiting for controller manager rollout in $SYSTEM_NAMESPACE"
@@ -104,6 +108,7 @@ INTEGRATION_NAMESPACE="$INTEGRATION_NAMESPACE" \
 TAINTS_PLUGIN_IMAGE="$PLUGIN_TAINTS_IMG" \
 PARAMS_PLUGIN_IMAGE="$PLUGIN_PARAMS_IMG" \
 BUSYBOX_IMAGE="$BUSYBOX_IMG" \
+HELM_CHART_DIR="$HELM_CHART_DIR" \
 go test -tags=integration -v -count=1 -timeout=10m ./test/integration/...
 rc=$?
 set -e
