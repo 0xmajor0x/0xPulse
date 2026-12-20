@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
@@ -81,8 +82,8 @@ func (r *PluginReconciler) reconcile(ctx context.Context, req ctrl.Request) erro
 	})
 
 	if previousImage != "" && previousImage != plugin.Spec.Pod.Image && r.Recorder != nil {
-		r.Recorder.Eventf(&plugin, corev1.EventTypeNormal, "PluginUpdated",
-			"Image changed from %q to %q; the next CheckRun uses the new one", previousImage, plugin.Spec.Pod.Image)
+		msg := fmt.Sprintf("Image changed from %q to %q; the next CheckRun uses the new one", previousImage, plugin.Spec.Pod.Image)
+		r.Recorder.Eventf(&plugin, corev1.EventTypeNormal, "PluginUpdated", "%s", truncateUTF8(msg, 1000))
 	}
 	if !apiequality.Semantic.DeepEqual(plugin.Status, status) {
 		plugin.Status = status
