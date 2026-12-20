@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/0xmajor0x/0xPulse/security/advisories/new
+    about: Private vulnerability reporting. Security problems do not go through public issues.

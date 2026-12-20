@@ -1141,6 +1141,8 @@ The example above reads `/host/proc/uptime` - that path exists only inside the P
 
 ## Development and testing
 
+Before you change anything, read [CONTRIBUTING.md](CONTRIBUTING.md): how a defect is reported, how a change is proposed, and where the rules of the project live.
+
 ### Environment
 
 - Go 1.26+ (`go.mod`: `go 1.26.0`); CI installs Go from `go.mod`.
@@ -1205,4 +1207,4 @@ More about how the controllers, the queue and the scheduler are designed is in [
 
 ## License
 
-Apache License 2.0 (see the headers of the source files).
+Apache-2.0 - the full text is in [LICENSE](LICENSE).
