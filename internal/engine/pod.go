@@ -27,8 +27,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 
-	"github.com/nodehealth-io/node-health-engine/api/v1alpha1"
-	"github.com/nodehealth-io/node-health-engine/pkg/sdk"
+	"github.com/0xmajor0x/0xPulse/api/v1alpha1"
+	"github.com/0xmajor0x/0xPulse/pkg/sdk"
 )
 
 // Default resources of the plugin container when the Plugin does not set

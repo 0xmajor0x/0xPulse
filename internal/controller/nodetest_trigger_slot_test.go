@@ -26,8 +26,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/nodehealth-io/node-health-engine/api/v1alpha1"
-	"github.com/nodehealth-io/node-health-engine/internal/engine"
+	"github.com/0xmajor0x/0xPulse/api/v1alpha1"
+	"github.com/0xmajor0x/0xPulse/internal/engine"
 )
 
 // triggerSlotCase is one row of the tables that reconcile a due cron slot and

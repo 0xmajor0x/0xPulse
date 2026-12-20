@@ -25,7 +25,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 
-	"github.com/nodehealth-io/node-health-engine/api/v1alpha1"
+	"github.com/0xmajor0x/0xPulse/api/v1alpha1"
 )
 
 // Reasons of a node health value.

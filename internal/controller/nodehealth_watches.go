@@ -26,7 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	"github.com/nodehealth-io/node-health-engine/api/v1alpha1"
+	"github.com/0xmajor0x/0xPulse/api/v1alpha1"
 )
 
 // checkRunToNodeHealth maps a CheckRun to the NodeHealth of the node it ran

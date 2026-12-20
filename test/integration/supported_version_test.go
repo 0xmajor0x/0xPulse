@@ -30,7 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/nodehealth-io/node-health-engine/internal/engine"
+	"github.com/0xmajor0x/0xPulse/internal/engine"
 )
 
 // managerVersionLine is the message the manager logs at startup when the API

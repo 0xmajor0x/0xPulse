@@ -35,8 +35,8 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	nodehealthv1alpha1 "github.com/nodehealth-io/node-health-engine/api/v1alpha1"
-	"github.com/nodehealth-io/node-health-engine/internal/engine"
+	nodehealthv1alpha1 "github.com/0xmajor0x/0xPulse/api/v1alpha1"
+	"github.com/0xmajor0x/0xPulse/internal/engine"
 )
 
 // Lease timings of the manager. cmd/main.go sets none of them, so the

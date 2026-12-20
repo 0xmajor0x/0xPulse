@@ -40,8 +40,8 @@ import (
 	"k8s.io/apimachinery/pkg/watch"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	nodehealthv1alpha1 "github.com/nodehealth-io/node-health-engine/api/v1alpha1"
-	"github.com/nodehealth-io/node-health-engine/internal/engine"
+	nodehealthv1alpha1 "github.com/0xmajor0x/0xPulse/api/v1alpha1"
+	"github.com/0xmajor0x/0xPulse/internal/engine"
 )
 
 func int32Ptr(v int32) *int32 { return &v }

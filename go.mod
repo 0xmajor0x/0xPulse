@@ -1,4 +1,4 @@
-module github.com/nodehealth-io/node-health-engine
+module github.com/0xmajor0x/0xPulse
 
 go 1.26.0
 

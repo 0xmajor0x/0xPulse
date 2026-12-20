@@ -20,7 +20,7 @@ import (
 	"cmp"
 	"slices"
 
-	"github.com/nodehealth-io/node-health-engine/api/v1alpha1"
+	"github.com/0xmajor0x/0xPulse/api/v1alpha1"
 )
 
 // Candidate is a pending CheckRun together with the queue settings of its

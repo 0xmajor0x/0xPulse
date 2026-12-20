@@ -26,8 +26,8 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
-	"github.com/nodehealth-io/node-health-engine/api/v1alpha1"
-	"github.com/nodehealth-io/node-health-engine/pkg/sdk"
+	"github.com/0xmajor0x/0xPulse/api/v1alpha1"
+	"github.com/0xmajor0x/0xPulse/pkg/sdk"
 )
 
 // Bounds on plugin output to protect Prometheus and etcd cardinality.

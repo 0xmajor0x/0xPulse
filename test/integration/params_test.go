@@ -33,7 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	nodehealthv1alpha1 "github.com/nodehealth-io/node-health-engine/api/v1alpha1"
+	nodehealthv1alpha1 "github.com/0xmajor0x/0xPulse/api/v1alpha1"
 )
 
 // Issues #9 and #23: a number in NodeTest.spec.params on a real cluster, from

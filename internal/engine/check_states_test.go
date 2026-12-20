@@ -22,7 +22,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/nodehealth-io/node-health-engine/api/v1alpha1"
+	"github.com/0xmajor0x/0xPulse/api/v1alpha1"
 )
 
 // checkNames renders kept checks as "namespace/name" so that an order

@@ -17,8 +17,8 @@ limitations under the License.
 package controller
 
 import (
-	"github.com/nodehealth-io/node-health-engine/api/v1alpha1"
-	"github.com/nodehealth-io/node-health-engine/internal/engine"
+	"github.com/0xmajor0x/0xPulse/api/v1alpha1"
+	"github.com/0xmajor0x/0xPulse/internal/engine"
 )
 
 // runViewOf converts a finished CheckRun into the RunView the state of a node

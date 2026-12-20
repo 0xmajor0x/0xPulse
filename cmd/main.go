@@ -45,9 +45,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
-	nodehealthv1alpha1 "github.com/nodehealth-io/node-health-engine/api/v1alpha1"
-	"github.com/nodehealth-io/node-health-engine/internal/controller"
-	"github.com/nodehealth-io/node-health-engine/internal/engine"
+	nodehealthv1alpha1 "github.com/0xmajor0x/0xPulse/api/v1alpha1"
+	"github.com/0xmajor0x/0xPulse/internal/controller"
+	"github.com/0xmajor0x/0xPulse/internal/engine"
 	// +kubebuilder:scaffold:imports
 )
 

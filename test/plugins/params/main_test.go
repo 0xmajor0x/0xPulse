@@ -24,7 +24,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nodehealth-io/node-health-engine/pkg/sdk"
+	"github.com/0xmajor0x/0xPulse/pkg/sdk"
 )
 
 // exactInput is an NHE_INPUT whose params carry integers a float64 does not
