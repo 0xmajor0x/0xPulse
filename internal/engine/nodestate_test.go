@@ -17,6 +17,9 @@ limitations under the License.
 package engine
 
 import (
+	"fmt"
+	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -123,4 +126,119 @@ func TestSummarize(t *testing.T) {
 	if got := Summarize(states); got != want {
 		t.Errorf("Summarize() = %+v, want %+v", got, want)
 	}
+}
+
+// states builds n states named n0000 onward, failing exactly the indices
+// named.
+func trimStates(n int, failing ...int) []v1alpha1.NodeState {
+	fail := map[int]bool{}
+	for _, i := range failing {
+		fail[i] = true
+	}
+	out := make([]v1alpha1.NodeState, 0, n)
+	for i := range n {
+		out = append(out, v1alpha1.NodeState{Name: fmt.Sprintf("n%04d", i), Failing: fail[i]})
+	}
+	return out
+}
+
+// failingStates builds n states named n0000 onward, every one failing.
+func failingStates(n int) []v1alpha1.NodeState {
+	out := make([]v1alpha1.NodeState, 0, n)
+	for i := range n {
+		out = append(out, v1alpha1.NodeState{Name: fmt.Sprintf("n%04d", i), Failing: true})
+	}
+	return out
+}
+
+func reverseStates(in []v1alpha1.NodeState) []v1alpha1.NodeState {
+	out := make([]v1alpha1.NodeState, len(in))
+	for i, state := range in {
+		out[len(in)-1-i] = state
+	}
+	return out
+}
+
+func stateNames(in []v1alpha1.NodeState) []string {
+	out := make([]string, 0, len(in))
+	for _, state := range in {
+		out = append(out, state.Name)
+	}
+	return out
+}
+
+func TestTrimNodeStates(t *testing.T) {
+	// mixed is 1002 nodes with three failing ones, in reverse derivation
+	// order: the output must be the failing ones by name, then the passing
+	// ones by name, cut at the limit.
+	mixed := reverseStates(trimStates(1002, 101, 404, 907))
+	mixedWant := []string{"n0101", "n0404", "n0907"}
+	for i := range 1002 {
+		if i == 101 || i == 404 || i == 907 || i >= 1000 {
+			continue
+		}
+		mixedWant = append(mixedWant, fmt.Sprintf("n%04d", i))
+	}
+	reversedThousand := reverseStates(trimStates(MaxStatusNodes, 300))
+
+	cases := map[string]struct {
+		in          []v1alpha1.NodeState
+		wantNames   []string
+		wantOmitted int
+	}{
+		"nil":   {nil, nil, 0},
+		"empty": {[]v1alpha1.NodeState{}, nil, 0},
+		"one":   {trimStates(1, 0), []string{"n0000"}, 0},
+		"below the limit keeps the derivation order": {
+			[]v1alpha1.NodeState{
+				{Name: "w9"}, {Name: "w2", Failing: true}, {Name: "w7"}, {Name: "w1", Failing: true},
+			},
+			[]string{"w9", "w2", "w7", "w1"}, 0,
+		},
+		"exactly the limit keeps the derivation order": {reversedThousand, stateNames(reversedThousand), 0},
+		"one over the limit keeps the first thousand by name": {
+			reverseStates(trimStates(MaxStatusNodes + 1)), stateNames(trimStates(MaxStatusNodes)), 1,
+		},
+		"the failing come first and the passing overflow is cut by name": {mixed, mixedWant, 2},
+		"failing beyond the limit are omitted too, by name":              {failingStates(1500), stateNames(failingStates(MaxStatusNodes)), 500},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			kept, omitted := TrimNodeStates(tc.in)
+			if omitted != tc.wantOmitted {
+				t.Errorf("TrimNodeStates() omitted %d, want %d", omitted, tc.wantOmitted)
+			}
+			if got := stateNames(kept); !slices.Equal(got, tc.wantNames) {
+				t.Errorf("TrimNodeStates() kept %v..., want %v...", gotMin(got), gotMin(tc.wantNames))
+			}
+			if tc.in == nil && kept != nil {
+				t.Errorf("TrimNodeStates(nil) = %v, want nil", kept)
+			}
+		})
+	}
+
+	// Every failing state beyond the limit stays failing: the trim reorders,
+	// it does not rewrite.
+	kept, _ := TrimNodeStates(failingStates(1500))
+	for _, state := range kept {
+		if !state.Failing {
+			t.Errorf("kept state %+v lost failing", state)
+		}
+	}
+
+	// Two runs over the same input give the same output, so the status write
+	// stays idempotent (invariant 2).
+	first, firstOmitted := TrimNodeStates(mixed)
+	second, secondOmitted := TrimNodeStates(mixed)
+	if !reflect.DeepEqual(first, second) || firstOmitted != secondOmitted {
+		t.Errorf("two runs gave (%d omitted) and (%d omitted) over the same input", firstOmitted, secondOmitted)
+	}
+}
+
+// gotMin names the first and last entry of a name list for an error message.
+func gotMin(names []string) string {
+	if len(names) == 0 {
+		return "[]"
+	}
+	return "[" + names[0] + ".." + names[len(names)-1] + "]"
 }

@@ -413,9 +413,11 @@ Namespaced, shortName `nhtest`. Columns: `Schedule`, `Plugin`, `Nodes`, `Pass`, 
 
 The `value` of a taint and of a label must match the pattern of a valid label value (`^(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?$`): otherwise the API server rejects the object, and if it did get into the cluster anyway, the engine skips the action so as not to "freeze" the `NodeHealth` updates of that node.
 
-`status`: `observedGeneration`, `observedPluginResourceVersion` (the `resourceVersion` of the `Plugin` the controller read last; once it equals the `resourceVersion` of the `Plugin`, every `CheckRun` created from then on runs that version or a later one, so wait for it after changing a `Plugin`; empty until a `Plugin` was seen, and a missing `Plugin` leaves the last value), `active` (the number of `Pending` and `Running` runs), `lastScheduleTime`, `nextScheduleTime` (empty while the test is suspended or the schedule is invalid), `lastTrigger`, `summary` (`total`, `pass`, `fail`, `error`, `unknown`, `failing`), `nodes[]` and `conditions`.
+`status`: `observedGeneration`, `observedPluginResourceVersion` (the `resourceVersion` of the `Plugin` the controller read last; once it equals the `resourceVersion` of the `Plugin`, every `CheckRun` created from then on runs that version or a later one, so wait for it after changing a `Plugin`; empty until a `Plugin` was seen, and a missing `Plugin` leaves the last value), `active` (the number of `Pending` and `Running` runs), `lastScheduleTime`, `nextScheduleTime` (empty while the test is suspended or the schedule is invalid), `lastTrigger`, `summary` (`total`, `pass`, `fail`, `error`, `unknown`, `failing`), `nodes[]`, `nodesListed` (how many entries `nodes[]` holds), `nodesOmitted` (how many target nodes have no entry) and `conditions`.
 
 Each element of `status.nodes[]`: `name`, `verdict` (`Pass` / `Fail` / `Error`, empty - there were no runs yet), `failing`, `consecutiveFailures`, `consecutiveSuccesses`, `since` (when the current verdict streak began), `lastRunTime`, `lastRun`, `reason`, `summary`, `metrics` (the values of the latest run).
+
+On a large cluster a NodeTest keeps `nodes[]` at 1000 entries - the failing nodes first, then the rest by name - because a bigger status stops fitting into one API request; `summary` still counts every target, `nodesListed` and `nodesOmitted` say how the list is cut. For a node without an entry, its `CheckRun`s (label `nodehealth.io/node=<name>`) carry its runs; the `NodeHealth` of the node reports only the tests that list it.
 
 After a change to a `Plugin`, wait for `observedPluginResourceVersion` to equal the `resourceVersion` the `Plugin` has at that moment, not the one the update returned: right after a change of the spec the Plugin controller writes the status of the `Plugin`, which moves its `resourceVersion` on.
 
@@ -689,9 +691,10 @@ The label value is validated as a label value (≤63 characters, valid character
 | `PluginNotFound` | `Error` | The `Plugin` the test refers to does not exist. |
 | `InvalidParams` | `Error` | `spec.params` could not be parsed as an object. |
 | `NodeNotTargeted` | `Error` | Only with `--manual-runs-targets-only`: a manual `CheckRun` names a node its `NodeTest` does not target (`excludeNodes`, a control-plane node while `includeControlPlane` is `false`, a `nodeSelector` miss) or a node the engine does not know. |
+| `NotEngineMade` | `Error` | Only with `--manual-runs-targets-only`: the run claims `spec.trigger: Schedule` or `Trigger` but is not shaped like one the engine makes - a scheduled run without the name `<test>.<node>.<slot unix>` from its `spec.scheduledTime`, or a trigger run without the name `<test>.<node>.trg-<hash nonce>` for its `nodehealth.io/trigger` annotation. It takes no capacity and gets no Pod. |
 | `ImagePullBackOff`, `InvalidImageName`, `ErrImageNeverPull`, `CreateContainerConfigError`, `CreateContainerError` | `Error` | The container is in one of these waiting states: they do not resolve on their own, so the run fails immediately instead of waiting for the timeout. |
 
-`TestNotFound`, `NodeNotTargeted`, `PluginNotFound` and `InvalidParams` are detected at dispatch - in these cases no Pod is created at all. `InvalidOutput` also occurs when the plugin returned more than 128 metrics or a metric name longer than 128 characters. Longer text is cut instead of rejected: `summary` to 512 bytes, `details` to the first 32 entries with every text field cut at 256 bytes. The explanation of the reasons and what to do is in [docs/runbook.md](docs/runbook.md).
+`TestNotFound`, `NodeNotTargeted`, `NotEngineMade`, `PluginNotFound` and `InvalidParams` are detected at dispatch - in these cases no Pod is created at all (the two target reasons only with `--manual-runs-targets-only`). `InvalidOutput` also occurs when the plugin returned more than 128 metrics or a metric name longer than 128 characters. Longer text is cut instead of rejected: `summary` to 512 bytes, `details` to the first 32 entries with every text field cut at 256 bytes. The explanation of the reasons and what to do is in [docs/runbook.md](docs/runbook.md).
 
 ## Scheduler
 
@@ -783,7 +786,7 @@ Final phases do not change. Active runs (without `deletionTimestamp`) occupy the
 The dispatcher is part of `CheckRunReconciler`. It runs on every reconcile of a waiting (`Pending`) run - every 2 s while that run waits in the queue - and right after another run finishes:
 
 1. Counts the runs that are already `Running` and fills the budget with them.
-2. Collects the `Pending` runs; those whose `NodeTest` is deleted get `Error`/`TestNotFound` right away, and with `--manual-runs-targets-only` so do manual runs on a node the test does not target (`Error`/`NodeNotTargeted`). Sorts the candidates: `priority` descending → `metadata.creationTimestamp` ascending (FIFO) → namespace → name.
+2. Collects the `Pending` runs; those whose `NodeTest` is deleted get `Error`/`TestNotFound` right away, and with `--manual-runs-targets-only` so do runs the engine did not shape: manual runs on a node the test does not target (`Error`/`NodeNotTargeted`) and runs that claim `Schedule` or `Trigger` without the name of a slot or the nonce of a trigger (`Error`/`NotEngineMade`). Sorts the candidates: `priority` descending → `metadata.creationTimestamp` ascending (FIFO) → namespace → name.
 3. Walks the list and starts those for which all three conditions hold:
 
 ```text
