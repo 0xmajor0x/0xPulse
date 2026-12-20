@@ -139,13 +139,22 @@ NodeTest.reconcile
 
 ### 3.2 PluginReconciler
 
-`For(Plugin)`, there are no other watches. Plugins need no reconcile to work: every `CheckRun` resolves its `Plugin` at dispatch and once more on every `execute`, so a change of the image or the command already applies to the next run, without a controller restart. The controller only reports:
+**Watches.**
+
+| Source | What is enqueued | Predicate / mapping |
+|---|---|---|
+| `Plugin` | the object itself | - |
+| `NodeTest` | the Plugin of `spec.plugin` in the namespace of the test; on a repoint also the Plugin the test left | `nodeTestToPlugins`: create and delete pass; an update passes only when `metadata.generation` changed, and then the Plugin of the old and of the new `spec.plugin` are enqueued, deduplicated. Status writes of a test reach this controller never |
+
+Plugins need no reconcile to work: every `CheckRun` resolves its `Plugin` at dispatch and once more on every `execute`, so a change of the image or the command already applies to the next run, without a controller restart. The NodeTest watch exists only for the report below: without it `status.tests` would be stale from the first `NodeTest` on, because nothing else reconciles a Plugin. The mapping is a `handler.Funcs` rather than `EnqueueRequestsFromMapFunc`, because a plain mapping sees only the new object of an update and would miss the Plugin a repointed test left. The controller only reports:
 
 1. `Get` the plugin.
 2. List the `NodeTest` objects of the same namespace with `spec.plugin == name` (`NodeTestPluginIndex`).
 3. New status: `observedGeneration`, `image` (`spec.pod.image`), `tests` (the number of tests) and the condition `Ready=True` / `Accepted`.
 4. Event `PluginUpdated` (Normal) if the previous `status.image` is not empty and differs from the new one.
 5. `Status().Update`, only if the status changed.
+
+A change of `status.tests` emits no event of its own: `PluginUpdated` announces an image change of the Plugin and nothing else.
 
 ### 3.3 NodeTestReconciler
 

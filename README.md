@@ -37,7 +37,7 @@ Documentation: [Architecture](docs/architecture.md) | [Plugin contract](docs/plu
 
 `node-health-engine` answers the question "are my nodes okay?" not with a static set of checks but with a **pipeline** to which you plug in the checks yourself:
 
-1. **`Plugin`** says *how* the check looks: an OCI image, a command, resources, volumes, a ServiceAccount. A plugin can be anything - a Go binary on `pkg/sdk`, a shell script in `busybox`, Python, a `kubectl` wrapper.
+1. **`Plugin`** says *how* the check looks: an OCI image, a command, resources, volumes, a ServiceAccount. A plugin can be anything - a Go binary on `pkg/sdk`, a shell script in `busybox`, Python, a `kubectl` wrapper. The engine recomputes the usage of a plugin in its status (`status.tests`) whenever the plugin changes and whenever a NodeTest that uses it is created, repointed or deleted.
 2. **`NodeTest`** binds the plugin to nodes (`nodeSelector`, `excludeNodes`, `includeControlPlane`) and sets the schedule, the `params` parameters, the expectations on metrics `expect`, thresholds and actions.
 3. In every cron slot the engine creates one **`CheckRun`** per target node. The `CheckRun` joins the queue and waits for a free slot, and the plugin Pod appears on the node.
 4. The plugin receives its input through the environment variable `NHE_INPUT`, prints a JSON result to stdout and exits. The engine evaluates the run (`Succeeded` / `Failed` / `Error` / `TimedOut`) and records the verdict in the node's history.
@@ -354,7 +354,7 @@ Namespaced, shortName `nhplug`. Columns: `Display`, `Image`, `Tests`, `Ready`, `
 | `spec.pod.imagePullSecrets` | ≤16 | - | Secrets for pulling the image. |
 | `spec.outputs[]` | ≤128 | - | Declaration of outputs: `name` (1-128, required), `kind` (`metric` \| `detail`, `metric` by default), `unit` (≤32), `description` (≤1024). |
 
-`status`: `observedGeneration`, `image` (the image the controller saw last), `tests` (how many `NodeTest`s in the same namespace use the plugin), `conditions` (`Ready`, reason `Accepted`).
+`status`: `observedGeneration`, `image` (the image the controller saw last), `tests` (how many `NodeTest`s in the same namespace use the plugin; recomputed when the plugin changes and when one of them is created, repointed or deleted), `conditions` (`Ready`, reason `Accepted`).
 
 ```yaml
 apiVersion: nodehealth.io/v1alpha1
