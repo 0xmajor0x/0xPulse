@@ -130,3 +130,33 @@ jobs:
 
       - name: Run shellcheck
         run: shellcheck hack/*.sh
+
+  # A marker changed without `make manifests generate`, or a regeneration
+  # without the copies under `charts/`, used to pass every check.
+  generated-files:
+    name: Generated files
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+        env:
+          # The repository uses SHA-256 object ids. actions/checkout runs
+          # `git init` without an object format, and a SHA-1 workspace cannot
+          # fetch it; git reads this variable when it initializes a repository.
+          GIT_DEFAULT_HASH: sha256
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      # The target builds controller-gen through the pinned recipe of the
+      # Makefile and runs hack/verify-generated.sh: nothing in the tree is
+      # written, the generation goes into a temporary directory.
+      - name: Compare the generated files with their markers
+        run: make verify-generated

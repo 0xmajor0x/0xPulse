@@ -18,6 +18,7 @@ package engine
 
 import (
 	"cmp"
+	"encoding/json"
 	"slices"
 	"time"
 
@@ -102,27 +103,36 @@ func DeriveNodeState(runs []RunView, failureThreshold, successThreshold int32) v
 
 // MaxStatusNodes caps how many entries the status of a NodeTest carries in
 // status.nodes[]. An entry is about 220 bytes of JSON with a short summary
-// and no metrics, about 350 with an ordinary summary and five metrics, and
-// up to about 3.5 KiB with a full-size summary (512 bytes, the cap of
-// ParseResult) and many metrics; the API server refuses a request above
-// 1.5 MiB (--max-request-bytes). At those sizes the limit is reached
-// between about 2500 and 7000 targets, and the write then fails with
-// "Request entity too large" - an error, not a conflict - so the status of
-// the test is retried with backoff forever and never moves again (issue
-// #80). 1000 entries keep the write at about 0.35 MB at the ordinary sizes;
-// they only grow past 1.5 MiB when every node reports a worst-case entry.
+// and no metrics, and about 19 KB at its worst: a 512-byte summary (the cap
+// of ParseResult) and 128 metrics whose names are 128 bytes each (the same
+// caps). At that worst size the count cap alone leaves room for about
+// 19 MB, and the API server refuses a request above 1.5 MiB
+// (--max-request-bytes): the write fails with "Request entity too large" -
+// an error, not a conflict - so the status of the test is retried with
+// backoff forever and never moves again (issue #80; metric-heavy plugins
+// reopened it as issue #114, which is what MaxStatusNodesBytes is for).
 const MaxStatusNodes = 1000
 
-// TrimNodeStates caps a derived node-state slice at MaxStatusNodes entries.
-// The failing nodes are kept first and the rest follow by name, so a node is
-// left out only when the test targets more nodes than fit: failing nodes
-// beyond the limit are omitted too, by name, because the cap is absolute.
-// Within each group the order is by name, so two reconciles over the same
-// history produce the same bytes and the status write stays idempotent. A
-// slice at or below the limit comes back as it was derived, in the target
-// order, with omitted zero.
+// MaxStatusNodesBytes is the byte budget of status.nodes[] as JSON: the sum
+// of the marshaled entries may not exceed it. The API server refuses an
+// object above 1.5 MiB, and the spec and the metadata take the rest. The
+// budget applies below MaxStatusNodes as well, because about 80 worst-case
+// entries are already past 1.5 MiB.
+const MaxStatusNodesBytes = 1 << 20
+
+// TrimNodeStates caps a derived node-state slice at MaxStatusNodes entries
+// and at MaxStatusNodesBytes of JSON, whichever is reached first. The
+// failing nodes are kept first and the rest follow by name, so a node is
+// left out only when the test targets more nodes than fit or its report is
+// too large: failing nodes beyond the limits are omitted too, by name,
+// because the caps are absolute. Within each group the order is by name, so
+// two reconciles over the same history produce the same bytes and the
+// status write stays idempotent. A slice that fits both caps comes back as
+// it was derived, in the target order, with omitted zero. The first entry
+// is kept even when it alone busts the byte budget: the status must say
+// something about the test.
 func TrimNodeStates(states []v1alpha1.NodeState) (kept []v1alpha1.NodeState, omitted int) {
-	if len(states) <= MaxStatusNodes {
+	if len(states) <= MaxStatusNodes && sizeOfStates(states) <= MaxStatusNodesBytes {
 		return states, 0
 	}
 	failing := make([]v1alpha1.NodeState, 0, len(states))
@@ -139,10 +149,113 @@ func TrimNodeStates(states []v1alpha1.NodeState) (kept []v1alpha1.NodeState, omi
 	// depend on the input order.
 	slices.SortStableFunc(failing, byName)
 	slices.SortStableFunc(passing, byName)
-	kept = make([]v1alpha1.NodeState, 0, MaxStatusNodes)
-	kept = append(kept, failing...)
-	kept = append(kept, passing...)
-	return kept[:MaxStatusNodes], len(states) - MaxStatusNodes
+	kept = make([]v1alpha1.NodeState, 0, min(len(states), MaxStatusNodes))
+	budget := MaxStatusNodesBytes
+	for _, group := range [][]v1alpha1.NodeState{failing, passing} {
+		for _, state := range group {
+			if len(kept) == MaxStatusNodes {
+				return kept, len(states) - len(kept)
+			}
+			size := sizeOfState(&state)
+			if len(kept) == 0 {
+				// The first entry is always kept, even when it alone busts the
+				// budget: the budget goes negative and nothing else fits.
+				kept = append(kept, state)
+				budget -= size
+				continue
+			}
+			if size > budget {
+				continue
+			}
+			budget -= size
+			kept = append(kept, state)
+		}
+	}
+	return kept, len(states) - len(kept)
+}
+
+// sizeOfStates is the size of a whole slice as it is stored.
+func sizeOfStates(states []v1alpha1.NodeState) int {
+	total := 0
+	for i := range states {
+		total += sizeOfState(&states[i])
+	}
+	return total
+}
+
+// sizeOfState is the size of an entry as it is stored: the length of its
+// JSON. A marshal error counts as zero: the type cannot fail to marshal.
+func sizeOfState(state *v1alpha1.NodeState) int {
+	wire, err := json.Marshal(state)
+	if err != nil {
+		return 0
+	}
+	return len(wire)
+}
+
+// MaxStatusChecks caps how many checks the status of a NodeHealth carries in
+// status.checks[]. An ordinary entry is a few hundred bytes of JSON (a short
+// summary, a handful of metrics), but an entry can carry 128 metrics of
+// 128-byte names each, about 19 KiB of JSON, so count alone is not enough:
+// TrimCheckStates keeps the list under MaxStatusNodesBytes as well. At 1000
+// entries the status of a node stays writable, and the summary fields, the
+// action plan and the metrics registry are computed from the full set
+// (issue #115).
+const MaxStatusChecks = 1000
+
+// TrimCheckStates caps a derived check-state slice at MaxStatusChecks entries
+// and at MaxStatusNodesBytes of marshaled JSON. The failing checks are kept
+// first and the rest follows by namespace and name, so the order of the
+// listed checks does not depend on the order the cache answered the list in,
+// and a check is left out only when more checks target the node than fit:
+// failing checks beyond the limit are omitted too, by namespace and name,
+// because the cap is absolute. The first entry is always kept, so a single
+// oversized entry is listed alone rather than lost. It returns the kept
+// entries and how many were omitted.
+func TrimCheckStates(checks []v1alpha1.NodeCheckState) (kept []v1alpha1.NodeCheckState, omitted int) {
+	if len(checks) == 0 {
+		return checks, 0
+	}
+	ordered := checks
+	if len(checks) > 1 {
+		failing := make([]v1alpha1.NodeCheckState, 0, len(checks))
+		passing := make([]v1alpha1.NodeCheckState, 0, len(checks))
+		for _, check := range checks {
+			if check.Failing {
+				failing = append(failing, check)
+			} else {
+				passing = append(passing, check)
+			}
+		}
+		byKey := func(a, b v1alpha1.NodeCheckState) int {
+			return cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Name, b.Name))
+		}
+		// Stable: the namespace and name pair is unique (one entry per
+		// NodeTest), so the result does not depend on the input order.
+		slices.SortStableFunc(failing, byKey)
+		slices.SortStableFunc(passing, byKey)
+		ordered = append(failing, passing...)
+	}
+	kept = make([]v1alpha1.NodeCheckState, 0, min(len(ordered), MaxStatusChecks))
+	size := 0
+	for _, check := range ordered {
+		if len(kept) == MaxStatusChecks {
+			break
+		}
+		entry, err := json.Marshal(check)
+		if err != nil {
+			// A NodeCheckState carries only strings, times and float64
+			// numbers, so Marshal cannot fail on it; an entry that did
+			// anyway is omitted rather than freezing the status.
+			continue
+		}
+		if len(kept) > 0 && size+len(entry) > MaxStatusNodesBytes {
+			break
+		}
+		size += len(entry)
+		kept = append(kept, check)
+	}
+	return kept, len(ordered) - len(kept)
 }
 
 // Summarize counts the node states of a NodeTest.

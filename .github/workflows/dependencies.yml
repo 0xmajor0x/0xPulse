@@ -72,87 +72,17 @@ jobs:
 
       # Opens the report issue when either check reported something, updates
       # the open issue with the fresh outputs, or closes it when both are
-      # clean.
+      # clean. The script builds the body under one budget, so two large
+      # outputs can no longer push it over the limit of an issue body; the
+      # step fails loudly now, because under continue-on-error a failed
+      # create left the schedule green with no report at all - the silence
+      # this step exists to prevent.
       - name: Update the dependency report issue
-        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VULN_EXIT: ${{ steps.vulncheck.outputs.exit }}
           TIDY_EXIT: ${{ steps.tidy.outputs.exit }}
-        run: |
-          set -euo pipefail
-          title="Dependency report: vulnerabilities or drift"
-          today="$(date -u +%Y-%m-%d)"
-          touch "$RUNNER_TEMP/vuln.log" "$RUNNER_TEMP/tidy.log"
-
-          # An issue body is limited to 65536 characters: a longer one makes
-          # `gh issue create` and `gh issue edit` fail, and under
-          # continue-on-error nobody would learn of it. Cap both logs and say
-          # so in the body when a log was cut.
-          cap=60000
-          vuln_cut=false
-          tidy_cut=false
-          if [ "$(wc -c < "$RUNNER_TEMP/vuln.log")" -gt "$cap" ]; then
-            head -c "$cap" "$RUNNER_TEMP/vuln.log" > "$RUNNER_TEMP/vuln.log.cut"
-            mv "$RUNNER_TEMP/vuln.log.cut" "$RUNNER_TEMP/vuln.log"
-            vuln_cut=true
-          fi
-          if [ "$(wc -c < "$RUNNER_TEMP/tidy.log")" -gt "$cap" ]; then
-            head -c "$cap" "$RUNNER_TEMP/tidy.log" > "$RUNNER_TEMP/tidy.log.cut"
-            mv "$RUNNER_TEMP/tidy.log.cut" "$RUNNER_TEMP/tidy.log"
-            tidy_cut=true
-          fi
-
-          number="$(gh issue list --state open --limit 200 --json number,title \
-            --jq "map(select(.title == \"$title\")) | .[0].number // empty")"
-
-          dirty=false
-          if [ "${VULN_EXIT:-1}" != "0" ] || [ "${TIDY_EXIT:-1}" != "0" ]; then
-            dirty=true
-          fi
-
-          body="$RUNNER_TEMP/report.md"
-          {
-            echo "Automated dependency report of $today."
-            echo
-            echo "- \`govulncheck ./...\` — exit ${VULN_EXIT:-unknown}"
-            echo "- \`go mod tidy -diff\` — exit ${TIDY_EXIT:-unknown}"
-            echo
-            echo "## govulncheck output"
-            echo
-            echo '```'
-            cat "$RUNNER_TEMP/vuln.log"
-            echo '```'
-            if [ "$vuln_cut" = true ]; then
-              echo
-              echo "_The govulncheck output was longer than $cap characters and is cut._"
-            fi
-            echo
-            echo "## go mod tidy -diff output"
-            echo
-            echo '```'
-            cat "$RUNNER_TEMP/tidy.log"
-            echo '```'
-            if [ "$tidy_cut" = true ]; then
-              echo
-              echo "_The go mod tidy -diff output was longer than $cap characters and is cut._"
-            fi
-          } > "$body"
-
-          if [ "$dirty" = true ]; then
-            if [ -n "$number" ]; then
-              gh issue edit "$number" --title "$title" --body-file "$body"
-              echo "Updated the report issue #$number"
-            else
-              gh issue create --title "$title" --body-file "$body"
-              echo "Opened a new report issue"
-            fi
-          else
-            if [ -n "$number" ]; then
-              gh issue close "$number" --comment "Both checks are clean as of $today. Closing."
-              echo "Closed the report issue #$number"
-            else
-              echo "Both checks are clean, nothing to report"
-            fi
-          fi
+          VULN_LOG: ${{ runner.temp }}/vuln.log
+          TIDY_LOG: ${{ runner.temp }}/tidy.log
+        run: hack/dependency-report.sh

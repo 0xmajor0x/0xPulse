@@ -38,7 +38,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -64,6 +63,7 @@ const (
 const (
 	ReasonReady            = "Ready"
 	ReasonInvalidSchedule  = "InvalidSchedule"
+	ReasonInvalidTrigger   = "InvalidTrigger"
 	ReasonPluginNotFound   = "PluginNotFound"
 	ReasonNoTargetNodes    = "NoTargetNodes"
 	ReasonMetricsDeclared  = "MetricsDeclared"
@@ -146,9 +146,15 @@ func (r *NodeTestReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 		status.NextScheduleTime = nil
 	} else {
 		if slot, due := dueSlot(sched, &test, &status, now); due {
-			if _, err := r.createRuns(ctx, &test, targets, runs.Items, slot, v1alpha1.TriggerSchedule, "", nil); err != nil {
+			created, err := r.createRuns(ctx, &test, targets, runs.Items, slot, v1alpha1.TriggerSchedule, "", nil)
+			if err != nil {
 				return ctrl.Result{}, err
 			}
+			// The runs of the slot count in the same write: the trigger below
+			// is judged against the run of the slot through the concurrency
+			// policy (issue #106), and status.active does not have to wait for
+			// the create events to come back.
+			runs.Items = append(runs.Items, created...)
 			log.V(1).Info("Scheduled CheckRuns", "slot", slot.Format(time.RFC3339), "nodes", len(targets))
 			status.LastScheduleTime = &metav1.Time{Time: slot}
 		}
@@ -165,20 +171,50 @@ func (r *NodeTestReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 	}
 
+	// The events of the reconcile are computed where their causes are
+	// derived, and recorded once the status write below has made them
+	// durable or no write was needed (issue #118): a conflict on the write
+	// is a requeue, and the retry records them once, not twice.
+	var events []nodeTestEvent
+
 	// The trigger annotation fires a run on every target node; the nonce
-	// makes run names deterministic, so a retried reconcile adds nothing.
+	// makes run names deterministic, so a retried reconcile adds nothing. A
+	// nonce longer than engine.MaxTriggerNonceBytes is refused before
+	// anything is created: no run, status.lastTrigger stays as it was, and
+	// the Ready condition says why (issue #128).
+	var triggerErr error
 	if nonce := test.Annotations[v1alpha1.AnnotationTrigger]; nonce != "" && nonce != status.LastTrigger {
-		created, err := r.createRuns(ctx, &test, targets, runs.Items, now, v1alpha1.TriggerByEvent, nonce, func(node string) string {
-			return engine.TriggerRunName(test.Name, node, nonce)
-		})
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		status.LastTrigger = nonce
-		log.Info("Triggered CheckRuns", "created", created, "nodes", len(targets))
-		if !test.Spec.Actions.DisableEvents {
-			r.Recorder.Eventf(&test, corev1.EventTypeNormal, "Triggered",
-				"Created %d run(s) across %d target node(s) through the %s annotation", created, len(targets), v1alpha1.AnnotationTrigger)
+		if len(nonce) > engine.MaxTriggerNonceBytes {
+			triggerErr = fmt.Errorf("the %s annotation is %d bytes long, at most %d are taken",
+				v1alpha1.AnnotationTrigger, len(nonce), engine.MaxTriggerNonceBytes)
+			if !test.Spec.Actions.DisableEvents {
+				// The refusal is recorded with the other events of the
+				// reconcile, after the status write that carries it.
+				events = append(events, nodeTestEvent{
+					eventType: corev1.EventTypeWarning,
+					reason:    "TriggerRejected",
+					message:   truncateUTF8(triggerErr.Error(), 1000),
+				})
+			}
+		} else {
+			created, err := r.createRuns(ctx, &test, targets, runs.Items, now, v1alpha1.TriggerByEvent, nonce, func(node string) string {
+				return engine.TriggerRunName(test.Name, node, nonce)
+			})
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			status.LastTrigger = nonce
+			log.Info("Triggered CheckRuns", "created", len(created), "nodes", len(targets))
+			if !test.Spec.Actions.DisableEvents {
+				// The count is the one of the attempt that will write the status:
+				// after a conflict it can be 0, because the retry finds the runs of
+				// its predecessor already created.
+				events = append(events, nodeTestEvent{
+					eventType: corev1.EventTypeNormal,
+					reason:    "Triggered",
+					message:   fmt.Sprintf("Created %d run(s) across %d target node(s) through the %s annotation", len(created), len(targets), v1alpha1.AnnotationTrigger),
+				})
+			}
 		}
 	}
 
@@ -188,15 +224,16 @@ func (r *NodeTestReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 	states := nodeStates(targets, runs.Items, settings)
 	status.Summary = engine.Summarize(states)
 	status.Active = countActive(runs.Items)
-	setConditions(&status, &test, found, plugin, targets, scheduleErr)
+	setConditions(&status, &test, found, plugin, targets, scheduleErr, triggerErr)
 
 	listed, omitted := engine.TrimNodeStates(states)
 
-	// The transitions are emitted while test.Status is still the previous
+	// The transitions are computed while test.Status is still the previous
 	// status: the baseline is the nodes it listed, and omittedBefore is how
-	// many of them it left out (issue #97).
+	// many of them it left out (issue #97). Recording waits for the status
+	// write below (issue #118).
 	if !test.Spec.Actions.DisableEvents {
-		r.emitTransitions(&test, before, listed, test.Status.NodesOmitted)
+		events = append(events, transitionsOf(before, listed, test.Status.NodesOmitted)...)
 	}
 
 	status.Nodes = listed
@@ -214,6 +251,9 @@ func (r *NodeTestReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 			return ctrl.Result{}, err
 		}
 	}
+	// The events follow the write that made their cause durable: on a
+	// conflict they were never recorded, and the retry records them once.
+	r.record(&test, events)
 	// The metrics registry is fed the full derivation, so the entries of the
 	// nodes the status leaves out are kept too.
 	reported := test
@@ -268,9 +308,13 @@ func clamp(d, min, max time.Duration) time.Duration {
 // that the dispatcher can hold the name of a run created by hand against it
 // (#31) even when the annotation on the NodeTest has moved on. runs are the
 // runs of the test that already exist. The concurrency policy decides what
-// happens when a node still has an active run. The returned error is nil when
-// every run either exists or was created.
-func (r *NodeTestReconciler) createRuns(ctx context.Context, test *v1alpha1.NodeTest, targets []string, runs []v1alpha1.CheckRun, slot time.Time, trigger v1alpha1.Trigger, nonce string, nameFor func(string) string) (int, error) {
+// happens when a node still has an active run. It returns the runs it created
+// (the objects as they were created, their status the zero value: an empty
+// phase counts as Pending through engine.IsActive), so the caller can judge a
+// later step of the same reconcile against them; a run that already existed is
+// in neither the result nor the count. The returned error is nil when every
+// run either exists or was created.
+func (r *NodeTestReconciler) createRuns(ctx context.Context, test *v1alpha1.NodeTest, targets []string, runs []v1alpha1.CheckRun, slot time.Time, trigger v1alpha1.Trigger, nonce string, nameFor func(string) string) ([]v1alpha1.CheckRun, error) {
 	if nameFor == nil {
 		nameFor = func(node string) string { return engine.RunName(test.Name, node, slot) }
 	}
@@ -288,7 +332,7 @@ func (r *NodeTestReconciler) createRuns(ctx context.Context, test *v1alpha1.Node
 		}
 	}
 
-	created := 0
+	var created []v1alpha1.CheckRun
 	for _, node := range targets {
 		name := nameFor(node)
 		busy := false
@@ -298,7 +342,8 @@ func (r *NodeTestReconciler) createRuns(ctx context.Context, test *v1alpha1.Node
 				// again is a no-op.
 				continue
 			}
-			switch test.Spec.ConcurrencyPolicy {
+			concurrency := engine.SettingsOf(test).Concurrency
+			switch concurrency {
 			case v1alpha1.ConcurrencyForbid:
 				busy = true
 			case v1alpha1.ConcurrencyReplace:
@@ -329,7 +374,7 @@ func (r *NodeTestReconciler) createRuns(ctx context.Context, test *v1alpha1.Node
 		}
 		// Deleting the test deletes its scheduled runs and, through them,
 		// their Pods.
-		if err := controllerutil.SetControllerReference(test, run, r.Scheme); err != nil {
+		if err := setControllerOwner(test, run, r.Scheme); err != nil {
 			return created, err
 		}
 		if err := r.Create(ctx, run); err != nil {
@@ -337,7 +382,7 @@ func (r *NodeTestReconciler) createRuns(ctx context.Context, test *v1alpha1.Node
 				return created, err
 			}
 		} else {
-			created++
+			created = append(created, *run)
 		}
 	}
 	return created, nil
@@ -404,8 +449,10 @@ func indexStates(states []v1alpha1.NodeState) map[string]v1alpha1.NodeState {
 	return index
 }
 
-// setConditions fills the Ready and Expectations conditions.
-func setConditions(status *v1alpha1.NodeTestStatus, test *v1alpha1.NodeTest, pluginFound bool, plugin *v1alpha1.Plugin, targets []string, scheduleErr error) {
+// setConditions fills the Ready and Expectations conditions. A triggerErr
+// that is not nil is the refusal of an oversized trigger nonce; it is
+// reported after an invalid schedule and before a missing Plugin.
+func setConditions(status *v1alpha1.NodeTestStatus, test *v1alpha1.NodeTest, pluginFound bool, plugin *v1alpha1.Plugin, targets []string, scheduleErr error, triggerErr error) {
 	ready := metav1.Condition{
 		Type:               ConditionReady,
 		Status:             metav1.ConditionTrue,
@@ -416,6 +463,8 @@ func setConditions(status *v1alpha1.NodeTestStatus, test *v1alpha1.NodeTest, plu
 	switch {
 	case scheduleErr != nil:
 		ready.Status, ready.Reason, ready.Message = metav1.ConditionFalse, ReasonInvalidSchedule, scheduleErr.Error()
+	case triggerErr != nil:
+		ready.Status, ready.Reason, ready.Message = metav1.ConditionFalse, ReasonInvalidTrigger, triggerErr.Error()
 	case !pluginFound:
 		ready.Status, ready.Reason, ready.Message = metav1.ConditionFalse, ReasonPluginNotFound,
 			"Plugin "+test.Spec.Plugin+" does not exist in namespace "+test.Namespace
@@ -432,26 +481,53 @@ func setConditions(status *v1alpha1.NodeTestStatus, test *v1alpha1.NodeTest, plu
 		ObservedGeneration: test.Generation,
 	}
 	if pluginFound && len(plugin.Spec.Outputs) > 0 {
+		// Only outputs of kind metric count as declared metrics, the kind the
+		// CRD spells as its default: empty counts, "metric" counts, "detail"
+		// does not, and a kind the CRD rejects does not count either.
 		declared := map[string]bool{}
+		details := map[string]bool{}
 		for _, output := range plugin.Spec.Outputs {
-			declared[output.Name] = true
+			switch output.Kind {
+			case "", "metric":
+				declared[output.Name] = true
+			case "detail":
+				details[output.Name] = true
+			}
 		}
-		var missing []string
+		var missing, asDetails []string
 		for _, expectation := range test.Spec.Expect {
 			if !declared[expectation.Metric] {
 				missing = append(missing, expectation.Metric)
+				if details[expectation.Metric] {
+					asDetails = append(asDetails, expectation.Metric)
+				}
 			}
 		}
 		if len(missing) > 0 {
 			expectations.Status, expectations.Reason = metav1.ConditionFalse, ReasonUndeclaredMetric
-			expectations.Message = "metrics not declared by Plugin " + plugin.Name + ": " + strings.Join(missing, ", ")
+			if len(asDetails) > 0 {
+				expectations.Message = "metrics not declared as metrics by Plugin " + plugin.Name + ": " + strings.Join(missing, ", ") +
+					" (declared as details: " + strings.Join(asDetails, ", ") + ")"
+			} else {
+				expectations.Message = "metrics not declared by Plugin " + plugin.Name + ": " + strings.Join(missing, ", ")
+			}
 		}
 	}
 	meta.SetStatusCondition(&status.Conditions, expectations)
 }
 
-// emitTransitions reports nodes that started or stopped failing. The event
-// message carries the plugin summary, so it is cut like every other.
+// nodeTestEvent is one event a reconcile owes: it is computed where its
+// cause is derived and recorded after the status write that made the cause
+// durable (issue #118), so that a conflict on the write cannot repeat it.
+type nodeTestEvent struct {
+	eventType string
+	reason    string
+	message   string
+}
+
+// transitionsOf returns the events for the nodes that started or stopped
+// failing. The event message carries the plugin summary, so it is cut like
+// every other.
 //
 // Only the nodes the status lists are walked: a node the cap leaves out
 // records nothing, in either direction, so its events cannot repeat on every
@@ -462,19 +538,35 @@ func setConditions(status *v1alpha1.NodeTestStatus, test *v1alpha1.NodeTest, plu
 // rules. A node it did not list is a target that joined the test only when
 // the previous status left nothing out (omittedBefore is zero): otherwise it
 // may have been failing beyond the cap all along, and it records nothing.
-func (r *NodeTestReconciler) emitTransitions(test *v1alpha1.NodeTest, before map[string]v1alpha1.NodeState, listed []v1alpha1.NodeState, omittedBefore int32) {
+func transitionsOf(before map[string]v1alpha1.NodeState, listed []v1alpha1.NodeState, omittedBefore int32) []nodeTestEvent {
+	events := make([]nodeTestEvent, 0, len(listed))
 	joined := omittedBefore == 0
 	for _, state := range listed {
 		old, had := before[state.Name]
 		started := (had && !old.Failing) || (!had && joined)
 		switch {
 		case state.Failing && started:
-			r.Recorder.Eventf(test, corev1.EventTypeWarning, "NodeCheckFailed", "%s",
-				truncateUTF8("Node "+state.Name+" fails: "+describe(state), 1000))
+			events = append(events, nodeTestEvent{
+				eventType: corev1.EventTypeWarning,
+				reason:    "NodeCheckFailed",
+				message:   truncateUTF8("Node "+state.Name+" fails: "+describe(state), 1000),
+			})
 		case had && old.Failing && !state.Failing:
-			r.Recorder.Eventf(test, corev1.EventTypeNormal, "NodeRecovered", "%s",
-				truncateUTF8("Node "+state.Name+" passes again: "+describe(state), 1000))
+			events = append(events, nodeTestEvent{
+				eventType: corev1.EventTypeNormal,
+				reason:    "NodeRecovered",
+				message:   truncateUTF8("Node "+state.Name+" passes again: "+describe(state), 1000),
+			})
 		}
+	}
+	return events
+}
+
+// record makes the Eventf calls of the events a reconcile computed. test is
+// the object the events are attached to.
+func (r *NodeTestReconciler) record(test *v1alpha1.NodeTest, events []nodeTestEvent) {
+	for _, e := range events {
+		r.Recorder.Eventf(test, e.eventType, e.reason, "%s", e.message)
 	}
 }
 

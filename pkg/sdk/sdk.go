@@ -230,7 +230,8 @@ func fieldSet(t reflect.Type) map[string]reflect.Type {
 }
 
 // checkKeys reports the first key of a JSON object that the struct fields do
-// not declare, recursing into nested structs and slices/arrays of structs.
+// not declare, recursing into nested structs, slices/arrays of structs and
+// the struct values of maps.
 func checkKeys(object map[string]json.RawMessage, fields map[string]reflect.Type, prefix string) error {
 	for key, value := range object {
 		keyType, known := fields[key]
@@ -244,6 +245,11 @@ func checkKeys(object map[string]json.RawMessage, fields map[string]reflect.Type
 	return nil
 }
 
+// checkValue walks one JSON value against the type it is decoded into and
+// reports the first unknown key it meets, wherever structs can hide: in a
+// nested object, in a slice or an array, and in the values of a map. The keys
+// of a map are data and are never checked; a JSON value that does not have the
+// shape of its type (null included) is left to the decoding below.
 func checkValue(raw json.RawMessage, targetType reflect.Type, path string) error {
 	for targetType.Kind() == reflect.Pointer {
 		targetType = targetType.Elem()
@@ -272,6 +278,29 @@ func checkValue(raw json.RawMessage, targetType reflect.Type, path string) error
 		elemType := targetType.Elem()
 		for i, item := range items {
 			if err := checkValue(item, elemType, fmt.Sprintf("%s[%d]", path, i)); err != nil {
+				return err
+			}
+		}
+	case reflect.Map:
+		if !strings.HasPrefix(trimmed, "{") {
+			return nil
+		}
+		elemType := targetType.Elem()
+		for elemType.Kind() == reflect.Pointer {
+			elemType = elemType.Elem()
+		}
+		switch elemType.Kind() {
+		case reflect.Struct, reflect.Slice, reflect.Array, reflect.Map:
+		default:
+			// A scalar or an interface element carries no keys to check.
+			return nil
+		}
+		var nested map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &nested); err != nil {
+			return fmt.Errorf("field %q: %w", path, err)
+		}
+		for key, value := range nested {
+			if err := checkValue(value, targetType.Elem(), path+"["+key+"]"); err != nil {
 				return err
 			}
 		}

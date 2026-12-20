@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
@@ -80,15 +81,22 @@ func (r *PluginReconciler) reconcile(ctx context.Context, req ctrl.Request) erro
 		ObservedGeneration: plugin.Generation,
 	})
 
-	if previousImage != "" && previousImage != plugin.Spec.Pod.Image && r.Recorder != nil {
-		r.Recorder.Eventf(&plugin, corev1.EventTypeNormal, "PluginUpdated",
-			"Image changed from %q to %q; the next CheckRun uses the new one", previousImage, plugin.Spec.Pod.Image)
+	// The image change is decided while the previous status is still at hand
+	// and recorded once the status write below has made it durable or no
+	// write was needed (issue #156): a write that fails is a requeue, and
+	// the retry records the event once, not once per failed attempt.
+	var updatedMsg string
+	if previousImage != "" && previousImage != plugin.Spec.Pod.Image {
+		updatedMsg = fmt.Sprintf("Image changed from %q to %q; the next CheckRun uses the new one", previousImage, plugin.Spec.Pod.Image)
 	}
 	if !apiequality.Semantic.DeepEqual(plugin.Status, status) {
 		plugin.Status = status
 		if err := r.Status().Update(ctx, &plugin); err != nil {
 			return err
 		}
+	}
+	if updatedMsg != "" && r.Recorder != nil {
+		r.Recorder.Eventf(&plugin, corev1.EventTypeNormal, "PluginUpdated", "%s", truncateUTF8(updatedMsg, 1000))
 	}
 	return nil
 }
