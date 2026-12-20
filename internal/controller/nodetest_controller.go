@@ -451,13 +451,23 @@ func setConditions(status *v1alpha1.NodeTestStatus, test *v1alpha1.NodeTest, plu
 	}
 	if pluginFound && len(plugin.Spec.Outputs) > 0 {
 		declared := map[string]bool{}
+		details := map[string]bool{}
 		for _, output := range plugin.Spec.Outputs {
-			declared[output.Name] = true
+			switch output.Kind {
+			case "", "metric":
+				declared[output.Name] = true
+			case "detail":
+				details[output.Name] = true
+			}
 		}
 		var missing []string
 		for _, expectation := range test.Spec.Expect {
 			if !declared[expectation.Metric] {
-				missing = append(missing, expectation.Metric)
+				if details[expectation.Metric] {
+					missing = append(missing, expectation.Metric+" (declared as detail)")
+				} else {
+					missing = append(missing, expectation.Metric)
+				}
 			}
 		}
 		if len(missing) > 0 {
