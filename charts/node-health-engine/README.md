@@ -10,6 +10,8 @@ helm install node-health-engine ./charts/node-health-engine \
   --create-namespace
 ```
 
+The Pods of the release carry the labels `app.kubernetes.io/name=node-health-engine` and `app.kubernetes.io/instance=<release>`; the notes printed after an install select them by these labels.
+
 ## Key Values
 
 | Key | Default | Description |

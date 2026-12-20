@@ -2,7 +2,7 @@ node-health-engine has been deployed!
 
 1. Verify the controller manager is running:
 
-   kubectl -n {{ .Release.Namespace }} get pods -l "control-plane=controller-manager,app.kubernetes.io/name={{ include "node-health-engine.name" . }}"
+   kubectl -n {{ .Release.Namespace }} get pods -l "app.kubernetes.io/name={{ include "node-health-engine.name" . }},app.kubernetes.io/instance={{ .Release.Name }}"
 
 2. Inspect cluster resources using short names:
 
