@@ -516,10 +516,25 @@ func (r *CheckRunReconciler) cleanupFinalPod(ctx context.Context, run *v1alpha1.
 	return client.IgnoreNotFound(r.Delete(ctx, pod))
 }
 
+// setControllerOwner makes owner the controller owner of object with
+// blockOwnerDeletion false, everywhere the engine sets a controller
+// reference. The default of controllerutil.SetControllerReference sets the
+// field to true, and under the OwnerReferencesPermissionEnforcement admission
+// plugin (on by default on OpenShift) writing such an owner reference demands
+// the update verb on the finalizers subresource of the owner, which the
+// generated role does not grant: the create of a scheduled run, the adoption
+// patch and the create of the plugin Pod would all be Forbidden. This engine
+// has no finalizer and never deletes in the foreground, so the field buys
+// nothing here; the garbage collector still removes a run with its NodeTest
+// and a Pod with its run.
+func setControllerOwner(owner, object metav1.Object, scheme *runtime.Scheme) error {
+	return controllerutil.SetControllerReference(owner, object, scheme, controllerutil.WithBlockOwnerDeletion(false))
+}
+
 // setOwner patches the NodeTest in as the controller owner of the run.
 func (r *CheckRunReconciler) setOwner(ctx context.Context, run *v1alpha1.CheckRun, test *v1alpha1.NodeTest) error {
 	patched := run.DeepCopy()
-	if err := controllerutil.SetControllerReference(test, patched, r.Scheme); err != nil {
+	if err := setControllerOwner(test, patched, r.Scheme); err != nil {
 		return err
 	}
 	if err := r.Patch(ctx, patched, client.MergeFrom(run)); err != nil {
@@ -752,7 +767,7 @@ func (r *CheckRunReconciler) ensurePod(ctx context.Context, run *v1alpha1.CheckR
 	if err != nil {
 		return err
 	}
-	if err := controllerutil.SetControllerReference(run, pod, r.Scheme); err != nil {
+	if err := setControllerOwner(run, pod, r.Scheme); err != nil {
 		return err
 	}
 	if err := r.Create(ctx, pod); err != nil && !apierrors.IsAlreadyExists(err) {

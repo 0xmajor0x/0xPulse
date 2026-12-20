@@ -38,7 +38,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -329,7 +328,7 @@ func (r *NodeTestReconciler) createRuns(ctx context.Context, test *v1alpha1.Node
 		}
 		// Deleting the test deletes its scheduled runs and, through them,
 		// their Pods.
-		if err := controllerutil.SetControllerReference(test, run, r.Scheme); err != nil {
+		if err := setControllerOwner(test, run, r.Scheme); err != nil {
 			return created, err
 		}
 		if err := r.Create(ctx, run); err != nil {
