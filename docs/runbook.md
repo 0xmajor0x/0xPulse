@@ -295,6 +295,31 @@ kubectl -n node-health-engine-system logs deploy/node-health-engine-controller-m
 kubectl -n node-health-engine-system scale deployment/node-health-engine-controller-manager --replicas=0
 ```
 
+Handover of the leader lease: on `SIGTERM` the old manager releases its lease
+at once and the new one takes it at its next poll (2 to 4.4 s), so a rolling
+restart costs a few seconds without a manager - about 28 s before the fix of
+2026-12-20. The integration scenario `TestHandoverOnRollingRestartIsBounded`
+measures the gap on every e2e run, from the `Killing` event of the old Pod to
+the new holder of the Lease, and fails above 18.8 s: 1 to 4 s on kind (three
+runs of 2026-12-20), 27 to 32 s with the manager before the fix. To measure it
+by hand, compare the `SIGTERM` of the old Pod with the acquisition of the new
+one:
+
+```sh
+# SIGTERM time of the old Pod (the Killing event of the kubelet)
+kubectl -n node-health-engine-system get events --field-selector reason=Killing \
+  -o custom-columns='TIME:.firstTimestamp,POD:.involvedObject.name'
+
+# First attempt and acquisition of the new Pod
+kubectl -n node-health-engine-system logs deployment/node-health-engine-controller-manager -c manager --since=10m \
+  | grep -iE 'attempting to acquire leader lease|successfully acquired lease'
+```
+
+Expected: the acquisition follows the `SIGTERM` by one poll (2 to 4.4 s), at
+most by 15 s when the API server is slow. About 25 s means the old manager
+died holding the lease: check `terminationGracePeriodSeconds` of the
+Deployment (10 s or more, the budget of the release).
+
 ---
 
 ## 4. Useful PromQL queries

@@ -191,7 +191,11 @@ podAnnotations: {}
 # -- Priority class of the manager Pod. Leave empty for the cluster default.
 priorityClassName: ""
 
-# -- Seconds the manager is given to shut down gracefully.
+# -- Seconds the kubelet waits between SIGTERM and SIGKILL of the manager
+# Pod. On SIGTERM the manager releases its leader lease at once and exits;
+# client-go gives the release up to the renew deadline (10 s). Keep this at
+# 10 or more: a manager killed before it released leaves the cluster without
+# a manager until the lease expires (15 s more).
 terminationGracePeriodSeconds: 10
 
 # -- Security context of the manager Pod. The defaults comply with the

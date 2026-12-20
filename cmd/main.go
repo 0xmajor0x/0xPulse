@@ -156,16 +156,8 @@ func main() {
 		metricsServerOptions.KeyName = metricsCertKey
 	}
 
-	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
-		Scheme:                 scheme,
-		Metrics:                metricsServerOptions,
-		HealthProbeBindAddress: probeAddr,
-		LeaderElection:         enableLeaderElection,
-		LeaderElectionID:       "b0f3540e.nodehealth.io",
-		// A manager that shuts down hands its lease over at once, instead
-		// of letting its successor wait for the lease to expire.
-		LeaderElectionReleaseOnCancel: true,
-	})
+	managerOpts := managerOptions(metricsServerOptions, probeAddr, enableLeaderElection)
+	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), managerOpts)
 	if err != nil {
 		setupLog.Error(err, "Failed to start manager")
 		os.Exit(1)
@@ -270,6 +262,37 @@ func registerManualRunsTargetsOnly(fs *flag.FlagSet, target *bool) {
 		"End a manually created CheckRun as Error/NodeNotTargeted when its node is not a target of its NodeTest "+
 			"(excludeNodes, a control-plane node with includeControlPlane false, or a nodeSelector miss), "+
 			"instead of running the plugin there.")
+}
+
+// gracefulShutdownTimeout is how long the manager waits for its runnables to
+// stop before it releases its lease and exits. A manager that is asked to stop
+// stops its runnables first and releases its lease last: controller-runtime
+// v0.25.0 cancels the leader election in a deferred call of
+// engageStopProcedure (pkg/manager/internal.go), once the runnables stopped or
+// this timeout expired. Its default of 30 s is longer than the 10 s the kubelet
+// gives the Pod, so a manager whose runnables were slow to stop was killed
+// before it released, and its successor had to wait for the lease to expire
+// (15 s, plus up to two polls of 2 to 4.4 s). The manager therefore does not
+// wait at all: it releases at once and leaves the whole grace period of its
+// Pod to the release, which client-go bounds by the renew deadline (10 s by
+// default). Nothing is lost by not waiting: the same stop procedure cancels
+// the contexts of the runnables, and a reconcile that is cut short ends no
+// differently from one cut short by a crash, which the controllers survive.
+const gracefulShutdownTimeout = time.Duration(0)
+
+// managerOptions returns the options of the manager.
+func managerOptions(metrics metricsserver.Options, probeAddr string, enableLeaderElection bool) ctrl.Options {
+	return ctrl.Options{
+		Scheme:                 scheme,
+		Metrics:                metrics,
+		HealthProbeBindAddress: probeAddr,
+		LeaderElection:         enableLeaderElection,
+		LeaderElectionID:       "b0f3540e.nodehealth.io",
+		// A manager that shuts down hands its lease over at once, instead
+		// of letting its successor wait for the lease to expire.
+		LeaderElectionReleaseOnCancel: true,
+		GracefulShutdownTimeout:       new(gracefulShutdownTimeout),
+	}
 }
 
 // newDebugServer serves pprof on addr. It runs on every replica, not only
