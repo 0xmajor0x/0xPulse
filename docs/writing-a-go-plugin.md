@@ -26,16 +26,16 @@ nhe-plugin-params/
   Dockerfile      a static binary on distroless
 ```
 
-The SDK lives in this repository (`pkg/sdk`), and the module path `github.com/nodehealth-io/node-health-engine` is not published yet, so the plugin's `go.mod` points at a checkout of the repository through a `replace` directive: put the path of your own checkout there. The `go` directive matches the repository's `go.mod`:
+The SDK lives in this repository (`pkg/sdk`), and the module path `github.com/0xmajor0x/0xPulse` is not published yet, so the plugin's `go.mod` points at a checkout of the repository through a `replace` directive: put the path of your own checkout there. The `go` directive matches the repository's `go.mod`:
 
 ```go
 module example.com/nhe-plugin-params
 
 go 1.26.0
 
-require github.com/nodehealth-io/node-health-engine v0.0.0
+require github.com/0xmajor0x/0xPulse v0.0.0
 
-replace github.com/nodehealth-io/node-health-engine => ../node-health-engine
+replace github.com/0xmajor0x/0xPulse => ../0xpulse
 ```
 
 ## 1. What a plugin is
@@ -62,7 +62,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/nodehealth-io/node-health-engine/pkg/sdk"
+	"github.com/0xmajor0x/0xPulse/pkg/sdk"
 )
 ```
 
@@ -219,7 +219,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nodehealth-io/node-health-engine/pkg/sdk"
+	"github.com/0xmajor0x/0xPulse/pkg/sdk"
 )
 ```
 
@@ -313,10 +313,10 @@ The binary must be static: the distroless base image has no C library, and a dyn
 # The plugin binary is built on the host by `make build-plugins` and copied
 # from bin/. Build from the repository root:
 #
-#   docker build -f test/plugins/params/Dockerfile -t nodehealth-engine/plugin-params:dev .
+#   docker build -f test/plugins/params/Dockerfile -t 0xpulse/plugin-params:dev .
 FROM gcr.io/distroless/static-debian12:nonroot
-LABEL org.opencontainers.image.title="node-health-engine plugin params" \
-      org.opencontainers.image.description="node-health-engine test plugin that reports the numbers of its params"
+LABEL org.opencontainers.image.title="0xpulse plugin params" \
+      org.opencontainers.image.description="0xpulse test plugin that reports the numbers of its params"
 COPY --chmod=0555 bin/plugin-params /params
 USER 65532:65532
 ENTRYPOINT ["/params"]
@@ -348,7 +348,7 @@ spec:
   displayName: Taints
   description: Counts the taints of a node and reports them as metrics.
   pod:
-    image: nodehealth-engine/plugin-taints:dev
+    image: 0xpulse/plugin-taints:dev
     serviceAccountName: plugin-taints
     automountServiceAccountToken: true
   outputs:
@@ -392,7 +392,7 @@ spec:
 
 The taints plugin needs the API, so its `Plugin` names a ServiceAccount and turns the token on; the token is mounted only when the Plugin names one. The manifests use the namespace `node-health` - create it or change `metadata.namespace`.
 
-For the plugin of this walkthrough the manifests are the same with three differences, none of them new YAML: the image is `nodehealth-engine/plugin-params:dev`; there is no `serviceAccountName` and no `automountServiceAccountToken` (the params plugin calls no API); and there is no `outputs` list and no `expect` (the params plugin reports details, not metrics - `outputs` is optional and documents the metrics that `expect` entries compare).
+For the plugin of this walkthrough the manifests are the same with three differences, none of them new YAML: the image is `0xpulse/plugin-params:dev`; there is no `serviceAccountName` and no `automountServiceAccountToken` (the params plugin calls no API); and there is no `outputs` list and no `expect` (the params plugin reports details, not metrics - `outputs` is optional and documents the metrics that `expect` entries compare).
 
 `spec.params` is an arbitrary JSON object; the engine passes it to the plugin through `Input.Params` unchanged, and it must decode into the params struct of section 4. A new NodeTest runs immediately unless `spec.deferFirstRun` is set. The schedule is a 5-field cron expression, an `@descriptor` or `@every 1m`, optionally prefixed with `CRON_TZ=`; the [README, "Scheduler"](../README.md#scheduler) has the details.
 
@@ -440,7 +440,7 @@ go run ./plugins/taints --node nhe-worker --kubeconfig ~/.kube/config --params '
 1. Make the image reachable. Push it to a registry the cluster pulls from, or stream it into the nodes of a kind cluster:
 
    ```sh
-   hack/kind-load.sh --cluster nhe nodehealth-engine/plugin-params:dev
+   hack/kind-load.sh --cluster nhe 0xpulse/plugin-params:dev
    ```
 
    (`make kind-load` does this for all the images of the repository, including `plugin-params`; the script streams `docker save` into every node because `kind load docker-image` fails on Docker installations with the containerd image store.)

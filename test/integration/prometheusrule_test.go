@@ -58,7 +58,7 @@ const (
 	// the scenario cannot collide with the rest of the suite.
 	promRuleNamespace = "nhe-it-promrule"
 	// promRuleRelease is the Helm release name of the render; it names the
-	// rendered objects (<release>-node-health-engine-alerts).
+	// rendered objects (<release>-0xpulse-alerts).
 	promRuleRelease = "nhe-it-promrule"
 	// promRuleCRDName is the name of the CRD manifest.
 	promRuleCRDName = "prometheusrules.monitoring.coreos.com"
@@ -100,7 +100,7 @@ type promRuleDoc struct {
 // TestPrometheusRuleOfTheChart proves that the PrometheusRule of the chart is
 // accepted by the API server and carries every alert of
 // config/prometheus/alerts.yaml with the same expr. The chart keeps its own
-// copy of the rules in charts/node-health-engine/files/prometheus-rules.yaml;
+// copy of the rules in charts/0xpulse/files/prometheus-rules.yaml;
 // comparing what the API server stores with config/prometheus/alerts.yaml is
 // what keeps the two copies from drifting. The PrometheusRule CRD of the
 // prometheus-operator is installed for the duration of the scenario and
@@ -109,7 +109,7 @@ func TestPrometheusRuleOfTheChart(t *testing.T) {
 	ctx := context.Background()
 	dyn := newDynamicClient(t)
 
-	chartDir, err := filepath.Abs("../../charts/node-health-engine")
+	chartDir, err := filepath.Abs("../../charts/0xpulse")
 	if err != nil {
 		t.Fatalf("resolving the chart directory: %v", err)
 	}

@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Command manager runs node-health-engine: it schedules NodeTests, queues
+// Command manager runs 0xPulse: it schedules NodeTests, queues
 // their CheckRuns and launches the plugin Pods on the nodes under test.
 package main
 

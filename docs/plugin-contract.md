@@ -1,4 +1,4 @@
-# The node-health-engine plugin contract
+# The 0xPulse plugin contract
 
 A specification of how the engine launches a plugin and what it expects back. A plugin can be any container - a Go binary on `pkg/sdk`, a shell script in `busybox`, Python: the language does not matter, the protocol does. How to connect a plugin to the engine is described in the [README](../README.md), the engine internals in [architecture.md](architecture.md).
 
@@ -192,7 +192,7 @@ Pod labels for debugging (`kubectl get pods -n <namespace> -l ...`):
 | `nodehealth.io/node` | Name of the node |
 | `nodehealth.io/plugin` | Name of the `Plugin` |
 | `nodehealth.io/trigger` | `Schedule` / `Trigger` / `Manual` |
-| `app.kubernetes.io/managed-by` | `node-health-engine` |
+| `app.kubernetes.io/managed-by` | `0xpulse` |
 
 The label value is set only when it is valid as a label value (at most 63 characters, valid characters). After the run the Pod is deleted; to keep the Pods of unsuccessful runs for investigation, start the manager with `--keep-failed-pods`.
 
@@ -217,7 +217,7 @@ In other languages the same rule should be followed by hand: parse `params` from
 
 ## 9. The Go SDK reference
 
-Package `github.com/nodehealth-io/node-health-engine/pkg/sdk`. Import: `github.com/nodehealth-io/node-health-engine/pkg/sdk`.
+Package `github.com/0xmajor0x/0xPulse/pkg/sdk`. Import: `github.com/0xmajor0x/0xPulse/pkg/sdk`.
 
 | Element | Signature / value | Purpose |
 |---|---|---|
@@ -253,7 +253,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/nodehealth-io/node-health-engine/pkg/sdk"
+	"github.com/0xmajor0x/0xPulse/pkg/sdk"
 )
 
 func main() {

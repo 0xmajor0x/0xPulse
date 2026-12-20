@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Command taints is a node-health-engine plugin that counts the taints of
+// Command taints is a 0xPulse plugin that counts the taints of
 // the node it runs on.
 //
 // The plugin only reports. Whether a number of taints is acceptable is up to

@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package engine holds the parts of node-health-engine that do not talk to
+// Package engine holds the parts of 0xPulse that do not talk to
 // the Kubernetes API: naming, scheduling, queue budgets, the plugin result
 // contract and the plugin Pod. Everything here is a pure function of its
 // inputs, so the controllers stay thin and the logic is unit tested.

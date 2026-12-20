@@ -1,6 +1,6 @@
 # Contributing
 
-Thank you for thinking about contributing to node-health-engine. This file explains how to report a defect, how to propose a change, and where the rules of the project live.
+Thank you for thinking about contributing to 0xPulse. This file explains how to report a defect, how to propose a change, and where the rules of the project live.
 
 ## Reporting a defect
 
@@ -21,7 +21,7 @@ Every change starts from an issue, even a small one.
 2. Open one pull request per issue into `main`, and reference the issue with `Fixes #N` in the body.
 3. Every CI check must be green on the pull request:
    - `Lint / golangci-lint` - `make lint-config`, `make lint`;
-   - `Lint / Helm chart` - `helm lint charts/node-health-engine`;
+   - `Lint / Helm chart` - `helm lint charts/0xpulse`;
    - `Lint / Shellcheck` - `shellcheck hack/*.sh`;
    - `Tests / Unit tests` - `go test -race -count=1 ./...`, then `govulncheck`;
    - one `E2E Tests / Run on kind (<minor>)` job per Kubernetes minor of `hack/k8s-versions.txt` - each leg runs `make e2e` on its own kind cluster.

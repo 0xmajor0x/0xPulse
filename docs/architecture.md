@@ -1,4 +1,4 @@
-# node-health-engine architecture
+# 0xPulse architecture
 
 A technical analysis of the engine: principles, the reconcile loops of the four controllers, the queue, the scheduler and node actions. User documentation is in the [README](../README.md), the plugin contract in [plugin-contract.md](plugin-contract.md), operations in [runbook.md](runbook.md).
 
@@ -126,7 +126,7 @@ NodeTest.reconcile
 
 ### 3.1 Common
 
-- All four controllers are registered in `cmd/main.go` under the names `plugin`, `nodetest`, `checkrun`, `nodehealth` and record events through `mgr.GetEventRecorderFor("node-health-engine")`.
+- All four controllers are registered in `cmd/main.go` under the names `plugin`, `nodetest`, `checkrun`, `nodehealth` and record events through `mgr.GetEventRecorderFor("0xpulse")`.
 - Concurrency is set by the flags: `--nodetest-concurrency` (4), `--checkrun-concurrency` (8), `--nodehealth-concurrency` (4); the `plugin` controller has a fixed 2.
 - Field indexes are registered on the manager before the controllers start (and on the fake client in unit tests):
 
@@ -263,7 +263,7 @@ Then `collect` writes the status (phase, `reason`, `message`, `finishedTime`, `d
 | Field | Value |
 |---|---|
 | `metadata.name`, `metadata.namespace` | `nhe-<uid>`, the namespace of the `CheckRun` |
-| `metadata.labels` | `app.kubernetes.io/managed-by: node-health-engine`, `nodehealth.io/managed: true`, `nodehealth.io/trigger: <trigger>`; plus `nodehealth.io/check-run`, `nodehealth.io/test`, `nodehealth.io/node`, `nodehealth.io/plugin` if their values are valid label values (≤63) |
+| `metadata.labels` | `app.kubernetes.io/managed-by: 0xpulse`, `nodehealth.io/managed: true`, `nodehealth.io/trigger: <trigger>`; plus `nodehealth.io/check-run`, `nodehealth.io/test`, `nodehealth.io/node`, `nodehealth.io/plugin` if their values are valid label values (≤63) |
 | `spec.nodeName` | `spec.node` of the run: the Pod is pinned to the node, the scheduler does not take part |
 | `spec.restartPolicy` | `Never` |
 | `spec.activeDeadlineSeconds` | `max(timeoutSeconds, 1)`: the kubelet kills the container at the deadline |

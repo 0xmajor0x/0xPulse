@@ -1,6 +1,6 @@
 # taints
 
-A [node-health-engine](../../README.md) plugin that counts the taints of the node it runs on.
+A [0xPulse](../../README.md) plugin that counts the taints of the node it runs on.
 
 The plugin only reports what it sees. Whether a number of taints is a problem is up to the
 NodeTest, either through the `maxTaints` param or through an expectation on the `taints` metric.

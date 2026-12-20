@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package sdk is the contract between node-health-engine and its plugins.
+// Package sdk is the contract between 0xPulse and its plugins.
 //
 // A plugin is any container whose main process reads a check Input and prints
 // exactly one JSON Result line on stdout. The engine launches the plugin as a

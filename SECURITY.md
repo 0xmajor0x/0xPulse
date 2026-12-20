@@ -6,7 +6,7 @@ In scope is everything the engine ships and runs with its own authority:
 
 - the manager - `cmd/` and `internal/`: the controllers, the queue and the scheduler, the plugin Pod builder, the way labels and taints under the `nodehealth.io/` prefix are written to nodes;
 - the plugin SDK `pkg/sdk` and the contract it implements ([docs/plugin-contract.md](docs/plugin-contract.md));
-- the Helm chart `charts/node-health-engine/`;
+- the Helm chart `charts/0xpulse/`;
 - the scripts under `hack/`.
 
 By default the engine hardens the plugin Pod it builds: no privilege escalation, all capabilities dropped, seccomp `RuntimeDefault`, and the ServiceAccount token mounted only when the `Plugin` names one. `docs/plugin-contract.md`, section 7, lists the exact defaults.

@@ -38,7 +38,7 @@ spec:
     schema:
       openAPIV3Schema:
         description: |-
-          Plugin is the Schema for the plugins API. A Plugin tells node-health-engine
+          Plugin is the Schema for the plugins API. A Plugin tells 0xPulse
           how to run a check; it can be added or changed at any time and takes effect
           on the next CheckRun without restarting the engine.
         properties:
