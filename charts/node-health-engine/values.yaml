@@ -2,8 +2,9 @@
 #
 # Every CLI flag of the manager (cmd/main.go) that this chart exposes is
 # passed from these values, see the "node-health-engine.managerArgs" helper
-# in templates/_helpers.tpl. Flags without a value here, for example the zap
-# logging flags, go into extraArgs.
+# in templates/_helpers.tpl. Two zap flags have no value here on purpose:
+# --zap-encoder and --zap-stacktrace-level go into extraArgs, like any other
+# flag the chart has no value for.
 #
 # Example:
 #   helm install nhe charts/node-health-engine \
@@ -87,6 +88,26 @@ metrics:
   # -- Port of the metrics endpoint inside the container. The metrics
   # Service exposes the same port.
   port: 8443
+  # -- HTTP/2 on the metrics server (--enable-http2). The default equals the
+  # default of the flag: HTTP/2 stays disabled unless asked for, because of
+  # the HTTP/2 Stream Cancellation and Rapid Reset CVEs (see the comment in
+  # cmd/main.go).
+  enableHttp2: false
+  # -- Directory that contains the metrics server certificate
+  # (--metrics-cert-path). Empty keeps the self-signed certificate the
+  # manager generates. A non-empty path is the switch: only then are
+  # --metrics-cert-path, --metrics-cert-name and --metrics-cert-key
+  # rendered. The files must be mounted into the container; extraVolumes and
+  # extraVolumeMounts below carry examples that mount a Secret named
+  # metrics-server-cert at /tmp/k8s-metrics-server/metrics-certs, which is
+  # the path to set here.
+  certPath: ""
+  # -- Name of the certificate file inside metrics.certPath
+  # (--metrics-cert-name). Only rendered when certPath is set.
+  certName: tls.crt
+  # -- Name of the key file inside metrics.certPath (--metrics-cert-key).
+  # Only rendered when certPath is set.
+  certKey: tls.key
   service:
     # -- Type of the metrics Service.
     type: ClusterIP
@@ -134,6 +155,25 @@ pprof:
   # Service; reach it with kubectl port-forward.
   port: 6060
 
+# Settings of the zap logger of the manager. --zap-encoder and
+# --zap-stacktrace-level have no value here: they go into extraArgs.
+logging:
+  # -- Development mode of the logger (--zap-devel). false is production:
+  # JSON at Info with stack traces from Error, which is also the default of
+  # the binary. true logs the console encoder at Debug with stack traces
+  # from Warn; it is useful while debugging, not in a running cluster.
+  development: false
+  # -- Level of the logger (--zap-log-level): debug, info, error, panic or
+  # an integer > 0 for finer debug levels. The flag default in the binary is
+  # unset, which means Info in production mode; the value states it
+  # explicitly.
+  level: info
+  # -- Format of the log timestamps (--zap-time-encoding): epoch, millis,
+  # nano, iso8601, rfc3339 or rfc3339nano. The default of the flag is epoch
+  # (seconds since 1970 as a float), which is unreadable in a log line,
+  # hence rfc3339.
+  timeEncoding: rfc3339
+
 serviceAccount:
   # -- Create a ServiceAccount for the manager. The manager needs one: it
   # talks to the API server. When false, serviceAccount.name must name an
@@ -157,8 +197,8 @@ rbac:
 # values above. A flag given twice is taken from the last occurrence, so
 # these override the values.
 extraArgs: []
-#  - --zap-log-level=2
-#  - --zap-time-encoding=rfc3339
+#  - --zap-encoder=json
+#  - --zap-stacktrace-level=warn
 
 # -- Extra environment variables of the manager container.
 extraEnv: []

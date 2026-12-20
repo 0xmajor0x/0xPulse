@@ -25,6 +25,12 @@ helm install node-health-engine ./charts/node-health-engine \
 | `queue.manualRunsTargetsOnly` | `false` | End a manual `CheckRun` on a node its `NodeTest` does not target as `Error`/`NodeNotTargeted` (`--manual-runs-targets-only`) |
 | `metrics.enabled` | `true` | Enable metrics endpoint & Service |
 | `metrics.secure` | `true` | Serve metrics over HTTPS with authn/authz |
+| `metrics.enableHttp2` | `false` | HTTP/2 on the metrics server (`--enable-http2`); off by default because of the HTTP/2 Rapid Reset and Stream Cancellation CVEs |
+| `metrics.certPath` | `""` | Directory with a metrics server certificate to serve instead of the self-signed one (`--metrics-cert-path`); mount the files with `extraVolumes`/`extraVolumeMounts`. A non-empty path is the switch that also renders the two values below |
+| `metrics.certName`, `metrics.certKey` | `tls.crt`, `tls.key` | File names inside `metrics.certPath` (`--metrics-cert-name`, `--metrics-cert-key`) |
+| `logging.development` | `false` | `--zap-devel`: development mode (console encoder, `Debug`, stack traces from `Warn`); off keeps the production logger (JSON, `Info`, stack traces from `Error`) |
+| `logging.level` | `info` | Log level (`--zap-log-level`): `debug`, `info`, `error`, `panic` or an integer > 0 |
+| `logging.timeEncoding` | `rfc3339` | Log timestamp format (`--zap-time-encoding`); the `epoch` default of zap is unreadable |
 | `metrics.serviceMonitor.enabled` | `false` | Create Prometheus Operator `ServiceMonitor` |
 | `metrics.serviceMonitor.labels` | `{}` | Labels Prometheus selects ServiceMonitors by (e.g. `release: kube-prometheus-stack`) |
 | `metrics.prometheusRule.enabled` | `false` | Create a Prometheus Operator `PrometheusRule` with the alerting rules of the engine |
