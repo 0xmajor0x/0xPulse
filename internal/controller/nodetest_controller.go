@@ -190,11 +190,15 @@ func (r *NodeTestReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 	status.Active = countActive(runs.Items)
 	setConditions(&status, &test, found, plugin, targets, scheduleErr)
 
+	listed, omitted := engine.TrimNodeStates(states)
+
+	// The transitions are emitted while test.Status is still the previous
+	// status: the baseline is the nodes it listed, and omittedBefore is how
+	// many of them it left out (issue #97).
 	if !test.Spec.Actions.DisableEvents {
-		r.emitTransitions(&test, before, states)
+		r.emitTransitions(&test, before, listed, test.Status.NodesOmitted)
 	}
 
-	listed, omitted := engine.TrimNodeStates(states)
 	status.Nodes = listed
 	status.NodesListed = int32(len(listed))
 	status.NodesOmitted = int32(omitted)
@@ -466,11 +470,23 @@ func setConditions(status *v1alpha1.NodeTestStatus, test *v1alpha1.NodeTest, plu
 
 // emitTransitions reports nodes that started or stopped failing. The event
 // message carries the plugin summary, so it is cut like every other.
-func (r *NodeTestReconciler) emitTransitions(test *v1alpha1.NodeTest, before map[string]v1alpha1.NodeState, states []v1alpha1.NodeState) {
-	for _, state := range states {
+//
+// Only the nodes the status lists are walked: a node the cap leaves out
+// records nothing, in either direction, so its events cannot repeat on every
+// reconcile over the same failing history (issue #97). Its state still shows
+// in status.summary and in the NodeHealth of the node.
+//
+// The baseline is the previous status. A node it listed keeps the usual
+// rules. A node it did not list is a target that joined the test only when
+// the previous status left nothing out (omittedBefore is zero): otherwise it
+// may have been failing beyond the cap all along, and it records nothing.
+func (r *NodeTestReconciler) emitTransitions(test *v1alpha1.NodeTest, before map[string]v1alpha1.NodeState, listed []v1alpha1.NodeState, omittedBefore int32) {
+	joined := omittedBefore == 0
+	for _, state := range listed {
 		old, had := before[state.Name]
+		started := (had && !old.Failing) || (!had && joined)
 		switch {
-		case state.Failing && (!had || !old.Failing):
+		case state.Failing && started:
 			r.Recorder.Eventf(test, corev1.EventTypeWarning, "NodeCheckFailed", "%s",
 				truncateUTF8("Node "+state.Name+" fails: "+describe(state), 1000))
 		case had && old.Failing && !state.Failing:

@@ -282,8 +282,9 @@ func TestNodeTestDerivesStatesFromHistoryAndPrunes(t *testing.T) {
 }
 
 // A NodeTest with more targets than fit into the status keeps the failing
-// nodes and the first 1000 nodes by name, counts the ones it left out, and
-// reports the transitions of every target, listed or omitted (#80).
+// nodes and the first 1000 nodes by name and counts the ones it left out
+// (#80). The nodes it leaves out record no transition events, in either
+// direction: only the listed ones are reported (#97).
 func TestNodeTestKeepsStatusNodesUnderTheLimit(t *testing.T) {
 	ctx := context.Background()
 	const targets = 1002
@@ -299,7 +300,8 @@ func TestNodeTestKeepsStatusNodesUnderTheLimit(t *testing.T) {
 	objects = append(objects, echoPlugin("ns"), test)
 	c := newClient(t, objects...)
 	// Every target is failing in the stored status, so the next reconcile
-	// reports a recovery for all of them, the omitted ones included.
+	// reports a recovery for the nodes the new status lists; the two it
+	// omits record nothing (#97).
 	test.Status.Nodes = make([]v1alpha1.NodeState, 0, targets)
 	for i := range targets {
 		test.Status.Nodes = append(test.Status.Nodes, v1alpha1.NodeState{Name: name(i), Verdict: v1alpha1.VerdictFail, Failing: true})
@@ -333,12 +335,17 @@ func TestNodeTestKeepsStatusNodesUnderTheLimit(t *testing.T) {
 	}
 
 	events := recorded(t, r.Recorder)
-	if len(events) != targets {
-		t.Fatalf("%d events, want one per target node (%d)", len(events), targets)
+	if len(events) != engine.MaxStatusNodes {
+		t.Fatalf("%d events, want one per listed node (%d)", len(events), engine.MaxStatusNodes)
 	}
-	for i := range targets {
+	for i := range engine.MaxStatusNodes {
 		if !strings.Contains(events[i], "NodeRecovered Node "+name(i)) {
 			t.Errorf("event %d = %q, want the recovery of %s", i, events[i], name(i))
+		}
+	}
+	for _, event := range events {
+		if strings.Contains(event, "Node n1000") || strings.Contains(event, "Node n1001") {
+			t.Errorf("event %q reports a node the status omits", event)
 		}
 	}
 

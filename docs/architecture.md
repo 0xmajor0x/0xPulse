@@ -173,7 +173,7 @@ NodeTest.reconcile
 6. **Trigger.** An annotation `nodehealth.io/trigger` with a value different from `status.lastTrigger` → `createRuns(..., now, TriggerByEvent, TriggerRunName)`, `status.lastTrigger = nonce`, Event `Triggered` (unless `disableEvents`). It works under `suspend` and with an invalid schedule too.
 7. `status.nodes = nodeStates(targets, runs, settings)`: for each target, `SortRuns` + `DeriveNodeState`; `status.summary = engine.Summarize(...)`; `status.active` is the number of active runs.
 8. `setConditions`: `Ready` and `Expectations`.
-9. Transition Events `emitTransitions` (unless `disableEvents`).
+9. Transition Events `emitTransitions` (unless `disableEvents`), after the trim that fills `status.nodes` and only over the nodes the status lists: a node the status leaves out records nothing, in either direction, so its events cannot repeat on every reconcile, and a node the previous status did not list is reported as new only when the previous status left nothing out (`status.nodesOmitted` was zero) (#97).
 10. **GC.** `prune(runs, keep)`, where `keep = engine.RetentionLimit(historyLimit, failureThreshold, successThreshold)`.
 11. `Status().Update` if the status differs; `engine.SetTestStates` to update the metrics.
 
@@ -191,8 +191,8 @@ NodeTest.reconcile
 | Reason | Type | Condition |
 |---|---|---|
 | `Triggered` | Normal | The `nodehealth.io/trigger` annotation fired |
-| `NodeCheckFailed` | Warning | The node became `failing` (it was absent in `before` or was not `failing`) |
-| `NodeRecovered` | Normal | It was `failing` in `before` and no longer is |
+| `NodeCheckFailed` | Warning | The node became `failing` (it was absent in `before` or was not `failing`); nodes the status omits record nothing (#97) |
+| `NodeRecovered` | Normal | It was `failing` in `before` and no longer is; nodes the status omits record nothing (#97) |
 
 All three are suppressed by `spec.actions.disableEvents: true`.
 

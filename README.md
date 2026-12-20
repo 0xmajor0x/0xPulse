@@ -669,6 +669,8 @@ The label value is validated as a label value (≤63 characters, valid character
 
 `spec.actions.disableEvents: true` on a `NodeTest` suppresses `NodeCheckFailed`, `NodeRecovered` and `Triggered` of that test. It does not turn off the Warning for an unsuccessful `CheckRun`.
 
+The transition events only cover the nodes the status lists: a test with `nodesOmitted` above zero records no `NodeCheckFailed` and no `NodeRecovered` for the nodes it leaves out, in neither direction - their state shows in `status.summary` and in the `NodeHealth` of the node. The same holds for a target that joins while nodes are omitted: it is reported only once the status has room for it again.
+
 ### Reasons
 
 `status.reason` of a finished `CheckRun`:
