@@ -56,7 +56,7 @@ const (
 const managerDeploymentName = "node-health-engine-controller-manager"
 
 var (
-	k8sClient       client.Client
+	k8sClient       client.WithWatch
 	testNamespace   string
 	taintsImage     string
 	paramsImage     string
@@ -100,7 +100,9 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 
-	k8sClient, err = client.New(restCfg, client.Options{Scheme: scheme})
+	// One client for everything: the queue scenarios also watch CheckRuns
+	// through it, which only a client with Watch can.
+	k8sClient, err = client.NewWithWatch(restCfg, client.Options{Scheme: scheme})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to build k8s client: %v\n", err)
 		os.Exit(1)
@@ -443,6 +445,40 @@ func waitForReconcileAfter(t *testing.T, name string, mutate func(*nodehealthv1a
 			return false, err
 		}
 		return nt.Status.ObservedGeneration >= changed.Generation, nil
+	})
+}
+
+// waitForPluginObserved waits until the NodeTest controller reports that it
+// read the Plugin of the NodeTest at the resourceVersion the Plugin has now
+// (status.observedPluginResourceVersion). It is the barrier after a Plugin is
+// changed: the controller and the dispatcher read Plugins from the same cache
+// of the manager, so a CheckRun created afterwards is dispatched with the
+// Plugin as of that version or a later one. Nothing on the NodeTest changes by
+// itself when a Plugin is updated, which is why the field exists.
+//
+// The version is read from the Plugin on every pass instead of being taken
+// from the update that changed it: the Plugin controller writes the status of
+// the Plugin right after such an update, which moves its resourceVersion on.
+func waitForPluginObserved(t *testing.T, name string) {
+	t.Helper()
+	ctx := context.Background()
+	key := types.NamespacedName{Namespace: testNamespace, Name: name}
+	desc := fmt.Sprintf("NodeTest %s to report the resourceVersion its Plugin has now", name)
+	waitUntil(t, defaultWaitTimeout, desc, func() (bool, error) {
+		var nt nodehealthv1alpha1.NodeTest
+		if err := k8sClient.Get(ctx, key, &nt); err != nil {
+			return false, err
+		}
+		var plugin nodehealthv1alpha1.Plugin
+		pluginKey := types.NamespacedName{Namespace: testNamespace, Name: nt.Spec.Plugin}
+		if err := k8sClient.Get(ctx, pluginKey, &plugin); err != nil {
+			return false, err
+		}
+		if got := nt.Status.ObservedPluginResourceVersion; got != plugin.ResourceVersion {
+			return false, fmt.Errorf("status.observedPluginResourceVersion is %q, want %q: the NodeTest controller did not "+
+				"report the Plugin it read", got, plugin.ResourceVersion)
+		}
+		return true, nil
 	})
 }
 
