@@ -65,6 +65,10 @@ manifests: controller-gen ## Generate WebhookConfiguration, ClusterRole and Cust
 generate: controller-gen ## Generate code containing DeepCopy, DeepCopyInto, and DeepCopyObject method implementations.
 	"$(CONTROLLER_GEN)" object:headerFile="hack/boilerplate.go.txt",year=$(YEAR) paths="./..."
 
+.PHONY: verify-generated
+verify-generated: controller-gen ## Compare the generated files with what the markers produce.
+	./hack/verify-generated.sh "$(CONTROLLER_GEN)"
+
 .PHONY: fmt
 fmt: ## Run go fmt against code.
 	go fmt ./...

@@ -1203,6 +1203,7 @@ Before you change anything, read [CONTRIBUTING.md](CONTRIBUTING.md): how a defec
 | `make build-installer` | One `dist/install.yaml` with the CRDs and the Deployment. |
 | `make run` | Run the manager from the host against the current kubeconfig. |
 | `make manifests`, `make generate` | CRDs and RBAC from the markers; DeepCopy. |
+| `make verify-generated` | Compare every generated file with what the markers produce: CRDs, RBAC, deepcopy, and their copies under `charts/`. CI runs it on every pull request. |
 | `make kustomize`, `make controller-gen`, `make golangci-lint` | Download the pinned tools into `bin/` when they are missing. |
 
 ### Tests
