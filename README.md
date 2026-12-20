@@ -931,16 +931,18 @@ All the engine's own metrics have the prefix `node_health_engine_` and are regis
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `node_health_engine_check_runs_total` | Counter | `namespace`, `test`, `node`, `trigger`, `phase`, `reason` | Runs that reached a final phase, the ones refused at dispatch included. `trigger`: `Schedule` / `Trigger` / `Manual`; `phase`: `Succeeded` / `Failed` / `Error` / `TimedOut`; `reason`: why the run ended, empty for `Succeeded`. |
-| `node_health_engine_check_run_duration_seconds` | Histogram | `namespace`, `test`, `node` | Time from dispatch to the final phase. |
-| `node_health_engine_check_run_queue_seconds` | Histogram | `namespace`, `test` | Time in the queue before dispatch. |
+| `node_health_engine_check_runs_total` | Counter | `namespace`, `test`, `node`, `trigger`, `phase`, `reason` | Runs that reached a final phase, the ones refused at dispatch included. `trigger`: `Schedule` / `Trigger` / `Manual`; `phase`: `Succeeded` / `Failed` / `Error` / `TimedOut`; `reason`: why the run ended, empty for `Succeeded`. Series of a deleted test or node are removed. |
+| `node_health_engine_check_run_duration_seconds` | Histogram | `namespace`, `test`, `node` | Time from dispatch to the final phase. Series of a deleted test or node are removed. |
+| `node_health_engine_check_run_queue_seconds` | Histogram | `namespace`, `test` | Time in the queue before dispatch. Stale series are removed when the `NodeTest` is deleted. |
 | `node_health_engine_check_runs_active` | Gauge | `phase` | How many `Pending` and `Running` runs the dispatcher saw in the latest pass (a snapshot at the start of the pass). |
-| `node_health_engine_node_verdict` | Gauge | `namespace`, `test`, `node`, `verdict`, `failing` | `1` for each (test, node) pair. `verdict`: `Pass` / `Fail` / `Error` / `None` (no finished run); `failing`: `true` / `false`. |
-| `node_health_engine_plugin_metric` | Gauge | `namespace`, `test`, `node`, `plugin`, `metric` | Metrics from the result of the latest run (`metric` is a key from `result.metrics`). Stale series are removed when the `NodeTest` is deleted. |
+| `node_health_engine_node_verdict` | Gauge | `namespace`, `test`, `node`, `verdict`, `failing` | `1` for each (test, node) pair. `verdict`: `Pass` / `Fail` / `Error` / `None` (no finished run); `failing`: `true` / `false`. Series of a deleted test or node are removed. |
+| `node_health_engine_plugin_metric` | Gauge | `namespace`, `test`, `node`, `plugin`, `metric` | Metrics from the result of the latest run (`metric` is a key from `result.metrics`). Stale series are removed when the `NodeTest` or the node is deleted. |
 | `node_health_engine_node_health` | Gauge | `node`, `health` | `1` for every node; `health`: `Healthy` / `Degraded` / `Unhealthy` / `Unknown`. Series of deleted nodes are removed. |
 | `node_health_engine_dispatch_capacity` | Gauge | `limit` | Effective dispatcher limits: `limit="global"`, `limit="per_node"`; `0` - no limit. |
 | `node_health_engine_dispatch_passes_total` | Counter | - | Dispatcher passes that ran. The cooldown of the dispatcher keeps this at about two a second per manager, whatever waits in the queue. |
 | `node_health_engine_dispatch_duration_seconds` | Histogram | - | How long one dispatcher pass took, from the cooldown check to the last admission. |
+
+A counter of a test that is deleted and created again under the same name starts at zero: the label names the test object, not the name.
 
 Histograms: `_bucket`, `_sum`, `_count`. Buckets of `check_run_duration_seconds`: `0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300`; `check_run_queue_seconds`: `0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300`; `dispatch_duration_seconds`: `0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10`.
 

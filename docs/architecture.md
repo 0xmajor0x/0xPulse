@@ -576,6 +576,6 @@ The flags, their defaults and their meaning are described in the [README](../REA
 | `node_health_engine_dispatch_passes_total` | `engine.ObserveDispatchPass` | end of every dispatcher pass that ran (a throttled call counts none) |
 | `node_health_engine_dispatch_duration_seconds` | `engine.ObserveDispatchPass` | same place: how long the pass took, from the cooldown check to the last admission |
 
-`DeleteTest` and `DeleteNodeHealth` drop the series of deleted tests and nodes. The full table of metrics with labels and PromQL examples is in the [README](../README.md#observability-and-prometheus-metrics); ready-made alerts are in `config/prometheus/alerts.yaml`.
+`DeleteTest` drops the series of a deleted test from `node_verdict`, `plugin_metric`, `check_runs_total`, `check_run_duration_seconds` and `check_run_queue_seconds`; `DeleteNodeHealth` drops the series of a deleted node from `node_health`, `node_verdict`, `plugin_metric`, `check_runs_total` and `check_run_duration_seconds` (`check_run_queue_seconds` has no node label). A counter of a test that is deleted and created again under the same name starts at zero. The full table of metrics with labels and PromQL examples is in the [README](../README.md#observability-and-prometheus-metrics); ready-made alerts are in `config/prometheus/alerts.yaml`.
 
 Logs are zap through controller-runtime; diagnostic messages at `V(1)` (`Dispatched CheckRun`, `Scheduled CheckRuns`), errors through `log.Error`. Events are listed in section 3 and in the [README](../README.md#events).

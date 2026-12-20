@@ -365,13 +365,13 @@ curl -sk -H "Authorization: Bearer $TOKEN" https://localhost:8443/metrics | grep
 
 | Metric | Type | Labels | Meaning |
 |---------|-----|--------|-------|
-| `node_health_engine_check_runs_total` | Counter | `namespace, test, node, trigger, phase, reason` | Runs that reached a final phase (`Succeeded/Failed/Error/TimedOut`); the runs refused at dispatch count too — they never started and carry no duration. `reason` says why the run ended (empty for `Succeeded`) |
-| `node_health_engine_check_run_duration_seconds` | Histogram | `namespace, test, node` | From dispatch to the final phase |
-| `node_health_engine_check_run_queue_seconds` | Histogram | `namespace, test` | Waiting in the queue before dispatch |
+| `node_health_engine_check_runs_total` | Counter | `namespace, test, node, trigger, phase, reason` | Runs that reached a final phase (`Succeeded/Failed/Error/TimedOut`); the runs refused at dispatch count too — they never started and carry no duration. `reason` says why the run ended (empty for `Succeeded`). Series of a deleted test or node are cleaned up |
+| `node_health_engine_check_run_duration_seconds` | Histogram | `namespace, test, node` | From dispatch to the final phase; series of a deleted test or node are cleaned up |
+| `node_health_engine_check_run_queue_seconds` | Histogram | `namespace, test` | Waiting in the queue before dispatch; stale series are cleaned up when the NodeTest is deleted |
 | `node_health_engine_check_runs_active` | Gauge | `phase` | How many runs are `Pending`/`Running` now |
-| `node_health_engine_node_verdict` | Gauge (=1) | `namespace, test, node, verdict, failing` | One series per (test, node) pair; `verdict` = `Pass/Fail/Error/None` |
-| `node_health_engine_plugin_metric` | Gauge | `namespace, test, node, plugin, metric` | Values of plugin metrics (stale series are cleaned up when a NodeTest is deleted) |
-| `node_health_engine_node_health` | Gauge (=1) | `node, health` | One series per node with its `Healthy/Degraded/Unhealthy/Unknown` |
+| `node_health_engine_node_verdict` | Gauge (=1) | `namespace, test, node, verdict, failing` | One series per (test, node) pair; `verdict` = `Pass/Fail/Error/None`; series of a deleted test or node are cleaned up |
+| `node_health_engine_plugin_metric` | Gauge | `namespace, test, node, plugin, metric` | Values of plugin metrics (stale series are cleaned up when a NodeTest or the node is deleted) |
+| `node_health_engine_node_health` | Gauge (=1) | `node, health` | One series per node with its `Healthy/Degraded/Unhealthy/Unknown`; series of a deleted node are cleaned up |
 | `node_health_engine_dispatch_capacity` | Gauge | `limit=global\|per_node` | Effective queue limits; `0` = no limit |
 | `node_health_engine_dispatch_passes_total` | Counter | - | Dispatcher passes that ran. The cooldown of the dispatcher keeps this at about two a second, whatever the number of waiting runs; more means the queue cannot be drained in two passes a second or the manager is thrashing |
 | `node_health_engine_dispatch_duration_seconds` | Histogram | - | How long one dispatcher pass took (buckets from 1 ms to 10 s); `sum/count` is the mean cost of a pass |
