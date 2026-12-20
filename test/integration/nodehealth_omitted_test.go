@@ -21,6 +21,7 @@ package integration
 import (
 	"context"
 	"fmt"
+	"os"
 	"slices"
 	"sync"
 	"testing"
@@ -30,6 +31,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/clientcmd"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	nodehealthv1alpha1 "github.com/nodehealth-io/node-health-engine/api/v1alpha1"
@@ -71,8 +74,41 @@ func TestNodeHealthOfANodeTheStatusLeavesOut(t *testing.T) {
 	controlPlane := controlPlaneNodeName(t)
 	target := workers[len(workers)-1]
 
-	// The fake Nodes: no kubelet, a label of their own, created in a few
-	// goroutines because 999 writes one by one would spend the wait budget.
+	// Whatever a killed run of the suite left behind goes first: a leaked
+	// fake Node joins the targets of every NodeTest without a
+	// nodeSelector, the whole suite over.
+	if err := k8sClient.DeleteAllOf(ctx, &corev1.Node{}, client.MatchingLabels{omitLabel: "omitted"}); err != nil {
+		t.Fatalf("deleting fake Nodes of an earlier run: %v", err)
+	}
+	waitUntil(t, defaultWaitTimeout, "fake Nodes of an earlier run to be gone", func() (bool, error) {
+		var nodes corev1.NodeList
+		if err := k8sClient.List(ctx, &nodes, client.MatchingLabels{omitLabel: "omitted"}); err != nil {
+			return false, err
+		}
+		return len(nodes.Items) == 0, nil
+	})
+
+	// The fake Nodes: no kubelet, a label of their own. The creates go
+	// through a client-go clientset of their own at a higher rate: 999
+	// Nodes through the client of the suite spend minutes in its
+	// client-side throttling.
+	loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
+	if explicit := os.Getenv("KUBECONFIG"); explicit != "" {
+		loadingRules.ExplicitPath = explicit
+	}
+	restCfg, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(
+		loadingRules, &clientcmd.ConfigOverrides{},
+	).ClientConfig()
+	if err != nil {
+		t.Fatalf("building the rest config for the bulk creates: %v", err)
+	}
+	restCfg.QPS = 50
+	restCfg.Burst = 100
+	bulkClient, err := kubernetes.NewForConfig(restCfg)
+	if err != nil {
+		t.Fatalf("building the bulk clientset: %v", err)
+	}
+
 	start := time.Now()
 	errs := make([]error, 0, omitFakeNodes)
 	var mu sync.Mutex
@@ -90,7 +126,8 @@ func TestNodeHealthOfANodeTheStatusLeavesOut(t *testing.T) {
 					Labels: map[string]string{omitLabel: "omitted"},
 				},
 			}
-			if err := k8sClient.Create(ctx, fake); err != nil && !apierrors.IsAlreadyExists(err) {
+			_, err := bulkClient.CoreV1().Nodes().Create(ctx, fake, metav1.CreateOptions{})
+			if err != nil && !apierrors.IsAlreadyExists(err) {
 				mu.Lock()
 				errs = append(errs, fmt.Errorf("creating %s: %w", fake.Name, err))
 				mu.Unlock()
@@ -286,19 +323,38 @@ func TestNodeHealthOfANodeTheStatusLeavesOut(t *testing.T) {
 		return hasTaint(&node, omitTaintKey, omitTaintValue(), corev1.TaintEffectPreferNoSchedule), nil
 	})
 
-	// Both reports still leave the worker out while it is failing: the taint
-	// came from the runs of the node, not from a status entry.
-	for _, name := range []string{"omit-pass", "omit-fail"} {
-		var test nodehealthv1alpha1.NodeTest
-		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: name}, &test); err != nil {
-			t.Fatalf("getting NodeTest %s: %v", name, err)
-		}
-		for _, state := range test.Status.Nodes {
-			if slices.Contains(workers, state.Name) {
-				t.Errorf("status.nodes[] of %s lists worker %s, want it left out while it is failing", name, state.Name)
-			}
+	// The trim of #88 keeps the failing nodes first: omit-fail lists the
+	// worker again now that it fails there, while omit-pass, where the
+	// worker passes, still leaves it out. The NodeHealth carried both
+	// checks all along - the state comes from the runs of the node, not
+	// from an entry in either report.
+	var omitFail, omitPass nodehealthv1alpha1.NodeTest
+	failKey := types.NamespacedName{Namespace: testNamespace, Name: "omit-fail"}
+	if err := k8sClient.Get(ctx, failKey, &omitFail); err != nil {
+		t.Fatalf("getting NodeTest omit-fail: %v", err)
+	}
+	failing := nodeStateOf(&omitFail, target)
+	if failing == nil || !failing.Failing {
+		t.Errorf("status.nodes[] of omit-fail has no failing entry for %s, want it listed first by the trim: %+v",
+			target, omitFail.Status.Nodes)
+	}
+	passKey := types.NamespacedName{Namespace: testNamespace, Name: "omit-pass"}
+	if err := k8sClient.Get(ctx, passKey, &omitPass); err != nil {
+		t.Fatalf("getting NodeTest omit-pass: %v", err)
+	}
+	if nodeStateOf(&omitPass, target) != nil {
+		t.Errorf("status.nodes[] of omit-pass lists %s, want it left out: the cap cuts the passing tail", target)
+	}
+}
+
+// nodeStateOf returns the entry of node in the status of the test, if any.
+func nodeStateOf(test *nodehealthv1alpha1.NodeTest, node string) *nodehealthv1alpha1.NodeState {
+	for i := range test.Status.Nodes {
+		if test.Status.Nodes[i].Name == node {
+			return &test.Status.Nodes[i]
 		}
 	}
+	return nil
 }
 
 // omitTaintValue is the value the taint action of the failing test carries:
