@@ -112,7 +112,8 @@ func (r *CheckRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 }
 
 // reconcile gives a Pending run a chance to be dispatched, looks after the
-// Pod of a Running run and does nothing for a final run.
+// Pod of a Running run and gives a final run without a controller owner its
+// adoption once more.
 func (r *CheckRunReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
@@ -120,7 +121,16 @@ func (r *CheckRunReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 	if err := r.Get(ctx, req.NamespacedName, &run); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	if !run.DeletionTimestamp.IsZero() || run.Status.Phase.Final() {
+	if !run.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, nil
+	}
+	if run.Status.Phase.Final() {
+		// The status write that made the run final woke this reconcile; it is
+		// the last chance to give the run its NodeTest as owner, so that the
+		// run is deleted together with the test.
+		if err := r.adoptFinal(ctx, &run); err != nil {
+			return ctrl.Result{}, err
+		}
 		return ctrl.Result{}, nil
 	}
 
@@ -370,7 +380,7 @@ func (r *CheckRunReconciler) start(ctx context.Context, run *v1alpha1.CheckRun, 
 // created later under the same name. A run another controller owns is left
 // to it. The patch is best effort: when it fails the error is logged and the
 // run goes on all the same; while the run is active, the executor repeats
-// the patch on every pass.
+// the patch on every pass, and once the run is final, adoptFinal does.
 func (r *CheckRunReconciler) adopt(ctx context.Context, run *v1alpha1.CheckRun, test *v1alpha1.NodeTest) {
 	if metav1.GetControllerOf(run) != nil {
 		return
@@ -378,6 +388,29 @@ func (r *CheckRunReconciler) adopt(ctx context.Context, run *v1alpha1.CheckRun, 
 	if err := r.setOwner(ctx, run, test); err != nil {
 		logf.FromContext(ctx).Error(err, "Could not make the NodeTest the owner of the CheckRun", "checkRun", run.Name, "nodeTest", test.Name)
 	}
+}
+
+// adoptFinal makes the NodeTest the controller owner of a final run that has
+// none and returns the error of the patch. A final run is never active, so
+// the executor never looks at it again; the reconcile that the status write
+// of the refusal or of the outcome woke is the last chance, and a failed
+// patch is retried with the backoff of the controller — a conflict requeues
+// at once (requeueOnConflict). A run whose NodeTest is gone can never be
+// adopted: nothing is written and no error is returned, a retry could never
+// succeed. The status of the run is never touched here.
+func (r *CheckRunReconciler) adoptFinal(ctx context.Context, run *v1alpha1.CheckRun) error {
+	if metav1.GetControllerOf(run) != nil {
+		return nil
+	}
+	test := &v1alpha1.NodeTest{}
+	err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.Test}, test)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return r.setOwner(ctx, run, test)
 }
 
 // setOwner patches the NodeTest in as the controller owner of the run.

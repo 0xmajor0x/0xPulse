@@ -404,6 +404,29 @@ func waitForRunFinal(t *testing.T, name string, timeout time.Duration) *nodeheal
 	return &run
 }
 
+// waitForRunOwner waits until the API server serves the CheckRun with its
+// NodeTest (the one named by spec.test) as its controller owner, and returns
+// the fresh object. The engine writes the refusal of a run first and patches
+// the owner in right after, so the object waitForRunFinal returns is a
+// snapshot that can fall between the two writes; assertions about ownership
+// read the run as it is served once the owner patch is in.
+func waitForRunOwner(t *testing.T, run *nodehealthv1alpha1.CheckRun,
+	timeout time.Duration) *nodehealthv1alpha1.CheckRun {
+	t.Helper()
+	key := types.NamespacedName{Namespace: run.Namespace, Name: run.Name}
+	desc := fmt.Sprintf("CheckRun %s to be owned by its NodeTest %q (the refusal is written before the owner patch)",
+		run.Name, run.Spec.Test)
+	var fresh nodehealthv1alpha1.CheckRun
+	waitUntil(t, timeout, desc, func() (bool, error) {
+		if err := k8sClient.Get(context.Background(), key, &fresh); err != nil {
+			return false, err
+		}
+		controller := metav1.GetControllerOf(&fresh)
+		return controller != nil && controller.Name == run.Spec.Test, nil
+	})
+	return &fresh
+}
+
 // waitForQueuedBehind waits for the state a queue scenario starts from: the
 // engine has dispatched running (it is in phase Running) and waiting, a run
 // of the same NodeTest whose maxConcurrentRuns is used up by running, is
