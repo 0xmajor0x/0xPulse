@@ -240,8 +240,10 @@ func (r *CheckRunReconciler) dispatch(ctx context.Context) (map[types.Namespaced
 		}
 		if test == nil {
 			log.Error(nil, "NodeTest of pending CheckRun is gone", "checkRun", run.Name, "nodeTest", run.Spec.Test)
-			_ = r.finish(ctx, run, v1alpha1.CheckRunError, engine.ReasonTestNotFound,
-				fmt.Sprintf("NodeTest %q was deleted before the run was dispatched", run.Spec.Test))
+			if err := r.finish(ctx, run, v1alpha1.CheckRunError, engine.ReasonTestNotFound,
+				fmt.Sprintf("NodeTest %q was deleted before the run was dispatched", run.Spec.Test)); err != nil {
+				logWriteFailure(ctx, err, "Could not refuse the CheckRun", run.Name)
+			}
 			continue
 		}
 		held, err := r.refuseUntargeted(ctx, run, test)

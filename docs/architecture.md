@@ -549,7 +549,7 @@ The flags, their defaults and their meaning are described in the [README](../REA
 
 | Metric | Updated in | When |
 |---|---|---|
-| `node_health_engine_check_runs_total` | `engine.ObserveRun` | `record`: the run reached a final phase (one decided by the engine included) |
+| `node_health_engine_check_runs_total` | `record` via `engine.ObserveRun` / `engine.CountRun` | the run reached a final phase (one decided by the engine included); a run that never started — refused at dispatch — counts too, through `engine.CountRun` |
 | `node_health_engine_check_run_duration_seconds` | `engine.ObserveRun` | same place |
 | `node_health_engine_check_run_queue_seconds` | `engine.ObserveDispatch` | `start`: a run is dispatched |
 | `node_health_engine_check_runs_active` | `engine.SetActive` | start of a dispatcher pass and `finish` |

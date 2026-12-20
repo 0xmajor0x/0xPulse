@@ -340,7 +340,7 @@ curl -sk -H "Authorization: Bearer $TOKEN" https://localhost:8443/metrics | grep
 
 | Metric | Type | Labels | Meaning |
 |---------|-----|--------|-------|
-| `node_health_engine_check_runs_total` | Counter | `namespace, test, node, trigger, phase` | Runs that reached a final phase (`Succeeded/Failed/Error/TimedOut`) |
+| `node_health_engine_check_runs_total` | Counter | `namespace, test, node, trigger, phase, reason` | Runs that reached a final phase (`Succeeded/Failed/Error/TimedOut`); the runs refused at dispatch count too — they never started and carry no duration. `reason` says why the run ended (empty for `Succeeded`) |
 | `node_health_engine_check_run_duration_seconds` | Histogram | `namespace, test, node` | From dispatch to the final phase |
 | `node_health_engine_check_run_queue_seconds` | Histogram | `namespace, test` | Waiting in the queue before dispatch |
 | `node_health_engine_check_runs_active` | Gauge | `phase` | How many runs are `Pending`/`Running` now |
@@ -395,6 +395,9 @@ histogram_quantile(0.95, sum by (le, test) (rate(node_health_engine_check_run_du
 
 # Error rate (Error+TimedOut) per test
 sum by (test) (rate(node_health_engine_check_runs_total{phase=~"Error|TimedOut"}[5m]))
+
+# Errors and timeouts split by the reason the run ended
+sum by (test, reason) (rate(node_health_engine_check_runs_total{phase=~"Error|TimedOut"}[5m]))
 
 # Share of unsuccessful runs per test
 sum by (test) (rate(node_health_engine_check_runs_total{phase!="Succeeded"}[5m]))
