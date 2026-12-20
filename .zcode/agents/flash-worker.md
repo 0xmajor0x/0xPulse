@@ -98,6 +98,12 @@ Run all of these after your last edit; run steps 1 to 3 after every few edits:
    make build build-plugins && file bin/manager bin/plugin-taints   -> "statically linked"
 ```
 
+- When the brief sets the CI-first flow (many workers at once on the 7 GB machine),
+  steps 3 and 4 shrink to the cheap gate of the brief: your own tests with `-race`
+  and `-run`, every `go` command with `-p 2` and `nice -n 10`, `free -m` read
+  before each compile. The whole-tree race run and the whole-tree lint are then the
+  jobs `Unit tests` and `golangci-lint` of the pull request, which you open as soon
+  as the cheap gate passes and where you wait for the nine checks.
 - Do not run `make test` (it rewrites other agents' files with `go fmt`), `make lint`
   (it rebuilds the linter in the shared `bin/`), `make lint-fix` or `make kind-down`.
 - Never claim a result you did not see. "Should pass", "looks correct" and "verified
