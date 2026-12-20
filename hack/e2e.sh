@@ -75,7 +75,20 @@ fi
 # is removed when the script exits, however it exits.
 echo "==> Using kind cluster '$KIND_CLUSTER' through a private kubeconfig"
 KUBECONFIG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/nhe-e2e.XXXXXX")"
-trap 'rm -rf "$KUBECONFIG_DIR"' EXIT
+# cleanup runs on every exit of the script, also a failed one. A later block
+# adds its step here and nowhere else: bash replaces an EXIT trap instead of
+# stacking one, so a second trap would silently drop the steps of the first.
+# The function is invoked through `trap cleanup EXIT` below; shellcheck 0.12
+# loses that linkage in a script of this size, so the never-invoked finding is
+# disabled for this function alone.
+# shellcheck disable=SC2329
+cleanup() {
+  if [[ "${EXAMPLES_NS_CREATED:-0}" == "1" ]]; then
+    kubectl delete namespace "$EXAMPLES_NS" --ignore-not-found >/dev/null 2>&1 || true
+  fi
+  rm -rf "$KUBECONFIG_DIR"
+}
+trap cleanup EXIT
 KUBECONFIG="$KUBECONFIG_DIR/config"
 kind export kubeconfig --name "$KIND_CLUSTER" --kubeconfig "$KUBECONFIG"
 chmod 600 "$KUBECONFIG"
@@ -151,10 +164,6 @@ elif [[ "$(kubectl get namespace "$EXAMPLES_NS" -o jsonpath='{.status.phase}')" 
   echo "namespace $EXAMPLES_NS is still terminating from an earlier run; wait for it to disappear and re-run" >&2
   exit 1
 fi
-# bash replaces an EXIT trap instead of stacking one, so this one repeats the
-# kubeconfig cleanup of the script above and adds the namespace of the
-# examples to it.
-trap 'rm -rf "$KUBECONFIG_DIR"; if [[ "${EXAMPLES_NS_CREATED:-0}" == "1" ]]; then kubectl delete namespace "$EXAMPLES_NS" --ignore-not-found >/dev/null 2>&1 || true; fi' EXIT
 for manifest in examples/*.yaml config/samples/*.yaml; do
   # config/samples/kustomization.yaml is skipped on purpose: it is a
   # kustomize overlay, not a manifest - `kubectl apply -k` reads it, the API
