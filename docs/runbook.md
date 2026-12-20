@@ -165,6 +165,8 @@ kubectl -n node-health-engine-system patch deploy/node-health-engine-controller-
 | `NodeHealth` | `NodeUnhealthy` / `NodeDegraded` / `NodeHealthy` / `NodeUnknown` | Warning on degradation, Normal on recovery |
 | `Plugin` | `PluginUpdated` | Normal: the plugin image changed |
 
+Looking for a failing node in a test with `status.nodesOmitted` above zero: the test leaves it out of `status.nodes` and records no `NodeCheckFailed` for it - it reports the nodes it omits through their `NodeHealth` and the `NodeHealth` events.
+
 ---
 
 ## 2. Reason codes (status.reason) and what to do
