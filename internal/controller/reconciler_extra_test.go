@@ -423,6 +423,7 @@ func newRunReconciler(c client.Client, output string, mutate func(*CheckRunRecon
 		Client:            c,
 		Scheme:            testScheme(),
 		Recorder:          record.NewFakeRecorder(256),
+		APIReader:         c,
 		MaxConcurrentRuns: 4,
 		PodStartTimeout:   time.Minute,
 		// The stepped clock keeps every pass of the test outside the cooldown

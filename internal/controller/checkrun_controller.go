@@ -77,6 +77,15 @@ type CheckRunReconciler struct {
 	Scheme   *runtime.Scheme
 	Recorder record.EventRecorder
 
+	// APIReader reads straight from the API server, without the informer
+	// cache. The dispatcher uses it to confirm a miss of the cache before the
+	// miss counts as a deletion: a run is refused as TestNotFound,
+	// PluginNotFound or NodeNotTargeted only when the API server does not
+	// have the object either. A nil reader behaves as before (the cache
+	// decides), so a reconciler built without one keeps working and does not
+	// panic.
+	APIReader client.Reader
+
 	// MaxConcurrentRuns limits the runs that are Running at the same time
 	// across all NodeTests. Zero means unlimited.
 	MaxConcurrentRuns int
@@ -380,14 +389,32 @@ func (r *CheckRunReconciler) candidatesOf(ctx context.Context, pending []v1alpha
 	return candidates, nil
 }
 
-// lookupPlugin returns the Plugin of a test, or nil when it does not exist.
+// getConfirmed reads obj at key, first from the informer cache. A NotFound
+// of the cache is confirmed with one read through the APIReader before it
+// counts as a deletion: the cache lags behind the API server (T8), and a run
+// whose NodeTest, Plugin or Node is still on its way into the cache must not
+// be refused for the miss. The error returned is NotFound only when the API
+// server said so too (or when there is no APIReader, in which case the cache
+// decides, as it always has).
+func (r *CheckRunReconciler) getConfirmed(ctx context.Context, key types.NamespacedName, obj client.Object) error {
+	err := r.Get(ctx, key, obj)
+	if apierrors.IsNotFound(err) && r.APIReader != nil {
+		err = r.APIReader.Get(ctx, key, obj)
+	}
+	return err
+}
+
+// lookupPlugin returns the Plugin of a test, or nil when it does not exist:
+// a miss of the informer cache is confirmed with the API server before it
+// counts as one, and an object only the API server has is used for this pass
+// and put into the cache of the pass.
 func (r *CheckRunReconciler) lookupPlugin(ctx context.Context, namespace, name string, cache map[types.NamespacedName]*v1alpha1.Plugin) (*v1alpha1.Plugin, error) {
 	key := types.NamespacedName{Namespace: namespace, Name: name}
 	if plugin, ok := cache[key]; ok {
 		return plugin, nil
 	}
 	plugin := &v1alpha1.Plugin{}
-	err := r.Get(ctx, key, plugin)
+	err := r.getConfirmed(ctx, key, plugin)
 	if apierrors.IsNotFound(err) {
 		cache[key] = nil
 		return nil, nil
@@ -399,14 +426,17 @@ func (r *CheckRunReconciler) lookupPlugin(ctx context.Context, namespace, name s
 	return plugin, nil
 }
 
-// lookupTest returns the NodeTest of a run, or nil when it was deleted.
+// lookupTest returns the NodeTest of a run, or nil when it does not exist:
+// a miss of the informer cache is confirmed with the API server before it
+// counts as one, and an object only the API server has is used for this pass
+// and put into the cache of the pass.
 func (r *CheckRunReconciler) lookupTest(ctx context.Context, run *v1alpha1.CheckRun, cache map[types.NamespacedName]*v1alpha1.NodeTest) (*v1alpha1.NodeTest, error) {
 	key := types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.Test}
 	if test, ok := cache[key]; ok {
 		return test, nil
 	}
 	test := &v1alpha1.NodeTest{}
-	err := r.Get(ctx, key, test)
+	err := r.getConfirmed(ctx, key, test)
 	if apierrors.IsNotFound(err) {
 		cache[key] = nil
 		return nil, nil
@@ -519,15 +549,17 @@ func (r *CheckRunReconciler) refuse(ctx context.Context, run *v1alpha1.CheckRun,
 // Nothing happens while ManualTargetsOnly is off, and runs the engine
 // scheduled itself are not checked: they come from the target list.
 //
-// The node is read from the informer cache, and a node the engine does not
-// know is not a target either. The returned error kept the engine from
-// deciding, that is the node could not be read.
+// The node is read from the informer cache, and a miss of the cache is
+// confirmed with the API server before the node counts as unknown: the note
+// "(the engine does not know the node)" is written only when the API server
+// says NotFound too. The returned error kept the engine from deciding, that
+// is the node could not be read.
 func (r *CheckRunReconciler) refuseUntargeted(ctx context.Context, run *v1alpha1.CheckRun, test *v1alpha1.NodeTest) (bool, error) {
 	if !r.ManualTargetsOnly || run.Spec.Trigger != v1alpha1.TriggerManual {
 		return false, nil
 	}
 	node := &corev1.Node{}
-	err := r.Get(ctx, types.NamespacedName{Name: run.Spec.Node}, node)
+	err := r.getConfirmed(ctx, types.NamespacedName{Name: run.Spec.Node}, node)
 	note := ""
 	switch {
 	case apierrors.IsNotFound(err):
