@@ -517,10 +517,18 @@ func (r *CheckRunReconciler) adopt(ctx context.Context, run *v1alpha1.CheckRun, 
 // at once (requeueOnConflict). A run whose NodeTest is gone can never be
 // adopted: the miss of the cache is confirmed with the API server first
 // (getConfirmed), and only a NotFound of both ends the pass without a write
-// and without an error, because a retry could never succeed. The status of
-// the run is never touched here.
+// and without an error, because a retry could never succeed. The same goes
+// for a run that ended Error/TestNotFound (#109): it is the history of no
+// NodeTest, so adopting it would hand it to whichever test carries the name
+// later, for the garbage collector to delete it with that test. The status
+// of the run is never touched here.
 func (r *CheckRunReconciler) adoptFinal(ctx context.Context, run *v1alpha1.CheckRun) error {
 	if metav1.GetControllerOf(run) != nil {
+		return nil
+	}
+	// Before the NodeTest is read: no patch and no error, a retry could never
+	// make the run right.
+	if run.Status.Phase == v1alpha1.CheckRunError && run.Status.Reason == engine.ReasonTestNotFound {
 		return nil
 	}
 	test := &v1alpha1.NodeTest{}
@@ -630,7 +638,7 @@ func (r *CheckRunReconciler) refuse(ctx context.Context, run *v1alpha1.CheckRun,
 // says NotFound too. The returned error kept the engine from deciding, that
 // is the node could not be read.
 func (r *CheckRunReconciler) refuseUntargeted(ctx context.Context, run *v1alpha1.CheckRun, test *v1alpha1.NodeTest) (bool, error) {
-	if !r.ManualTargetsOnly || run.Spec.Trigger != v1alpha1.TriggerManual {
+	if !r.ManualTargetsOnly || engine.TriggerOf(run) != v1alpha1.TriggerManual {
 		return false, nil
 	}
 	node := &corev1.Node{}
@@ -676,10 +684,10 @@ func (r *CheckRunReconciler) refuseUndispatchable(ctx context.Context, run *v1al
 // computed from its spec and, for a trigger run, from the nonce it stamps on
 // the runs it makes (#31). It only runs when --manual-runs-targets-only is
 // on; manual runs are the business of refuseUntargeted. A run that carries no
-// trigger at all is refused the same way: the API server defaults the field
-// to Manual, so a Pending run without one was not made by the engine either.
+// trigger at all counts as a manual run (engine.TriggerOf applies the default
+// the API server would have), so refuseUntargeted judges it, never this one.
 func (r *CheckRunReconciler) refuseNotEngineMade(ctx context.Context, run *v1alpha1.CheckRun, test *v1alpha1.NodeTest) bool {
-	if !r.ManualTargetsOnly || run.Spec.Trigger == v1alpha1.TriggerManual {
+	if !r.ManualTargetsOnly || engine.TriggerOf(run) == v1alpha1.TriggerManual {
 		return false
 	}
 	name, ok := engine.NameOfEngineRun(run.Spec, run.Annotations)
@@ -689,24 +697,24 @@ func (r *CheckRunReconciler) refuseNotEngineMade(ctx context.Context, run *v1alp
 	// Every message names the NodeTest and the node, the way the refusal of
 	// an untargeted run does: an event is read without its object.
 	switch {
-	case !ok && run.Spec.Trigger == v1alpha1.TriggerSchedule:
+	case !ok && engine.TriggerOf(run) == v1alpha1.TriggerSchedule:
 		// A scheduled run without the slot it belongs to: the engine names a
 		// scheduled run from its slot and nothing else.
 		r.refuse(ctx, run, test, engine.ReasonNotEngineMade,
 			fmt.Sprintf("NodeTest %q on node %q: CheckRun claims trigger %q without a scheduledTime, and the engine names a scheduled run from the slot it belongs to",
-				test.Name, run.Spec.Node, run.Spec.Trigger))
+				test.Name, run.Spec.Node, engine.TriggerOf(run)))
 		return true
-	case !ok && run.Spec.Trigger == v1alpha1.TriggerByEvent:
+	case !ok && engine.TriggerOf(run) == v1alpha1.TriggerByEvent:
 		// A trigger run without the nonce: the engine stamps the nonce of
 		// the trigger on every run it makes.
 		r.refuse(ctx, run, test, engine.ReasonNotEngineMade,
 			fmt.Sprintf("NodeTest %q on node %q: CheckRun claims trigger %q without the nonce annotation, and the engine stamps the nonce of the trigger on every run it makes",
-				test.Name, run.Spec.Node, run.Spec.Trigger))
+				test.Name, run.Spec.Node, engine.TriggerOf(run)))
 		return true
 	}
 	r.refuse(ctx, run, test, engine.ReasonNotEngineMade,
 		fmt.Sprintf("NodeTest %q on node %q: CheckRun claims trigger %q, but the engine would have named it %q",
-			test.Name, run.Spec.Node, run.Spec.Trigger, name))
+			test.Name, run.Spec.Node, engine.TriggerOf(run), name))
 	return true
 }
 
@@ -977,11 +985,11 @@ func (r *CheckRunReconciler) refreshActive(ctx context.Context, key types.Namesp
 // refusals of dispatch are written before the owner patch (#30).
 func (r *CheckRunReconciler) record(run *v1alpha1.CheckRun) {
 	if run.Status.Duration != nil {
-		engine.ObserveRun(run, string(run.Spec.Trigger), run.Status.Duration.Seconds())
+		engine.ObserveRun(run, string(engine.TriggerOf(run)), run.Status.Duration.Seconds())
 	} else {
 		// The run never started: it counts all the same, only the duration
 		// histogram is for runs that started.
-		engine.CountRun(run, string(run.Spec.Trigger))
+		engine.CountRun(run, string(engine.TriggerOf(run)))
 	}
 	if run.Status.Phase != v1alpha1.CheckRunSucceeded && r.Recorder != nil {
 		r.Recorder.Eventf(run, corev1.EventTypeWarning, run.Status.Reason, "%s", truncateUTF8(run.Status.Message, 1000))
