@@ -77,6 +77,7 @@ func TestChartClusterRoleMirrorsRoleYaml(t *testing.T) {
 	if i < len(got) {
 		gotLine = got[i]
 	}
-	t.Fatalf("the rules of %s are not those of %s: first difference at line %d of the rules block, role.yaml has %q, the chart has %q; copy the rules of config/rbac/role.yaml into the chart",
+	t.Fatalf("the rules of %s are not those of %s: first difference at line %d of the rules block, "+
+		"role.yaml has %q, the chart has %q; copy the rules of config/rbac/role.yaml into the chart",
 		chartPath, rolePath, i+1, wantLine, gotLine)
 }
