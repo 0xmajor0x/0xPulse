@@ -1253,7 +1253,7 @@ pkg/sdk/                      Go SDK for plugin authors
 plugins/taints/               the built-in taints plugin and its Dockerfile
 examples/                     commented walkthroughs: manual runs, priorities, schedules, actions, shell plugin
 config/                       Kustomize: crd/, rbac/, manager/, default/, prometheus/, network-policy/, samples/
-charts/0xpulse/    Helm chart: crds/, templates/, files/, values.yaml
+charts/0xpulse/               Helm chart: crds/, templates/, files/, values.yaml
 test/integration/             integration suite (build tag `integration`)
 test/plugins/params/          params plugin (`package main`): reports every param with the Go type it was read as
 hack/                         e2e.sh, kind-load.sh, k8s-versions.sh, kind/cluster.yaml
