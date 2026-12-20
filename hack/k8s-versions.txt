@@ -1,0 +1,20 @@
+# The Kubernetes minors this repository supports and is tested on.
+#
+# Rule: upstream Kubernetes maintains the three most recent minor releases
+# (kubernetes/website, content/en/releases/version-skew-policy.md). This file
+# lists one line per supported minor, oldest first:
+#
+#   <minor> <kind node image>
+#
+# It is the single source for CI (.github/workflows/test-e2e.yml reads it via
+# hack/k8s-versions.sh), for `make e2e KIND_NODE_IMAGE=...` and for the drift
+# check (.github/workflows/k8s-matrix-drift.yml), which compares it with
+# https://dl.k8s.io/release/stable.txt and opens an issue when it falls behind.
+#
+# `kindest/node` ships the node images of the latest kind release. When a
+# minor has no kindest/node image yet, the staging image that kind main
+# declares as its default is used (see .github/workflows/test-e2e.yml for the
+# kind binary each leg runs).
+1.36 kindest/node:v1.36.4
+1.37 kindest/node:v1.37.0
+1.38 gcr.io/k8s-staging-kind/node:v1.38.0

@@ -127,6 +127,29 @@ fi
 echo "==> Waiting for controller manager rollout in $SYSTEM_NAMESPACE"
 kubectl -n "$SYSTEM_NAMESPACE" rollout status deploy/node-health-engine-controller-manager --timeout=120s
 
+# Name the API server this run targets: one line that the log of every e2e
+# and matrix run carries, so a scenario that fails names the version it ran on.
+# A failed read must be noticeable: the error of the read goes to stderr and
+# the log line still marks the version as unknown, but the script keeps going
+# - the suite decides the result.
+version_err="$(mktemp "${TMPDIR:-/tmp}/nhe-e2e-version.XXXXXX")"
+server_version="$(kubectl version --output=yaml 2>"$version_err" |
+  awk '/^serverVersion:/{seen=1} seen && /gitVersion:/{print $2; exit}')" || true
+if [ -n "$server_version" ]; then
+  echo "==> Kubernetes $server_version on cluster $KIND_CLUSTER"
+else
+  {
+    echo "==> Kubernetes version could not be read on cluster $KIND_CLUSTER:"
+    if [ -s "$version_err" ]; then
+      sed 's/^/    /' "$version_err"
+    else
+      echo "    kubectl version --output=yaml printed no serverVersion"
+    fi
+  } >&2
+  echo "==> Kubernetes version unknown on cluster $KIND_CLUSTER"
+fi
+rm -f "$version_err"
+
 echo "==> Running integration test suite"
 set +e
 INTEGRATION_NAMESPACE="$INTEGRATION_NAMESPACE" \

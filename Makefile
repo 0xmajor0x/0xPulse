@@ -9,6 +9,10 @@ PLUGIN_PARAMS_IMG ?= nodehealth-engine/plugin-params:dev
 BUSYBOX_IMG ?= busybox:1.36
 # Kind cluster used by kind-up, kind-load and test-integration.
 KIND_CLUSTER ?= nhe
+# Image of the kind nodes (passed to `kind create cluster --image`), for
+# example one of hack/k8s-versions.txt. Empty keeps the default of the
+# installed kind binary.
+KIND_NODE_IMAGE ?=
 # YEAR defines the year value used for substituting the YEAR placeholder in the boilerplate header.
 YEAR ?= $(shell date +%Y)
 
@@ -87,7 +91,7 @@ kind-up: ## Create the kind cluster of hack/kind/cluster.yaml, unless it exists.
 	if grep -qx -- "$(KIND_CLUSTER)" <<<"$$clusters"; then \
 		echo "Kind cluster '$(KIND_CLUSTER)' already exists."; \
 	else \
-		$(KIND) create cluster --name $(KIND_CLUSTER) --config hack/kind/cluster.yaml; \
+		$(KIND) create cluster --name $(KIND_CLUSTER) --config hack/kind/cluster.yaml $(if $(KIND_NODE_IMAGE),--image $(KIND_NODE_IMAGE),); \
 	fi
 
 .PHONY: kind-down
