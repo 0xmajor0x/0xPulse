@@ -1,0 +1,342 @@
+//go:build integration
+
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package integration
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	nodehealthv1alpha1 "github.com/nodehealth-io/node-health-engine/api/v1alpha1"
+	"github.com/nodehealth-io/node-health-engine/internal/engine"
+)
+
+const (
+	// omitFakeNodes is the number of Nodes the scenario creates: with the
+	// control-plane node and the two workers of the kind cluster the test of
+	// the scenario has 1002 targets, two more than the engine.MaxStatusNodes
+	// entries the status of a NodeTest carries.
+	omitFakeNodes = 999
+	// omitLabel is the label the fake Nodes carry and are deleted by.
+	omitLabel = "nhe.io/scenario"
+	// omitTaintKey is the taint the actions of the failing test ask for.
+	omitTaintKey = "nodehealth.io/omit-fail"
+)
+
+// omitFakeName names the fake Node i. The names sort after the
+// control-plane node and before the workers, so the trimmed status of the
+// test leaves the workers out.
+func omitFakeName(i int) string {
+	return fmt.Sprintf("nhe-omit-%04d", i)
+}
+
+// TestNodeHealthOfANodeTheStatusLeavesOut proves on a real cluster that the
+// NodeHealth of a node the capped status report of a NodeTest leaves out
+// still carries the test (#90): 999 fake Nodes push the targets of the test
+// over the engine.MaxStatusNodes cap, so status.nodes[] has no entry for the
+// workers, and the worker under test still gets its check, its verdict and,
+// once a run of a failing test has failed there, the taint of its actions.
+func TestNodeHealthOfANodeTheStatusLeavesOut(t *testing.T) {
+	ctx := context.Background()
+	workers := readyWorkerNodes(t)
+	if len(workers) < 2 {
+		t.Skip("need two Ready workers: the trimmed status has to leave both out")
+	}
+	slices.Sort(workers)
+	controlPlane := controlPlaneNodeName(t)
+	target := workers[len(workers)-1]
+
+	// The fake Nodes: no kubelet, a label of their own, created in a few
+	// goroutines because 999 writes one by one would spend the wait budget.
+	start := time.Now()
+	errs := make([]error, 0, omitFakeNodes)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 8)
+	for i := range omitFakeNodes {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			fake := &corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:   omitFakeName(i),
+					Labels: map[string]string{omitLabel: "omitted"},
+				},
+			}
+			if err := k8sClient.Create(ctx, fake); err != nil && !apierrors.IsAlreadyExists(err) {
+				mu.Lock()
+				errs = append(errs, fmt.Errorf("creating %s: %w", fake.Name, err))
+				mu.Unlock()
+			}
+		}(i)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		t.Fatalf("creating the fake Nodes: %v (after %s)", err, time.Since(start).Round(time.Millisecond))
+	}
+
+	// Whatever happens below: the tests are deleted, the taint is waited
+	// for until the engine lifted it, the fake Nodes are deleted by their
+	// label and waited for until they are gone.
+	t.Cleanup(func() {
+		for _, name := range []string{"omit-pass", "omit-fail"} {
+			test := &nodehealthv1alpha1.NodeTest{ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: name}}
+			_ = client.IgnoreNotFound(k8sClient.Delete(ctx, test))
+		}
+		pollInCleanup(t, "the taint of the failing test to be lifted from "+target, func() (bool, error) {
+			var node corev1.Node
+			if err := k8sClient.Get(ctx, types.NamespacedName{Name: target}, &node); err != nil {
+				return false, err
+			}
+			return !hasTaint(&node, omitTaintKey, omitTaintValue(), corev1.TaintEffectPreferNoSchedule), nil
+		})
+		if err := k8sClient.DeleteAllOf(ctx, &corev1.Node{}, client.MatchingLabels{omitLabel: "omitted"}); err != nil {
+			t.Errorf("deleting the fake Nodes: %v", err)
+		}
+		pollInCleanup(t, "the fake Nodes to be gone", func() (bool, error) {
+			var nodes corev1.NodeList
+			if err := k8sClient.List(ctx, &nodes, client.MatchingLabels{omitLabel: "omitted"}); err != nil {
+				return false, err
+			}
+			return len(nodes.Items) == 0, nil
+		})
+	})
+
+	// The passing test targets every node: 1002 of them, two more than fit
+	// into the status report.
+	createPlugin(t, &nodehealthv1alpha1.Plugin{
+		ObjectMeta: metav1.ObjectMeta{Name: "omit-pass"},
+		Spec: nodehealthv1alpha1.PluginSpec{
+			Pod: nodehealthv1alpha1.PluginPod{
+				Image:   busyboxImage,
+				Command: []string{"sh", "-c"},
+				Args:    []string{`echo '{"status":"Pass","summary":"ok","metrics":{"up":1}}'`},
+			},
+		},
+	})
+	createNodeTest(t, &nodehealthv1alpha1.NodeTest{
+		ObjectMeta: metav1.ObjectMeta{Name: "omit-pass"},
+		Spec: nodehealthv1alpha1.NodeTestSpec{
+			Plugin:              "omit-pass",
+			Schedule:            "@every 1h",
+			DeferFirstRun:       true,
+			IncludeControlPlane: boolPtr(true),
+		},
+	})
+
+	// The status report of the test: 1002 targets, the cap of 1000 entries,
+	// the two workers left out. The manager's cache has to list the fake
+	// Nodes for this, so the wait is the barrier of the scenario.
+	total := 1 + len(workers) + omitFakeNodes
+	omitted := total - engine.MaxStatusNodes
+	testKey := types.NamespacedName{Namespace: testNamespace, Name: "omit-pass"}
+	listed := map[string]bool{}
+	desc := fmt.Sprintf("the status of the test to report %d targets, %d listed and %d omitted",
+		total, engine.MaxStatusNodes, omitted)
+	waitUntil(t, defaultWaitTimeout, desc, func() (bool, error) {
+		var test nodehealthv1alpha1.NodeTest
+		if err := k8sClient.Get(ctx, testKey, &test); err != nil {
+			return false, err
+		}
+		if test.Status.Summary.Total != int32(total) {
+			return false, nil
+		}
+		if test.Status.NodesListed != engine.MaxStatusNodes || test.Status.NodesOmitted != int32(omitted) {
+			return false, fmt.Errorf("nodesListed %d, nodesOmitted %d, want %d and %d",
+				test.Status.NodesListed, test.Status.NodesOmitted, engine.MaxStatusNodes, omitted)
+		}
+		listed = map[string]bool{}
+		for _, state := range test.Status.Nodes {
+			listed[state.Name] = true
+		}
+		for _, worker := range workers {
+			if listed[worker] {
+				return false, fmt.Errorf("worker %s has an entry in status.nodes[], want it left out", worker)
+			}
+		}
+		return listed[controlPlane], nil
+	})
+
+	// The NodeHealth of each omitted worker carries the check of the test
+	// before any run: an empty verdict, the test counted.
+	for _, worker := range workers {
+		desc := fmt.Sprintf("NodeHealth %s to carry the check of the test without an entry in status.nodes[]", worker)
+		waitUntil(t, defaultWaitTimeout, desc, func() (bool, error) {
+			var health nodehealthv1alpha1.NodeHealth
+			if err := k8sClient.Get(ctx, types.NamespacedName{Name: worker}, &health); err != nil {
+				if apierrors.IsNotFound(err) {
+					return false, nil
+				}
+				return false, err
+			}
+			check, found := checkOf(&health, testNamespace, "omit-pass")
+			if !found {
+				return false, nil
+			}
+			return check.Verdict == "" && !check.Failing && health.Status.Tests >= 1, nil
+		})
+	}
+
+	// One manual run on the omitted worker passes: the check shows Pass with
+	// the finish time of that run.
+	const passRun = "omit-pass-manual"
+	createCheckRun(t, &nodehealthv1alpha1.CheckRun{
+		ObjectMeta: metav1.ObjectMeta{Name: passRun},
+		Spec:       nodehealthv1alpha1.CheckRunSpec{Test: "omit-pass", Node: target},
+	})
+	run := waitForRunFinal(t, passRun, defaultWaitTimeout)
+	if run.Status.Phase != nodehealthv1alpha1.CheckRunSucceeded {
+		t.Fatalf("CheckRun %s = %s/%s (message %q), want Succeeded",
+			passRun, run.Status.Phase, run.Status.Reason, run.Status.Message)
+	}
+	desc = fmt.Sprintf("NodeHealth %s to derive Pass from CheckRun %s", target, passRun)
+	waitUntil(t, defaultWaitTimeout, desc, func() (bool, error) {
+		var health nodehealthv1alpha1.NodeHealth
+		if err := k8sClient.Get(ctx, types.NamespacedName{Name: target}, &health); err != nil {
+			return false, err
+		}
+		check, found := checkOf(&health, testNamespace, "omit-pass")
+		if !found {
+			return false, nil
+		}
+		return check.Verdict == nodehealthv1alpha1.VerdictPass && check.LastRunTime != nil &&
+			check.LastRunTime.Equal(run.Status.FinishedTime), nil
+	})
+
+	// A second test whose plugin fails, with failureThreshold 1 and a taint
+	// action: one failed run on the omitted worker puts the taint on the
+	// Node, although the node has no entry in either status.
+	createPlugin(t, &nodehealthv1alpha1.Plugin{
+		ObjectMeta: metav1.ObjectMeta{Name: "omit-fail"},
+		Spec: nodehealthv1alpha1.PluginSpec{
+			Pod: nodehealthv1alpha1.PluginPod{
+				Image:   busyboxImage,
+				Command: []string{"sh", "-c"},
+				Args:    []string{`echo '{"status":"Fail","summary":"disk full"}'`},
+			},
+		},
+	})
+	createNodeTest(t, &nodehealthv1alpha1.NodeTest{
+		ObjectMeta: metav1.ObjectMeta{Name: "omit-fail"},
+		Spec: nodehealthv1alpha1.NodeTestSpec{
+			Plugin:              "omit-fail",
+			Schedule:            "@every 1h",
+			DeferFirstRun:       true,
+			FailureThreshold:    int32Ptr(1),
+			IncludeControlPlane: boolPtr(true),
+			Actions: nodehealthv1alpha1.Actions{
+				Taint: &nodehealthv1alpha1.TaintAction{
+					Key:    omitTaintKey,
+					Effect: string(corev1.TaintEffectPreferNoSchedule),
+				},
+			},
+		},
+	})
+	const failRun = "omit-fail-manual"
+	createCheckRun(t, &nodehealthv1alpha1.CheckRun{
+		ObjectMeta: metav1.ObjectMeta{Name: failRun},
+		Spec:       nodehealthv1alpha1.CheckRunSpec{Test: "omit-fail", Node: target},
+	})
+	failed := waitForRunFinal(t, failRun, defaultWaitTimeout)
+	if failed.Status.Result == nil || failed.Status.Result.Status != string(nodehealthv1alpha1.VerdictFail) {
+		t.Fatalf("CheckRun %s reported %+v, want a result with status %s",
+			failRun, failed.Status.Result, nodehealthv1alpha1.VerdictFail)
+	}
+	desc = fmt.Sprintf("NodeHealth %s to fail the second test and the Node to carry its taint", target)
+	waitUntil(t, defaultWaitTimeout, desc, func() (bool, error) {
+		var health nodehealthv1alpha1.NodeHealth
+		if err := k8sClient.Get(ctx, types.NamespacedName{Name: target}, &health); err != nil {
+			return false, err
+		}
+		check, found := checkOf(&health, testNamespace, "omit-fail")
+		if !found || !check.Failing || check.Verdict != nodehealthv1alpha1.VerdictFail {
+			return false, nil
+		}
+		var node corev1.Node
+		if err := k8sClient.Get(ctx, types.NamespacedName{Name: target}, &node); err != nil {
+			return false, err
+		}
+		return hasTaint(&node, omitTaintKey, omitTaintValue(), corev1.TaintEffectPreferNoSchedule), nil
+	})
+
+	// Both reports still leave the worker out while it is failing: the taint
+	// came from the runs of the node, not from a status entry.
+	for _, name := range []string{"omit-pass", "omit-fail"} {
+		var test nodehealthv1alpha1.NodeTest
+		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: name}, &test); err != nil {
+			t.Fatalf("getting NodeTest %s: %v", name, err)
+		}
+		for _, state := range test.Status.Nodes {
+			if slices.Contains(workers, state.Name) {
+				t.Errorf("status.nodes[] of %s lists worker %s, want it left out while it is failing", name, state.Name)
+			}
+		}
+	}
+}
+
+// omitTaintValue is the value the taint action of the failing test carries:
+// the namespace and the name of the test, the default of an action without a
+// value.
+func omitTaintValue() string {
+	return testNamespace + ".omit-fail"
+}
+
+// checkOf returns the check of the test in the NodeHealth.
+func checkOf(health *nodehealthv1alpha1.NodeHealth, namespace, name string) (nodehealthv1alpha1.NodeCheckState, bool) {
+	for _, check := range health.Status.Checks {
+		if check.Namespace == namespace && check.Name == name {
+			return check, true
+		}
+	}
+	return nodehealthv1alpha1.NodeCheckState{}, false
+}
+
+// pollInCleanup is waitUntil for a cleanup: a fact that did not happen
+// within the wait budget fails the test without stopping the rest of the
+// cleanup.
+func pollInCleanup(t *testing.T, desc string, check func() (bool, error)) {
+	t.Helper()
+	deadline := time.Now().Add(defaultWaitTimeout)
+	var lastErr error
+	for time.Now().Before(deadline) {
+		ok, err := check()
+		if err != nil {
+			lastErr = err
+		} else if ok {
+			return
+		}
+		time.Sleep(pollInterval)
+	}
+	if lastErr != nil {
+		t.Errorf("cleanup: timed out after %s waiting for %s (last error: %v)", defaultWaitTimeout, desc, lastErr)
+		return
+	}
+	t.Errorf("cleanup: timed out after %s waiting for %s", defaultWaitTimeout, desc)
+}
