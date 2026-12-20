@@ -555,6 +555,7 @@ The counters of `NodeHealth.status` for each (test, node) pair fall into exactly
 | `maxParamsFileSize` | 4 MiB | `pkg/sdk/sdk.go` | Size limit of the `--params-file` file |
 | `deadlineGrace` | 5 s | `pkg/sdk/run.go` | How long `sdk.Main` waits for the check after the deadline |
 | `nameMaxLength` | 253 | `names.go` | DNS-subdomain limit |
+| `MaxTriggerNonceBytes` | 128 | `names.go` | The cap on the `nodehealth.io/trigger` nonce, in bytes; a longer nonce is refused before anything is created, with `Ready=False` / `InvalidTrigger` and a `TriggerRejected` event |
 | `PodPrefix` | `nhe-` | `names.go` | Prefix of the plugin Pod name |
 | `ContainerName` | `plugin` | `names.go` | Name of the plugin container |
 | `OwnedPrefix` | `nodehealth.io/` | `names.go` | The prefix that the engine owns on nodes |
