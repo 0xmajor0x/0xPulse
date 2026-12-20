@@ -794,6 +794,8 @@ The queue is exactly the set of `Pending` runs: `kubectl get nhrun -A` or the me
 
 ### Manager flags
 
+The manager logs JSON at `Info` with stack traces from `Error` (the production settings of controller-runtime's zap logger, the default of the binary). `--zap-devel` switches to the console encoder at `Debug` with stack traces from `Warn`.
+
 | Flag | Default | What it sets |
 |---|---|---|
 | `--max-concurrent-runs` | `20` | Global limit on `Running` runs. `0` - no limit. |
@@ -811,7 +813,9 @@ The queue is exactly the set of `Pending` runs: `kubectl get nhrun -A` or the me
 | `--pprof-bind-address` | `""` | pprof address; empty - off. |
 | `--leader-elect` | `false` | Leader election (ID `b0f3540e.nodehealth.io`). |
 | `--enable-http2` | `false` | HTTP/2 on the metrics server. |
-| `--zap-devel`, `--zap-encoder`, `--zap-log-level`, `--zap-stacktrace-level`, `--zap-time-encoding` | - | Logging (zap): development mode, `json` \| `console`, level, stacktrace, time format. |
+| `--zap-devel` | `false` | Development mode: console encoder, `Debug`, stack traces from `Warn`. Off is production: JSON, `Info`, stack traces from `Error`. |
+| `--zap-log-level`, `--zap-time-encoding` | unset | Log level (`debug`, `info`, `error`, `panic` or a number) and timestamp format (`epoch`, `iso8601`, `rfc3339`, ...); unset keeps the zap defaults. |
+| `--zap-encoder`, `--zap-stacktrace-level` | unset | Encoder (`json` or `console`) and the level stack traces start at; unset follows `--zap-devel`. |
 
 ## Thresholds and node actions
 

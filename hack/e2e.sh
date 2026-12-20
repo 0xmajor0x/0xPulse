@@ -109,6 +109,8 @@ make deploy IMG="$IMG"
 # Re-trigger a rollout so mutable tags like :dev pick up the freshly loaded image.
 kubectl -n "$SYSTEM_NAMESPACE" rollout restart deploy/node-health-engine-controller-manager >/dev/null
 
+kubectl -n "$SYSTEM_NAMESPACE" patch deploy/node-health-engine-controller-manager --type=json -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--zap-devel"}]'
+
 # helm lint cannot tell a Kubernetes field from a typo: the rendered chart is
 # validated by the API server, with strict field validation. HELM_CHART_DIR
 # tells the integration suite to install the chart as well; without it that

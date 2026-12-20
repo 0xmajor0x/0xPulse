@@ -291,7 +291,7 @@ func TestManagerOptionsReleaseTheLeaseWithoutWaitingForRunnables(t *testing.T) {
 // The grace period of the manager Pod must cover the whole stop of the
 // manager: the graceful shutdown timeout, then the release of the lease,
 // which client-go bounds by the renew deadline (10 s, the default).
-func TestManagerPodOutlivesTheReleaseOfTheLease(t *testing.T) {
+func TestManagerPodOutlivesTheLease(t *testing.T) {
 	const releaseOfTheLease = 10 * time.Second
 	needed := gracefulShutdownTimeout + releaseOfTheLease
 
@@ -313,6 +313,57 @@ func TestManagerPodOutlivesTheReleaseOfTheLease(t *testing.T) {
 				t.Errorf("terminationGracePeriodSeconds gives the manager Pod %s in %s, want at least %s: "+
 					"%s of graceful shutdown plus %s for the release of the lease",
 					got, tc.where, needed, gracefulShutdownTimeout, releaseOfTheLease)
+			}
+		})
+	}
+}
+
+// parseFlags builds a fresh FlagSet for args and returns the parsed values.
+func parseManagerArgs(t *testing.T, args []string) (*managerFlags, *flag.FlagSet) {
+	t.Helper()
+	fs := flag.NewFlagSet("manager", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	f, err := parseFlags(fs, args)
+	if err != nil {
+		t.Fatalf("Parse(%q): %v", args, err)
+	}
+	return f, fs
+}
+
+// The manager logs in production mode unless --zap-devel says otherwise:
+// the default of the flag is the value of zap.Options.Development, so the
+// option decides what a plain command line resolves to. Development was
+// true once, which turned every deployment into the console encoder at
+// Debug with stack traces from Warn (#39).
+func TestProductionLoggingIsTheDefault(t *testing.T) {
+	def := flag.NewFlagSet("manager", flag.ContinueOnError)
+	def.SetOutput(io.Discard)
+	registered, err := parseFlags(def, nil)
+	if err != nil {
+		t.Fatalf("Parse() without arguments: %v", err)
+	}
+	if registered.zapOpts.Development {
+		t.Error("a plain command line resolves to development logging, " +
+			"want production (JSON, Info, stack traces from Error)")
+	}
+	if flagDef := def.Lookup("zap-devel"); flagDef == nil || flagDef.DefValue != "false" {
+		t.Errorf("--zap-devel = %+v, want a flag whose default is false: "+
+			"the default of the flag is the value of zap.Options.Development", flagDef)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		wantDevl bool
+	}{
+		{"no flag keeps production mode", nil, false},
+		{"--zap-devel switches development mode on", []string{"--zap-devel"}, true},
+		{"--zap-devel=false keeps production mode", []string{"--zap-devel=false"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, _ := parseManagerArgs(t, tc.args)
+			if f.zapOpts.Development != tc.wantDevl {
+				t.Errorf("after %q Development = %t, want %t", tc.name, f.zapOpts.Development, tc.wantDevl)
 			}
 		})
 	}
