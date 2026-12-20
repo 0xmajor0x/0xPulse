@@ -312,3 +312,155 @@ func TestAdoptFinalConfirmsAMissOfTheCacheWithTheAPIServer(t *testing.T) {
 		}
 	})
 }
+
+// The executor confirms a miss of the cache with the API server too (#137).
+// A Running run whose NodeTest or Plugin is still on its way into the cache -
+// widest on the path #100 made, where the dispatch confirmed the object with
+// the API server, started the run, and the same pass reads the object again -
+// used to be finished as TestNotFound or PluginNotFound with a Pod that was
+// never created. These tests make the cache answer NotFound for the first
+// read of the object and give the reconciler a reader of its own: the run
+// goes on, and only a NotFound of both ends finishes it, with the phase, the
+// reason and the message of today. The first two cases fail on main without
+// the fix.
+func TestExecuteConfirmsAMissOfTheCacheWithTheAPIServer(t *testing.T) {
+	ctx := context.Background()
+	ticked := ctrl.Result{RequeueAfter: watchInterval}
+	nodeTestGR := v1alpha1.GroupVersion.WithResource("nodetests").GroupResource()
+	pluginGR := v1alpha1.GroupVersion.WithResource("plugins").GroupResource()
+
+	for _, tc := range []struct {
+		name      string
+		missKey   client.ObjectKey
+		missProto client.Object
+		missGR    schema.GroupResource
+		// reader is the API server the confirming read asks once the cache
+		// has answered NotFound.
+		reader  func(t *testing.T) client.Reader
+		want    ctrl.Result
+		wantErr error
+		verify  func(t *testing.T, r *CheckRunReconciler, underlying client.Client, run *v1alpha1.CheckRun, counted *writes)
+	}{
+		{
+			name:      "a NodeTest that only the API server has does not finish the run",
+			missKey:   client.ObjectKey{Namespace: "ns", Name: "t"},
+			missProto: &v1alpha1.NodeTest{},
+			missGR:    nodeTestGR,
+			reader: func(t *testing.T) client.Reader {
+				return newClient(t, node("w1", nil), echoPlugin("ns"), newTest("ns", "t", nil))
+			},
+			want: ticked,
+			verify: func(t *testing.T, r *CheckRunReconciler, underlying client.Client, run *v1alpha1.CheckRun, counted *writes) {
+				got := requirePhase(t, ctx, underlying, client.ObjectKeyFromObject(run), v1alpha1.CheckRunRunning, "")
+				if got.Status.Attempts != 1 {
+					t.Errorf("attempts = %d, want 1: the reconcile went on to the Pod", got.Status.Attempts)
+				}
+				requirePods(t, ctx, underlying, "ns", 1)
+				requireEvents(t, r.Recorder)
+				if want := (writes{patch: 1, status: 1}); *counted != want {
+					t.Errorf("writes = %+v, want %+v: the adoption and the Pod bookkeeping", *counted, want)
+				}
+			},
+		},
+		{
+			name:      "a Plugin that only the API server has does not finish the run",
+			missKey:   client.ObjectKey{Namespace: "ns", Name: "echo"},
+			missProto: &v1alpha1.Plugin{},
+			missGR:    pluginGR,
+			reader: func(t *testing.T) client.Reader {
+				return newClient(t, node("w1", nil), echoPlugin("ns"), newTest("ns", "t", nil))
+			},
+			want: ticked,
+			verify: func(t *testing.T, r *CheckRunReconciler, underlying client.Client, run *v1alpha1.CheckRun, counted *writes) {
+				got := requirePhase(t, ctx, underlying, client.ObjectKeyFromObject(run), v1alpha1.CheckRunRunning, "")
+				if got.Status.Attempts != 1 {
+					t.Errorf("attempts = %d, want 1: the reconcile went on to the Pod", got.Status.Attempts)
+				}
+				requirePods(t, ctx, underlying, "ns", 1)
+				requireEvents(t, r.Recorder)
+				if want := (writes{patch: 1, status: 1}); *counted != want {
+					t.Errorf("writes = %+v, want %+v: the adoption and the Pod bookkeeping", *counted, want)
+				}
+			},
+		},
+		{
+			name:      "a NodeTest the API server does not have either ends the run as today",
+			missKey:   client.ObjectKey{Namespace: "ns", Name: "t"},
+			missProto: &v1alpha1.NodeTest{},
+			missGR:    nodeTestGR,
+			reader: func(t *testing.T) client.Reader {
+				return newClient(t, node("w1", nil), echoPlugin("ns"))
+			},
+			want: ticked,
+			verify: func(t *testing.T, r *CheckRunReconciler, underlying client.Client, run *v1alpha1.CheckRun, counted *writes) {
+				got := requirePhase(t, ctx, underlying, client.ObjectKeyFromObject(run), v1alpha1.CheckRunError, engine.ReasonTestNotFound)
+				if !strings.Contains(got.Status.Message, `NodeTest "t" was deleted while the run was active`) {
+					t.Errorf("message = %q, want the message of today", got.Status.Message)
+				}
+				requireEvents(t, r.Recorder, "Warning "+engine.ReasonTestNotFound)
+				requirePods(t, ctx, underlying, "ns", 0)
+				if want := (writes{patch: 0, status: 1}); *counted != want {
+					t.Errorf("writes = %+v, want %+v: the run ends on one status write", *counted, want)
+				}
+			},
+		},
+		{
+			name:      "a Plugin the API server does not have either ends the run as today",
+			missKey:   client.ObjectKey{Namespace: "ns", Name: "echo"},
+			missProto: &v1alpha1.Plugin{},
+			missGR:    pluginGR,
+			reader: func(t *testing.T) client.Reader {
+				return newClient(t, node("w1", nil), newTest("ns", "t", nil))
+			},
+			want: ticked,
+			verify: func(t *testing.T, r *CheckRunReconciler, underlying client.Client, run *v1alpha1.CheckRun, counted *writes) {
+				got := requirePhase(t, ctx, underlying, client.ObjectKeyFromObject(run), v1alpha1.CheckRunError, engine.ReasonPluginNotFound)
+				if !strings.Contains(got.Status.Message, `Plugin "echo" was deleted while the run was active`) {
+					t.Errorf("message = %q, want the message of today", got.Status.Message)
+				}
+				requireEvents(t, r.Recorder, "Warning "+engine.ReasonPluginNotFound)
+				requirePods(t, ctx, underlying, "ns", 0)
+				if want := (writes{patch: 1, status: 1}); *counted != want {
+					t.Errorf("writes = %+v, want %+v: the adoption and the end of the run", *counted, want)
+				}
+			},
+		},
+		{
+			name:      "an error of the API reader comes back and leaves the run Running",
+			missKey:   client.ObjectKey{Namespace: "ns", Name: "t"},
+			missProto: &v1alpha1.NodeTest{},
+			missGR:    nodeTestGR,
+			reader: func(t *testing.T) client.Reader {
+				return intercepting(newClient(t, node("w1", nil), echoPlugin("ns"), newTest("ns", "t", nil)), interceptor.Funcs{
+					Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if _, ok := obj.(*v1alpha1.NodeTest); ok && key.Name == "t" {
+							return errAPIDown
+						}
+						return cl.Get(ctx, key, obj, opts...)
+					},
+				})
+			},
+			want:    ctrl.Result{},
+			wantErr: errAPIDown,
+			verify: func(t *testing.T, r *CheckRunReconciler, underlying client.Client, run *v1alpha1.CheckRun, counted *writes) {
+				requirePhase(t, ctx, underlying, client.ObjectKeyFromObject(run), v1alpha1.CheckRunRunning, "")
+				requireEvents(t, r.Recorder)
+				requirePods(t, ctx, underlying, "ns", 0)
+				if *counted != (writes{}) {
+					t.Errorf("writes = %+v, want none: a failed read decides nothing", *counted)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := started("ns", "a", "t", "w1", time.Minute, 0)
+			underlying := newClient(t, node("w1", nil), echoPlugin("ns"), newTest("ns", "t", nil), run)
+			c := missingOnce(underlying, tc.missKey, tc.missProto, tc.missGR)
+			c, counted := countWritesOf(c, "a")
+			r := newRunReconciler(c, passLine, func(r *CheckRunReconciler) { r.APIReader = tc.reader(t) })
+
+			expectReconcile(t, ctx, r, req("ns", "a"), tc.want, tc.wantErr)
+			tc.verify(t, r, underlying, run, counted)
+		})
+	}
+}
