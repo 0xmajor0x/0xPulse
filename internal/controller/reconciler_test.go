@@ -215,6 +215,12 @@ func TestNodeTestTriggerAnnotationIsIdempotent(t *testing.T) {
 	if len(runs) != 1 || runs[0].Spec.Trigger != v1alpha1.TriggerByEvent {
 		t.Fatalf("the same trigger must create exactly one Trigger run: %+v", runs)
 	}
+	// The nonce the run was fired with is stamped on it: the dispatcher holds
+	// the name of a hand-made run against it when --manual-runs-targets-only
+	// is on, also after the annotation on the NodeTest has moved on.
+	if got := runs[0].Annotations[v1alpha1.AnnotationTrigger]; got != "nonce-1" {
+		t.Errorf("the trigger run carries the annotation %q, want the nonce it was fired with", got)
+	}
 	var updated v1alpha1.NodeTest
 	_ = c.Get(ctx, key, &updated)
 	if updated.Status.LastTrigger != "nonce-1" {

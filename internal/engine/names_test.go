@@ -86,6 +86,93 @@ func TestTriggerRunNameIsDeterministicInNonce(t *testing.T) {
 	}
 }
 
+// NameOfEngineRun is the shape a run created by hand is held against when
+// --manual-runs-targets-only is on: a run the engine could have made carries
+// the name the engine computes from its spec, a manual run never does, and a
+// scheduled run without its slot has no name at all.
+func TestNameOfEngineRun(t *testing.T) {
+	slot := time.Unix(1797695207, 123456789) // an @every schedule rounds from the nanoseconds (T5)
+	noon := time.Unix(1797695207, 0)         // what the API server stores: metav1.Time has second precision
+
+	for _, tc := range []struct {
+		name        string
+		spec        v1alpha1.CheckRunSpec
+		annotations map[string]string
+		wantName    string
+		wantOK      bool
+	}{
+		{
+			name: "a manual run is never one of the engine",
+			spec: v1alpha1.CheckRunSpec{Test: "t", Node: "w1", Trigger: v1alpha1.TriggerManual},
+		},
+		{
+			name: "a run that claims no trigger at all",
+			spec: v1alpha1.CheckRunSpec{Test: "t", Node: "w1"},
+		},
+		{
+			name: "a scheduled run without its slot has no name",
+			spec: v1alpha1.CheckRunSpec{Test: "t", Node: "w1", Trigger: v1alpha1.TriggerSchedule},
+		},
+		{
+			name: "the scheduled run of a slot",
+			spec: v1alpha1.CheckRunSpec{
+				Test: "t", Node: "w1", Trigger: v1alpha1.TriggerSchedule, ScheduledTime: &metav1.Time{Time: noon},
+			},
+			wantName: "t.w1.1797695207",
+			wantOK:   true,
+		},
+		{
+			// The slot the engine named carries nanoseconds (@every rounds
+			// from them), the scheduledTime the API server stores does not:
+			// RunName names the slot in whole Unix seconds, so the name must
+			// survive the cut (T5).
+			name: "the name of a slot with nanoseconds survives the second cut",
+			spec: v1alpha1.CheckRunSpec{
+				Test: "t", Node: "w1", Trigger: v1alpha1.TriggerSchedule, ScheduledTime: &metav1.Time{Time: noon},
+			},
+			wantName: RunName("t", "w1", slot),
+			wantOK:   true,
+		},
+		{
+			name: "the run of a trigger nonce",
+			spec: v1alpha1.CheckRunSpec{Test: "t", Node: "w1", Trigger: v1alpha1.TriggerByEvent},
+			annotations: map[string]string{
+				v1alpha1.AnnotationTrigger: "nonce-1",
+			},
+			wantName: TriggerRunName("t", "w1", "nonce-1"),
+			wantOK:   true,
+		},
+		{
+			// The engine fires only on a non-empty annotation and stamps the
+			// nonce on every trigger run it makes: a trigger run without one
+			// is not shaped like a run of the engine.
+			name:        "a trigger run without the nonce on it",
+			spec:        v1alpha1.CheckRunSpec{Test: "t", Node: "w1", Trigger: v1alpha1.TriggerByEvent},
+			annotations: nil,
+		},
+		{
+			name:        "empty test and node are named like the engine names them",
+			spec:        v1alpha1.CheckRunSpec{Trigger: v1alpha1.TriggerByEvent},
+			annotations: map[string]string{v1alpha1.AnnotationTrigger: "n"},
+			wantName:    TriggerRunName("", "", "n"),
+			wantOK:      true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := NameOfEngineRun(tc.spec, tc.annotations)
+			if ok != tc.wantOK {
+				t.Fatalf("NameOfEngineRun() ok = %t, want %t", ok, tc.wantOK)
+			}
+			if got != tc.wantName {
+				t.Errorf("NameOfEngineRun() = %q, want %q", got, tc.wantName)
+			}
+			if !tc.wantOK && got != "" {
+				t.Errorf("NameOfEngineRun() = %q without a name, want the empty name", got)
+			}
+		})
+	}
+}
+
 func TestPodName(t *testing.T) {
 	uid := types.UID("c69f6d5d-c769-44f7-b8a6-bd92353cc476")
 	if got, want := PodName(uid, "ns", "run"), "nhe-c69f6d5d-c769-44f7-b8a6-bd92353cc476"; got != want {
