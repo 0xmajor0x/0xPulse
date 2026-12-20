@@ -52,11 +52,19 @@ type Settings struct {
 	SuccessThreshold int32
 	HistoryLimit     int32
 	MaxConcurrent    int32
+	Concurrency      v1alpha1.ConcurrencyPolicy
 }
 
 // SettingsOf returns the effective settings of a NodeTest.
 func SettingsOf(test *v1alpha1.NodeTest) Settings {
 	spec := test.Spec
+	// The CRD defaults concurrencyPolicy to Forbid on write; the engine
+	// applies the same default to an object that reached it without
+	// defaulting, so the Go side and the markers agree.
+	concurrency := spec.ConcurrencyPolicy
+	if concurrency == "" {
+		concurrency = v1alpha1.ConcurrencyForbid
+	}
 	return Settings{
 		Timeout:          time.Duration(valueOr(spec.TimeoutSeconds, v1alpha1.DefaultTimeoutSeconds)) * time.Second,
 		Priority:         valueOr(spec.Priority, 0),
@@ -64,6 +72,7 @@ func SettingsOf(test *v1alpha1.NodeTest) Settings {
 		SuccessThreshold: valueOr(spec.SuccessThreshold, v1alpha1.DefaultSuccessThreshold),
 		HistoryLimit:     valueOr(spec.HistoryLimit, v1alpha1.DefaultHistoryLimit),
 		MaxConcurrent:    valueOr(spec.MaxConcurrentRuns, 0),
+		Concurrency:      concurrency,
 	}
 }
 
@@ -91,7 +100,7 @@ func BuildInput(run *v1alpha1.CheckRun, test *v1alpha1.NodeTest, plugin *v1alpha
 			UID:       string(run.UID),
 			Test:      test.Name,
 			Plugin:    plugin.Name,
-			Trigger:   sdk.Trigger(run.Spec.Trigger),
+			Trigger:   sdk.Trigger(TriggerOf(run)),
 		},
 		Node:     run.Spec.Node,
 		Deadline: &deadline,
@@ -151,7 +160,7 @@ func BuildPod(run *v1alpha1.CheckRun, test *v1alpha1.NodeTest, plugin *v1alpha1.
 			Labels: map[string]string{
 				"app.kubernetes.io/managed-by": "node-health-engine",
 				v1alpha1.LabelManaged:          "true",
-				v1alpha1.LabelTrigger:          string(run.Spec.Trigger),
+				v1alpha1.LabelTrigger:          string(TriggerOf(run)),
 			},
 		},
 		Spec: corev1.PodSpec{
@@ -226,6 +235,6 @@ func engineEnv(run *v1alpha1.CheckRun, test *v1alpha1.NodeTest, plugin *v1alpha1
 		{Name: sdk.EnvRun, Value: run.Name},
 		{Name: sdk.EnvTest, Value: test.Name},
 		{Name: sdk.EnvPlugin, Value: plugin.Name},
-		{Name: sdk.EnvTrigger, Value: string(run.Spec.Trigger)},
+		{Name: sdk.EnvTrigger, Value: string(TriggerOf(run))},
 	}
 }
