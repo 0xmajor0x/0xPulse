@@ -392,7 +392,7 @@ Namespaced, shortName `nhtest`. Columns: `Schedule`, `Plugin`, `Nodes`, `Pass`, 
 |---|---|---|---|
 | `spec.plugin` | string, 1-253, **required** | - | Name of the `Plugin` in the same namespace. |
 | `spec.params` | object (arbitrary keys) | - | Plugin parameters, passed as is (`params` in `NHE_INPUT`). |
-| `spec.nodeSelector` | map, ≤32 keys | - | Node selection by labels. Empty - all nodes. |
+| `spec.nodeSelector` | map, ≤32 keys | - | Node selection by labels. Empty - all nodes. A value of `""` selects the nodes that carry the label, as in Kubernetes. |
 | `spec.excludeNodes` | []string, ≤128, 1-253 | - | Names of the nodes that the test ignores even when the selector matches. |
 | `spec.includeControlPlane` | *bool | `true` | Whether to run the test on control-plane nodes. |
 | `spec.schedule` | string, 1-256, **required** | - | Cron: 5 fields, a descriptor or `@every`. |
