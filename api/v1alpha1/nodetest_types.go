@@ -271,6 +271,21 @@ type NodeTestStatus struct {
 	// +optional
 	Nodes []NodeState `json:"nodes,omitempty"`
 
+	// NodesListed is how many entries nodes holds. It is lower than
+	// summary.total when the test targets more nodes than the status can
+	// carry.
+	// +optional
+	NodesListed int32 `json:"nodesListed,omitempty"`
+
+	// NodesOmitted is how many target nodes have no entry in nodes. The
+	// failing nodes are kept first, then the rest by name, so a node is left
+	// out only when the test targets more nodes than fit. The state of an
+	// omitted node is not recorded here: its runs are the CheckRuns labelled
+	// nodehealth.io/node=<name>, and the NodeHealth of the node reports the
+	// tests that list it.
+	// +optional
+	NodesOmitted int32 `json:"nodesOmitted,omitempty"`
+
 	// conditions represent the current state of the NodeTest resource. The
 	// Ready condition is False while the schedule is invalid, the plugin is
 	// missing or no node matches.
