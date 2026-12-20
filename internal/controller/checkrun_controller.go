@@ -730,9 +730,25 @@ func (r *CheckRunReconciler) execute(ctx context.Context, run *v1alpha1.CheckRun
 		return r.ensurePod(ctx, run, test, plugin, settings)
 	case err != nil:
 		return err
-	case !pod.DeletionTimestamp.IsZero():
-		// The Pod is going away; the next look either finds it gone and
-		// recreates it, or sees the run time out.
+	}
+
+	// The deadline is judged before anything else is decided about the Pod: a
+	// Pod that is being deleted — a drain, an eviction, a manual delete — can
+	// stay in Terminating indefinitely, and a run that waited for it past the
+	// deadline would hold its queue slot forever (#103).
+	elapsed := time.Since(startedAt(run))
+	if !pod.DeletionTimestamp.IsZero() {
+		if elapsed > settings.Timeout+podGrace {
+			if err := r.finish(ctx, run, v1alpha1.CheckRunTimedOut, engine.ReasonDeadlineExceeded,
+				fmt.Sprintf("the plugin Pod is being deleted and did not go away within %s", settings.Timeout)); err != nil {
+				return err
+			}
+			return r.cleanupFailedPod(ctx, pod)
+		}
+		// Inside the deadline the Pod is waited for: once it is gone it is
+		// recreated (ensurePod, PodLost after three attempts). PodStuck and
+		// the fatal waiting reasons do not apply — the Pod is not stuck, it is
+		// on its way out — and the next Pod is judged by them.
 		return nil
 	}
 
@@ -740,7 +756,6 @@ func (r *CheckRunReconciler) execute(ctx context.Context, run *v1alpha1.CheckRun
 		return r.collect(ctx, run, test, pod)
 	}
 
-	elapsed := time.Since(startedAt(run))
 	if reason := engine.FatalWaitingReason(pod); reason != "" {
 		if err := r.finish(ctx, run, v1alpha1.CheckRunError, reason, waitingMessage(pod)); err != nil {
 			return err
