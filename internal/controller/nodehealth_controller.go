@@ -17,9 +17,7 @@ limitations under the License.
 package controller
 
 import (
-	"cmp"
 	"context"
-	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
@@ -129,9 +127,13 @@ func (r *NodeHealthReconciler) reconcile(ctx context.Context, req ctrl.Request) 
 			status.LastEvaluatedTime = state.LastRunTime
 		}
 	}
-	slices.SortFunc(status.Checks, func(a, b v1alpha1.NodeCheckState) int {
-		return cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Name, b.Name))
-	})
+	// The listed checks come out failing first, then by namespace and name,
+	// capped by count and by bytes; what does not fit is counted, and the
+	// counters above stay the numbers of the full set (issue #115).
+	listed, omitted := engine.TrimCheckStates(status.Checks)
+	status.Checks = listed
+	status.ChecksListed = int32(len(listed))
+	status.ChecksOmitted = int32(omitted)
 
 	status.Kubelet = engine.KubeletState(&node)
 	status.Health, status.Reason, status.Message = engine.AssessHealth(
