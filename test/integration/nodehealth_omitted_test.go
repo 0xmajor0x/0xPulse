@@ -394,22 +394,41 @@ func omitTaintValue() string {
 // result.
 const runAttempts = 3
 
+// retryableOutcome reports whether the load a busy runner is under explains
+// the final outcome: the Pod missed its start deadline under the churn of the
+// fake Nodes, was lost, or the run ran into its deadline. Any other final
+// outcome is a refusal of the engine, and a second attempt would hide exactly
+// the defect the scenario exists to catch.
+func retryableOutcome(phase nodehealthv1alpha1.CheckRunPhase, reason string) bool {
+	switch {
+	case phase == nodehealthv1alpha1.CheckRunError && reason == engine.ReasonPodStuck,
+		phase == nodehealthv1alpha1.CheckRunError && reason == engine.ReasonPodLost,
+		phase == nodehealthv1alpha1.CheckRunTimedOut && reason == engine.ReasonDeadlineExceeded:
+		return true
+	}
+	return false
+}
+
 // runManualUntilResult creates a manual CheckRun of test on node and waits
 // until it is final with the plugin result the plugin of the scenario
 // reports. Under the churn the fake Nodes create, a Pod can miss its start
-// deadline on a busy runner (PodStuck): such a run says nothing about the
-// derivation, so it is deleted and a fresh one is created, at most
-// runAttempts of them. The runs that ended otherwise stay behind as the
-// history of the test; an Error among them is neutral in the derivation, so
-// the state of the node still comes out as the result of the last attempt.
+// deadline on a busy runner (PodStuck), be lost, or run into its deadline:
+// such a run says nothing about the derivation, so it is deleted and a fresh
+// one is created, at most runAttempts of them. The deletion is deliberate:
+// the run would stay behind as the history of the test, and its Error would
+// show as the verdict of the node until the next run of the same test
+// finishes. Any other final outcome - a refusal of the engine, a result of
+// the other kind - ends the scenario at once with what the run reported.
 func runManualUntilResult(
 	t *testing.T, test, node string, status nodehealthv1alpha1.Verdict,
 ) *nodehealthv1alpha1.CheckRun {
 	t.Helper()
 	ctx := context.Background()
 	var last *nodehealthv1alpha1.CheckRun
+	lastAttempt := ""
 	for attempt := 1; attempt <= runAttempts; attempt++ {
 		name := fmt.Sprintf("%s-manual-%d", test, attempt)
+		lastAttempt = name
 		createCheckRun(t, &nodehealthv1alpha1.CheckRun{
 			ObjectMeta: metav1.ObjectMeta{Name: name},
 			Spec:       nodehealthv1alpha1.CheckRunSpec{Test: test, Node: node},
@@ -421,22 +440,27 @@ func runManualUntilResult(
 				if run.Status.Result != nil && run.Status.Result.Status == string(status) {
 					return run
 				}
+				if !retryableOutcome(run.Status.Phase, run.Status.Reason) {
+					t.Fatalf("CheckRun %s ended %s/%s (message %q, log tail %q), want a result with status %s: "+
+						"a refusal of the engine is not retried",
+						name, run.Status.Phase, run.Status.Reason, run.Status.Message, run.Status.Log, status)
+				}
 				last = run
+				t.Logf("CheckRun %s ended %s/%s (message %q) without the result %s; trying the next attempt",
+					name, run.Status.Phase, run.Status.Reason, run.Status.Message, status)
+				if run.Status.Log != "" {
+					t.Logf("CheckRun %s carried the log tail %q", name, run.Status.Log)
+				}
 				break
 			}
 			time.Sleep(pollInterval)
 		}
-		if last == nil {
-			t.Logf("CheckRun %s did not finish in time; trying the next attempt", name)
-		} else {
-			t.Logf("CheckRun %s ended %s/%s (message %q) without the result %s; trying the next attempt",
-				name, last.Status.Phase, last.Status.Reason, last.Status.Message, status)
-			if last.Status.Log != "" {
-				t.Logf("CheckRun %s carried the log tail %q", name, last.Status.Log)
-			}
-		}
 		stale := &nodehealthv1alpha1.CheckRun{ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: name}}
 		_ = client.IgnoreNotFound(k8sClient.Delete(ctx, stale))
+	}
+	if last == nil {
+		t.Fatalf("%d manual runs of %s on %s did not finish in time; the last attempt was %s",
+			runAttempts, test, node, lastAttempt)
 	}
 	t.Fatalf("%d manual runs of %s on %s ended without the result %s; the last ended %s/%s (message %q, log tail %q)",
 		runAttempts, test, node, status,
