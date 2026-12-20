@@ -154,12 +154,14 @@ NodeTest.reconcile
 | Source | What is enqueued | Predicate / mapping |
 |---|---|---|
 | `NodeTest` | the object itself | - |
-| `CheckRun` | `{namespace, spec.test}` | any run, manual runs included |
+| `CheckRun` | `{namespace, spec.test}` | `checkRunPhaseChanged`: an update passes when `status.phase` moved; create and delete events pass (`UpdateFunc` is the only function set) |
 | `Plugin` | the tests with `spec.plugin == name` in the namespace of the plugin | `ResourceVersionChangedPredicate` |
 | `Node` | all `NodeTest` objects | `nodeUpdatesOnly` |
 | timer | the object itself | `RequeueAfter` until the next slot |
 
 `nodeUpdatesOnly` drops the `Node` update events whose `nodeFingerprint` has not changed: `spec.unschedulable`, the taints (`key=value:effect`), the sorted labels and the `condition Type:Status`, without the timestamps. The kubelet updates the conditions every few seconds; without the predicate every such heartbeat update would reconcile all the tests. A fingerprint change (for example, the engine itself added a taint) enqueues **all** `NodeTest` objects and the `NodeHealth` of that node; this is the price of the current design.
+
+`checkRunPhaseChanged` drops the `CheckRun` update events whose `status.phase` has not moved. Everything the NodeTest status takes from a run moves with its phase or with the run itself: `nodeStates` (and the transition Events built from it) reads only finished runs, whose phase, verdict, summary and metrics are written in the same status update that gave them their final phase, and the engine never touches a final run again; `status.active` counts the active phases; and the GC deletes runs, which passes as a delete event. A status write that leaves the phase alone happens inside the engine (the `attempts` counter of a running run grows when its Pod is recreated) and changes none of these. Without the predicate every dispatch-related write of a deep queue would reconcile all the tests.
 
 **Reconcile step by step.**
 
@@ -203,10 +205,10 @@ It combines two roles: the **dispatcher** of the queue (`dispatch`) and the **ex
 `reconcile`:
 
 1. `Get`; an object with a `deletionTimestamp` or in a final phase is ignored.
-2. If the phase is not `Running` → `dispatch()`. If this run is not among the dispatched ones: `RequeueAfter: 2s` (still in the queue, or a write conflict).
+2. If the phase is not `Running` → `dispatch()`. If the pass was throttled by the cooldown: `RequeueAfter: rest of the cooldown + a fixed offset of the run`. If this run is not among the dispatched ones: `RequeueAfter: 2s` (still in the queue, or a write conflict).
 3. `execute()`; `RequeueAfter: 2s`.
 
-While a run is active, it is re-examined every 2 seconds (`watchInterval`), so timeouts and stuck Pods are noticed without any events. After a run has finished, `collect` calls `dispatch` once more to hand over the freed slot at once. The dispatcher algorithm is in section 4.
+While a run is active, it is re-examined every 2 seconds (`watchInterval`), so timeouts and stuck Pods are noticed without any events. After a run has finished, `collect` calls `dispatch` once more to hand over the freed slot at once (the cooldown wait is ignored there: the requeues of the waiting runs bring the next pass). The dispatcher algorithm is in section 4.
 
 **Dispatcher.** `dispatch` ends a `Pending` run without creating a Pod when it can never run. In the candidate loop, without waiting for capacity: `Error` / `TestNotFound` (its `NodeTest` is gone) and, while the manager runs with `--manual-runs-targets-only`, `Error` / `NodeNotTargeted` (a run created by hand, `spec.trigger: Manual`, names a node its `NodeTest` does not target) and `Error` / `NotEngineMade` (a run that claims `spec.trigger: Schedule` or `Trigger` without the shape the engine gives its own runs - no name computed from the slot of its `spec.scheduledTime`, or no trigger name for the nonce it would have to carry). When the turn of the run comes in the queue: `Error` / `PluginNotFound` and `Error` / `InvalidParams`. Each is a final phase and gets its Warning Event like any other.
 
@@ -322,6 +324,12 @@ Reserve(run):  R += 1;  R_node += 1;  R_test += 1
 ```text
 dispatch():
   lock(dispatchMu)                                   # one pass per process
+  start = clock()
+  if cooldown - (start - lastPass) > 0:              # a pass ran less than 500 ms ago
+    return no runs, rest of the cooldown             # no list is taken at all
+  lastPass = start                                   # the time the pass started:
+                                                     # a slow pass is followed at once, a fast
+                                                     # one not earlier than the cooldown later
   pending = List(CheckRun, status.phase == Pending)
   running = List(CheckRun, status.phase == Running)
   SetActive(len(pending), len(running))              # snapshot for the metric
@@ -352,7 +360,8 @@ dispatch():
                  write conflict         -> continue
     budget.Reserve(c.run, c.MaxConcurrent)
     admittedInFlight += key(run);  admitted[key(run)] = run
-  return admitted
+  ObserveDispatchPass(clock() - start)               # the pass counters, once per pass that ran
+  return admitted, 0                                 # a throttled call returns (no runs, rest)
 
   targets-only check, only while the manager runs with --manual-runs-targets-only:
     r.spec.trigger == Manual and node(r.spec.node) is not a target of test(r)
@@ -373,8 +382,9 @@ Properties:
 - **The limits are not exceeded by parallel reconciles.** `dispatchMu` serializes the passes, and `admittedInFlight` charges the runs dispatched by this process to the budget before the cache sees them `Running`, and prevents dispatching them again.
 - **A run that can never run takes no capacity.** `TestNotFound`, `NodeNotTargeted` and `NotEngineMade` are decided in the candidate loop: such a run never becomes a candidate. The refusal is a status write like any other in a pass: when it conflicts the run stays `Pending` and is refused on its next tick, and it never holds up the other candidates.
 - **The targets-only flag is not a security boundary.** Under the flag every run the engine did not shape is refused (`NotEngineMade`), but the shape is no secret: the run name is a deterministic function of public fields and, for a trigger run, of the nonce whoever creates the run picks itself, so a hand-made run can carry the shape of an engine-made one. A run that is already `Running` is not touched either.
-- **When it runs.** On every reconcile of a `CheckRun` that is not `Running` yet (phase `""` or `Pending`: a create/update event and the 2 s tick; the reconcile of a `Running` run does not call the dispatcher), and also right after `collect`. Every `Pending` run provokes a full pass every 2 seconds; with a very deep queue this is quadratic work over the lists (`List` + sorting on every reconcile); this is the known price of the current design.
-- **The metric is a snapshot.** `node_health_engine_check_runs_active` is published at the start of a pass and in `finish`; a pass that dispatches all `Pending` runs leaves "Pending: N" until the next pass.
+- **When it runs.** On every reconcile of a `CheckRun` that is not `Running` yet (phase `""` or `Pending`: a create/update event and the 2 s tick; the reconcile of a `Running` run does not call the dispatcher), and also right after `collect`. A cooldown of 500 ms under `dispatchMu` keeps this at two passes a second per manager process, whatever the number of waiting runs: a call inside the cooldown takes no list at all and returns the remaining wait, and the calling reconcile comes back after that wait plus a fixed offset of the run (FNV-1a over namespace and name, modulo the watch interval), so the throttled runs do not arrive as one burst. A pass that ran and admitted nothing still sends the run back with the 2 s tick, and `collect` ignores the wait.
+- **The cooldown costs a little latency, not correctness.** A slot that frees is refilled by the requeues of the waiting runs within one cooldown plus one offset, so between 0.5 s and 2.5 s, and the refusals of a pass (`TestNotFound`, `NodeNotTargeted`, `NotEngineMade`, `PluginNotFound`, `InvalidParams`) are only delayed by it, never skipped.
+- **The metric is a snapshot.** `node_health_engine_check_runs_active` is published at the start of a pass and in `finish`; a pass that dispatches all `Pending` runs leaves "Pending: N" until the next pass. The passes themselves are counted in `node_health_engine_dispatch_passes_total` and timed in `node_health_engine_dispatch_duration_seconds` (section 8).
 
 ## 5. Scheduler
 
@@ -566,6 +576,8 @@ The flags, their defaults and their meaning are described in the [README](../REA
 | `node_health_engine_plugin_metric` | `engine.SetTestStates` | same place, from `status.nodes[].metrics` |
 | `node_health_engine_node_health` | `engine.SetNodeHealth` | end of the `NodeHealth` reconcile |
 | `node_health_engine_dispatch_capacity` | `engine.SetDispatchCapacity` | start of the `checkrun` controller |
+| `node_health_engine_dispatch_passes_total` | `engine.ObserveDispatchPass` | end of every dispatcher pass that ran (a throttled call counts none) |
+| `node_health_engine_dispatch_duration_seconds` | `engine.ObserveDispatchPass` | same place: how long the pass took, from the cooldown check to the last admission |
 
 `DeleteTest` and `DeleteNodeHealth` drop the series of deleted tests and nodes. The full table of metrics with labels and PromQL examples is in the [README](../README.md#observability-and-prometheus-metrics); ready-made alerts are in `config/prometheus/alerts.yaml`.
 

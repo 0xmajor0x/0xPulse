@@ -515,7 +515,8 @@ func (r *NodeTestReconciler) SetupWithManager(mgr ctrl.Manager, concurrency int)
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.NodeTest{}).
 		Named("nodetest").
-		Watches(&v1alpha1.CheckRun{}, handler.EnqueueRequestsFromMapFunc(runToTest)).
+		Watches(&v1alpha1.CheckRun{}, handler.EnqueueRequestsFromMapFunc(runToTest),
+			builder.WithPredicates(checkRunPhaseChanged())).
 		Watches(&v1alpha1.Plugin{}, handler.EnqueueRequestsFromMapFunc(r.testsUsingPlugin),
 			builder.WithPredicates(predicate.ResourceVersionChangedPredicate{})).
 		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(r.allTests),

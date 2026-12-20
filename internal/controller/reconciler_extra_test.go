@@ -405,6 +405,19 @@ type failingReader struct{ err error }
 
 func (r failingReader) Read([]byte) (int, error) { return 0, r.err }
 
+// steppedClock returns a clock that starts at start and advances by step on
+// every call. Tests drive dispatch passes in rapid succession, which the
+// cooldown of the dispatcher would otherwise spread out; a reconciler with
+// this clock runs every pass a test asks for, one after the other.
+func steppedClock(start time.Time, step time.Duration) func() time.Time {
+	current := start
+	return func() time.Time {
+		t := current
+		current = current.Add(step)
+		return t
+	}
+}
+
 // newRunReconciler is a CheckRunReconciler whose plugin Pods print output.
 func newRunReconciler(c client.Client, output string, mutate func(*CheckRunReconciler)) *CheckRunReconciler {
 	r := &CheckRunReconciler{
@@ -413,6 +426,10 @@ func newRunReconciler(c client.Client, output string, mutate func(*CheckRunRecon
 		Recorder:          record.NewFakeRecorder(256),
 		MaxConcurrentRuns: 4,
 		PodStartTimeout:   time.Minute,
+		// The stepped clock keeps every pass of the test outside the cooldown
+		// of the previous one. A test of the cooldown itself replaces it
+		// through mutate.
+		now: steppedClock(time.Now(), dispatchCooldown),
 	}
 	r.LogReader = logsThat(output, nil)
 	if mutate != nil {
@@ -4335,5 +4352,143 @@ func TestSetupWithManagerWiresEveryController(t *testing.T) {
 		if err := controller.setup(); err != nil {
 			t.Errorf("setting up the %s controller: %v", controller.name, err)
 		}
+	}
+}
+
+// The dispatcher runs at most one pass per cooldown. The first reconcile of a
+// waiting run runs a pass and admits the run, the next reconcile inside the
+// cooldown is throttled to the rest of it plus the offset of the run, the
+// first reconcile after the cooldown runs the next pass and admits the run,
+// and a pass that ran without admitting anything sends the run back with the
+// 2 s tick.
+func TestDispatchThrottlesThePassesToTheCooldown(t *testing.T) {
+	ctx := context.Background()
+	current := time.Now()
+	run1 := &v1alpha1.CheckRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "r1", Namespace: "ns"},
+		Spec:       v1alpha1.CheckRunSpec{Test: "t", Node: "w1"},
+	}
+	c := newClient(t, node("w1", nil), node("w2", nil), echoPlugin("ns"), newTest("ns", "t", nil), run1)
+	r := &CheckRunReconciler{
+		Client:               c,
+		Scheme:               testScheme(),
+		Recorder:             record.NewFakeRecorder(64),
+		MaxConcurrentRuns:    2,
+		MaxConcurrentPerNode: 1,
+		PodStartTimeout:      time.Minute,
+		now:                  func() time.Time { return current },
+	}
+	// A run that was never written to has no phase at all, and the queue
+	// counts that as Pending.
+	queued := func(p v1alpha1.CheckRunPhase) bool { return p == "" || p == v1alpha1.CheckRunPending }
+
+	res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(run1)})
+	if err != nil {
+		t.Fatalf("Reconcile(r1) error = %v", err)
+	}
+	if res.RequeueAfter != watchInterval {
+		t.Errorf("Reconcile(r1) RequeueAfter = %s, want the %s tick", res.RequeueAfter, watchInterval)
+	}
+	var got v1alpha1.CheckRun
+	if err := c.Get(ctx, client.ObjectKeyFromObject(run1), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != v1alpha1.CheckRunRunning {
+		t.Fatalf("r1 is %s, want Running", got.Status.Phase)
+	}
+
+	// A second waiting run asks for a pass within the cooldown: throttled, it
+	// is sent back for the rest of the cooldown plus its own offset, and no
+	// pass runs for it.
+	current = current.Add(100 * time.Millisecond)
+	run2 := &v1alpha1.CheckRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "r2", Namespace: "ns"},
+		Spec:       v1alpha1.CheckRunSpec{Test: "t", Node: "w2"},
+	}
+	if err := c.Create(ctx, run2); err != nil {
+		t.Fatal(err)
+	}
+	res, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(run2)})
+	if err != nil {
+		t.Fatalf("Reconcile(r2) error = %v", err)
+	}
+	if want := dispatchCooldown - 100*time.Millisecond + dispatchJitter("ns", "r2"); res.RequeueAfter != want {
+		t.Errorf("throttled Reconcile(r2) RequeueAfter = %s, want %s", res.RequeueAfter, want)
+	}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(run2), &got); err != nil {
+		t.Fatal(err)
+	}
+	if !queued(got.Status.Phase) {
+		t.Errorf("r2 is %s, want still Pending", got.Status.Phase)
+	}
+
+	// After the cooldown the next reconcile runs the next pass, which admits
+	// the run.
+	current = current.Add(dispatchCooldown)
+	res, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(run2)})
+	if err != nil {
+		t.Fatalf("Reconcile(r2) after the cooldown error = %v", err)
+	}
+	if res.RequeueAfter != watchInterval {
+		t.Errorf("Reconcile(r2) after the cooldown RequeueAfter = %s, want the %s tick", res.RequeueAfter, watchInterval)
+	}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(run2), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != v1alpha1.CheckRunRunning {
+		t.Errorf("r2 is %s, want Running after the cooldown", got.Status.Phase)
+	}
+
+	// A third run asks for a pass after the cooldown: the pass runs, the run
+	// does not fit into the budget, and it comes back with the 2 s tick.
+	run3 := &v1alpha1.CheckRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "r3", Namespace: "ns"},
+		Spec:       v1alpha1.CheckRunSpec{Test: "t", Node: "w1"},
+	}
+	if err := c.Create(ctx, run3); err != nil {
+		t.Fatal(err)
+	}
+	current = current.Add(dispatchCooldown)
+	res, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(run3)})
+	if err != nil {
+		t.Fatalf("Reconcile(r3) error = %v", err)
+	}
+	if res.RequeueAfter != watchInterval {
+		t.Errorf("Reconcile(r3) RequeueAfter = %s, want the %s tick", res.RequeueAfter, watchInterval)
+	}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(run3), &got); err != nil {
+		t.Fatal(err)
+	}
+	if !queued(got.Status.Phase) {
+		t.Errorf("r3 is %s, want still Pending", got.Status.Phase)
+	}
+}
+
+// The offset of a waiting run is fixed: the same run is sent back for the
+// same moment on every retry, an empty name is valid, twenty names produce
+// offsets that differ, and no offset reaches the watch interval.
+func TestDispatchJitter(t *testing.T) {
+	if got, want := dispatchJitter("ns", "same"), dispatchJitter("ns", "same"); got != want {
+		t.Fatalf("dispatchJitter is not deterministic: %s then %s", got, want)
+	}
+	for _, name := range []string{"", "r1"} {
+		if got := dispatchJitter("ns", name); got < 0 || got >= watchInterval {
+			t.Errorf("dispatchJitter(%q) = %s, want one in [0, %s)", name, got, watchInterval)
+		}
+	}
+	if got := dispatchJitter("", ""); got < 0 || got >= watchInterval {
+		t.Errorf("dispatchJitter of an empty namespace and name = %s, want one in [0, %s)", got, watchInterval)
+	}
+
+	offsets := map[time.Duration]bool{}
+	for i := range 20 {
+		offset := dispatchJitter("ns", fmt.Sprintf("run-%d", i))
+		if offset < 0 || offset >= watchInterval {
+			t.Fatalf("dispatchJitter(run-%d) = %s, want one in [0, %s)", i, offset, watchInterval)
+		}
+		offsets[offset] = true
+	}
+	if len(offsets) < 2 {
+		t.Errorf("twenty names produced %d distinct offsets, want at least 2", len(offsets))
 	}
 }

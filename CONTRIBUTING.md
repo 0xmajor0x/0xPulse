@@ -22,6 +22,7 @@ Every change starts from an issue, even a small one.
 3. Every CI check must be green on the pull request:
    - `Lint / golangci-lint` - `make lint-config`, `make lint`;
    - `Lint / Helm chart` - `helm lint charts/node-health-engine`;
+   - `Lint / Shellcheck` - `shellcheck hack/*.sh`;
    - `Tests / Unit tests` - `go test -race -count=1 ./...`, then `govulncheck`;
    - one `E2E Tests / Run on kind (<minor>)` job per Kubernetes minor of `hack/k8s-versions.txt` - each leg runs `make e2e` on its own kind cluster.
 4. Never commit to `main` directly; a maintainer merges the pull request after review, and requested changes go back to the same branch.
