@@ -699,7 +699,7 @@ func TestNodeTestConcurrencyPolicy(t *testing.T) {
 		{"Replace discards the pending run on the node", v1alpha1.ConcurrencyReplace, v1alpha1.CheckRunPending, false, true},
 		{"Replace discards the running run on the node", v1alpha1.ConcurrencyReplace, v1alpha1.CheckRunRunning, false, true},
 		{"Allow runs next to the active run", v1alpha1.ConcurrencyAllow, v1alpha1.CheckRunRunning, true, true},
-		{"an unset policy allows", "", v1alpha1.CheckRunRunning, true, true},
+		{"an unset policy forbids like the default of the CRD", "", v1alpha1.CheckRunRunning, true, false},
 		{"a succeeded run does not keep the node busy", v1alpha1.ConcurrencyForbid, v1alpha1.CheckRunSucceeded, true, true},
 		{"a failed run does not keep the node busy", v1alpha1.ConcurrencyForbid, v1alpha1.CheckRunFailed, true, true},
 		{"an errored run does not keep the node busy", v1alpha1.ConcurrencyForbid, v1alpha1.CheckRunError, true, true},
