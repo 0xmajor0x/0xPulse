@@ -2660,15 +2660,16 @@ func TestCheckRunRefusesManualRunsOutsideTheTargetsOfTheirNodeTest(t *testing.T)
 			nodeName:    "w1",
 			wantRefused: true,
 			wantReason:  engine.ReasonNotEngineMade,
-			wantMessage: fmt.Sprintf(`CheckRun claims trigger %q, but the engine names a scheduled run from its slot`, v1alpha1.TriggerSchedule),
+			wantMessage: fmt.Sprintf(`NodeTest %q on node %q: CheckRun claims trigger %q without a scheduledTime, and the engine names a scheduled run from the slot it belongs to`,
+				"t", "w1", v1alpha1.TriggerSchedule),
 		},
 		{
 			name: "a run that claims the schedule with a name of its own", targetsOnly: true,
 			nodeName:    "w1",
 			wantRefused: true,
 			wantReason:  engine.ReasonNotEngineMade,
-			wantMessage: fmt.Sprintf(`CheckRun claims trigger %q, but the engine would have named it %q`,
-				v1alpha1.TriggerSchedule, engine.RunName("t", "w1", slot)),
+			wantMessage: fmt.Sprintf(`NodeTest %q on node %q: CheckRun claims trigger %q, but the engine would have named it %q`,
+				"t", "w1", v1alpha1.TriggerSchedule, engine.RunName("t", "w1", slot)),
 			run: func() *v1alpha1.CheckRun {
 				probe := manualRun("probe", "w1", v1alpha1.TriggerSchedule)
 				probe.Spec.ScheduledTime = &metav1.Time{Time: slot}
@@ -2682,7 +2683,8 @@ func TestCheckRunRefusesManualRunsOutsideTheTargetsOfTheirNodeTest(t *testing.T)
 			nodeName:    "w1",
 			wantRefused: true,
 			wantReason:  engine.ReasonNotEngineMade,
-			wantMessage: fmt.Sprintf(`CheckRun claims trigger %q, but the engine stamps the nonce of the trigger on every run it makes`, v1alpha1.TriggerByEvent),
+			wantMessage: fmt.Sprintf(`NodeTest %q on node %q: CheckRun claims trigger %q without the nonce annotation, and the engine stamps the nonce of the trigger on every run it makes`,
+				"t", "w1", v1alpha1.TriggerByEvent),
 		},
 		{
 			// Today's behaviour, which stays the default.

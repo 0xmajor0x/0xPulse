@@ -482,22 +482,27 @@ func (r *CheckRunReconciler) refuseNotEngineMade(ctx context.Context, run *v1alp
 	if ok && name == run.Name {
 		return false
 	}
+	// Every message names the NodeTest and the node, the way the refusal of
+	// an untargeted run does: an event is read without its object.
 	switch {
 	case !ok && run.Spec.Trigger == v1alpha1.TriggerSchedule:
 		// A scheduled run without the slot it belongs to: the engine names a
 		// scheduled run from its slot and nothing else.
 		r.refuse(ctx, run, test, engine.ReasonNotEngineMade,
-			fmt.Sprintf("CheckRun claims trigger %q, but the engine names a scheduled run from its slot", run.Spec.Trigger))
+			fmt.Sprintf("NodeTest %q on node %q: CheckRun claims trigger %q without a scheduledTime, and the engine names a scheduled run from the slot it belongs to",
+				test.Name, run.Spec.Node, run.Spec.Trigger))
 		return true
 	case !ok && run.Spec.Trigger == v1alpha1.TriggerByEvent:
 		// A trigger run without the nonce: the engine stamps the nonce of
 		// the trigger on every run it makes.
 		r.refuse(ctx, run, test, engine.ReasonNotEngineMade,
-			fmt.Sprintf("CheckRun claims trigger %q, but the engine stamps the nonce of the trigger on every run it makes", run.Spec.Trigger))
+			fmt.Sprintf("NodeTest %q on node %q: CheckRun claims trigger %q without the nonce annotation, and the engine stamps the nonce of the trigger on every run it makes",
+				test.Name, run.Spec.Node, run.Spec.Trigger))
 		return true
 	}
 	r.refuse(ctx, run, test, engine.ReasonNotEngineMade,
-		fmt.Sprintf("CheckRun claims trigger %q, but the engine would have named it %q", run.Spec.Trigger, name))
+		fmt.Sprintf("NodeTest %q on node %q: CheckRun claims trigger %q, but the engine would have named it %q",
+			test.Name, run.Spec.Node, run.Spec.Trigger, name))
 	return true
 }
 
