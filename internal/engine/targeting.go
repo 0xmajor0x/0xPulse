@@ -31,7 +31,10 @@ const (
 	LegacyMasterLabel = "node-role.kubernetes.io/master"
 )
 
-// Targets reports whether a node is targeted by the NodeTest spec.
+// Targets reports whether a node is targeted by the NodeTest spec. A selector
+// key the node does not carry never matches, whatever the value; a key present
+// with an empty value matches the empty value, as the label selectors of
+// Kubernetes do.
 func Targets(node *corev1.Node, spec *v1alpha1.NodeTestSpec) bool {
 	if spec.IncludeControlPlane != nil && !*spec.IncludeControlPlane && IsControlPlane(node) {
 		return false
@@ -40,7 +43,8 @@ func Targets(node *corev1.Node, spec *v1alpha1.NodeTestSpec) bool {
 		return false
 	}
 	for key, value := range spec.NodeSelector {
-		if node.Labels[key] != value {
+		got, ok := node.Labels[key]
+		if !ok || got != value {
 			return false
 		}
 	}
