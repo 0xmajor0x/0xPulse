@@ -35,8 +35,9 @@ EOF
 ```
 
 Read and write files with the UNC prefix
-`\\wsl.localhost\Ubuntu-24.04\home\danil\projects\node-health-engine\`. There is no
-git repository: before a large rewrite of `AGENTS.md`, copy it to `/tmp/nhe-backup/`.
+`\\wsl.localhost\Ubuntu-24.04\home\danil\projects\node-health-engine\`. The repository
+is on GitHub (AGENTS.md T16): a change of `AGENTS.md` goes through a branch and a
+pull request like every other file.
 Never run `make test` (it rewrites files with `go fmt`) or `make lint` (it rebuilds
 the linter in the shared `bin/`); use the read-only commands of AGENTS.md §7.
 

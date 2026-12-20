@@ -13,6 +13,10 @@
 > facts that went stale since the 2026-12-19 audit and red-team of the same day
 > corrected: manager flags and the `PodStuck` relation, run names, `ParseResult`,
 > retention, lint exclusions, CI, e2e, the repository map.
+>
+> Revised again on 2026-12-20, after the merges of #20, #21, #22, #38, #40, #44
+> and #47: rows NHE-14, NHE-23 and NHE-32 fixed, the traps T28 to T30, the e2e
+> script that no longer creates a cluster, the scenarios the suite gained.
 
 ## 0. The rules that cost the most when broken
 
@@ -67,7 +71,8 @@ Plugin ──used by──> NodeTest (cron schedule + targets + thresholds + act
 - **NodeTest** (namespaced): binds a Plugin to nodes (`nodeSelector`, `excludeNodes`,
   `includeControlPlane`, default true) and a schedule; owns the runs it schedules.
 - **CheckRun** (namespaced): one execution on one node; `spec` is immutable (CEL);
-  the unit the queue works on. Manual runs may target any node.
+  the unit the queue works on. Manual runs may target any node, unless the manager
+  runs with `--manual-runs-targets-only` (§3.2).
 - **NodeHealth** (cluster-scoped, named after the node, owned by the Node): the
   aggregate answer to "is this node okay"; written only by the engine.
 
@@ -85,17 +90,19 @@ invalid.
 | `internal/engine/` | Pure logic: names, schedule, queue budget, Pod builder, result judging, node state, health, node plan, targeting, Prometheus collectors | `api/v1alpha1`, `pkg/sdk`, `apimachinery`, `k8s.io/api/core/v1`, `robfig/cron`, `prometheus` | `client-go/kubernetes`, `controller-runtime` client/manager/handler | No API I/O. `metrics.go` is the only stateful file (package-level collectors) |
 | `internal/controller/` | Four thin reconcilers + field indexes | everything above, `controller-runtime`, `client-go` (events, pod logs) | — | All Kubernetes I/O happens here |
 | `plugins/taints/` | Reference plugin (`package main`) | `pkg/sdk`, `client-go` | `internal/*`, `api/*` | Counts node taints; reports only, never decides |
+| `test/plugins/params/` | Reference Go plugin (`package main`), built by `make build-plugins` and run by the suite | `pkg/sdk` | `internal/*`, `api/*` | Reports every param with the Go type it was read as (the number contract, #20); `docs/writing-a-go-plugin.md` is built from it |
 | `cmd/main.go` | Wiring: flags, manager, field indexes, controllers, probes | — | — | Keep the `+kubebuilder:scaffold:*` markers |
 | `config/` | Kustomize: `crd/bases` + `rbac/role.yaml` (generated), `samples/`, `manager/`, `default/`, `prometheus/`, `network-policy/` | — | — | Generated files are never edited by hand |
 | `charts/node-health-engine/` | Helm chart | — | — | **Manual mirror**: `crds/*.yaml` and `templates/clusterrole.yaml` copy the generated files |
 | `hack/` | `kind-load.sh`, `e2e.sh`, `kind/cluster.yaml`, `boilerplate.go.txt` | — | — | Shell scripts; keep `set -euo pipefail` |
-| `test/integration/` | Integration suite, build tag `integration` | `api/v1alpha1`, `internal/engine`, `controller-runtime` client | `internal/controller` | Needs the kind cluster (§7, §11) |
+| `test/integration/` | Integration suite, build tag `integration`: one scenario per file (`scenarios_test.go`, `params_test.go`, `helm_test.go`, `manual_targets_test.go`, `handover_test.go`, `prometheusrule_test.go`) and the helpers in `helpers_test.go` | `api/v1alpha1`, `internal/engine`, `controller-runtime` client | `internal/controller` | Needs the kind cluster (§7, §11); every wait is a poll with a deadline, never a `time.Sleep` |
 | `docs/runbook.md` | Operations runbook | — | — | English only (§0.16) |
 | `docs/architecture.md` | Architecture: principles, controllers, queue, scheduler, node actions, NodeHealth aggregation, constants and timings, failures and restarts, observability | — | — | English only (§0.16) |
 | `docs/plugin-contract.md` | Plugin contract: how the engine runs a plugin, Input and Result schemas, stdout and exit codes, deadline, Pod security and RBAC, params and `DecodeParams`, Go SDK reference, shell plugins, author checklist | — | — | English only (§0.16) |
+| `docs/writing-a-go-plugin.md` | Walkthrough that takes a Go plugin from zero to its first `CheckRun`; every snippet is copied from `test/plugins/params` or `plugins/taints` and says from which file | — | — | English only (§0.16); a snippet that changes in its source changes here |
 | `README.md` | Project README: what it is, quick start (`make e2e`, Kustomize, Helm), CRD reference, scheduler, queue and manager flags, thresholds and node actions, the taints plugin, metrics, writing a plugin, dev commands | — | — | English only (§0.16) |
 | `examples/` | Five commented walkthroughs: `manual-probe`, `multi-schedule-timezones`, `priority-queue`, `shell-custom-plugin`, `taint-recovery-actions` | — | — | `taint-recovery-actions.yaml` is the worked example of T13 |
-| `.zcode/agents/` | Agent definitions of the fleet (`agent-architect`, `k8s-operator-engineer`, `integration-qa-engineer`, `flash-worker`) | — | — | Tooling configuration, not product code; every profile runs on the coding plan of the owner (`account:zai-individual-coding-plan/GLM-5.4`, the only model it offers) |
+| `.zcode/agents/` | Agent definitions of the fleet (`agent-architect`, `k8s-operator-engineer`, `integration-qa-engineer`, `flash-worker`) | — | — | Tooling configuration, not product code; every profile runs on the coding plan of the owner (`account:zai-individual-coding-plan/`): GLM-5.4 for the architect and the engineers, GLM-5.3-Flash for `flash-worker`. A profile is read when a session starts: one changed mid-session takes effect after a resume |
 
 Import direction, never upwards: `cmd` → `internal/controller` → `internal/engine` →
 `pkg/sdk`; `api/v1alpha1` is a leaf used by the three layers above it.
@@ -120,7 +127,9 @@ Reasons (`internal/engine/result.go`): `CheckFailed`, `ExpectationViolated`,
 `InvalidOutput`, `LogsUnavailable`, `OOMKilled`, `DeadlineExceeded`, `PodStuck`,
 `PodLost` (Pod vanished `maxPodAttempts` = 3 times), `PodFailed`, `PodRejected`
 (the API server refused the Pod: `Invalid`, `Forbidden`, `BadRequest`),
-`TestNotFound`, `PluginNotFound`, `InvalidParams`; a fatal waiting reason
+`TestNotFound`, `PluginNotFound`, `InvalidParams`, `NodeNotTargeted` (a manual run
+on a node its NodeTest does not target, only with `--manual-runs-targets-only`);
+a fatal waiting reason
 (`ImagePullBackOff`, `InvalidImageName`, `ErrImageNeverPull`,
 `CreateContainerConfigError`, `CreateContainerError`) is recorded verbatim.
 
@@ -152,6 +161,14 @@ runs that did not succeed.
   admitted in `admittedInFlight`, charged against the budget, until the cache lists
   the run as Running (NHE-01, fixed). The limits are still per manager process, not
   cluster wide. Do not add a second dispatcher.
+- A manual CheckRun gets its NodeTest as controller owner when `dispatch` first
+  sees it (`adopt`, NHE-22). With `--manual-runs-targets-only` (default off,
+  `cmd/main.go`; chart value `queue.manualRunsTargetsOnly`) `dispatch` refuses a
+  manual run whose node is not a target of its NodeTest as `Error`/`NodeNotTargeted`
+  **before** the owner patch (#21): a stale copy of the run, listed as Pending once
+  more by the cache that lags (T8), can then only write with an old
+  `resourceVersion`, which is a conflict and a requeue, never a second refusal and a
+  second event. Scheduled runs and trigger runs are not checked.
 
 ### 3.3 Node state is derived, never accumulated
 
@@ -255,6 +272,13 @@ value differs from `status.lastTrigger`; the value is a nonce and must be new.
 10. Public API types use `metav1.Time`, `metav1.Duration`, `metav1.Condition`
     (`listType=map`), and defaults live in two places that must agree: the Go constants
     in `nodetest_types.go` and the `+kubebuilder:default` markers.
+11. A stopping manager releases its lease at once. `GracefulShutdownTimeout` is 0
+    (`gracefulShutdownTimeout` in `cmd/main.go`): controller-runtime cancels the
+    leader election once the runnables stopped or the timeout expired, and client-go
+    bounds the release by the renew deadline (10 s by default), which the
+    `terminationGracePeriodSeconds` of the Pod covers. A reconcile that is cut short
+    ends no differently from one cut short by a crash. The scenario
+    `TestHandoverOnRollingRestartIsBounded` measures the gap without a leader (#22).
 
 ## 5. Hard-won traps: symptom → cause → fix
 
@@ -413,6 +437,11 @@ images and the chart carry the old name until the rename lands). Default branch
 `main`. Work on a branch, open an issue for every defect first, reference it from the
 pull request (`Fixes #N`), and let CI (lint, unit tests, e2e on kind) go green before
 merging. Never commit to `main` directly. Everything is in English (§0.16).
+Stacked pull requests: retarget the one above to `main` before the branch below is
+deleted, because deleting its base closes it and a closed pull request cannot be
+retargeted (recovery: push `main` to the old base name, reopen, retarget, delete the
+temporary branch). Right after a reopen or a retarget `mergeable` is `UNKNOWN` and
+GitHub may start the checks on the head commit alone: rebase first.
 
 **T17 — Generated files have a second copy under `charts/`.**
 `make manifests` updates `config/crd/bases` and `config/rbac/role.yaml` only. After
@@ -501,6 +530,42 @@ through `make kind-load`. Rule: a flag that skips work must not skip a step anot
 path depends on, and every "reuses the existing cluster" shortcut is a fresh
 cluster on CI.
 
+**T28 — A plain rebase replays the whole old stack.**
+Symptom: `git rebase origin/main` on a branch that was cut from another branch of the
+fleet brings back commits that are already on `main`, with conflicts in every file
+both touched.
+Cause: when a base branch was itself rebased before it was merged, its commits are
+not ancestors of `main`; `git merge-base` falls back to the fork point of the whole
+stack, and the rebase replays everything after it.
+Fix: `git log --oneline origin/main..<branch>` to see what is yours, then
+`git rebase --onto origin/main <last commit that is not yours>`. Two branches of the
+fleet that touch the same file (`cmd/main.go` twice in one night) still conflict on
+their own commits: keep both sides, run `gofmt`, `go vet`, the unit tests and the
+lint before the `--force-with-lease=<branch>:<old head>` push.
+
+**T29 — One kind cluster at a time, or the machine dies.**
+Symptom: the ZCode runtime exited ("the system ran out of memory") and every
+background worker died with it; `kind get clusters` listed three clusters and the
+lock stayed behind with a dead `owner`.
+Cause: a worker created a second throwaway cluster next to `nhe` (three nodes each)
+and then a third; the VM has 7 GB.
+Fix: a worker holds at most one throwaway cluster, under the lock; its script checks
+`kind get clusters` (only `nhe`) and `free -m` (3000 MB available) before
+`kind create cluster`, and its `EXIT` trap deletes the cluster, the private
+kubeconfig and the lock. Local proof of a multi-version matrix is one leg; CI
+proves the rest. After a crash: delete the stale clusters, check `pgrep` before
+removing a lock, restore `nodehealth-engine/manager:dev` on `nhe`, then read what
+each dead worktree holds before relaunching anything.
+
+**T30 — `apiserver_request_total` has no `userAgent` label.**
+Symptom: a filter of `apiserver_request_total` by user agent finds nothing on
+Kubernetes 1.37.
+Cause: the counter carries `code, component, dry_run, group, resource, scope,
+subresource, verb, version` only; the label was dropped upstream.
+Fix: the requests of the manager are counted by the manager itself:
+`rest_client_requests_total{code, host, method}` on its metrics endpoint, read
+through the service proxy of the API server.
+
 ## 6. Lint: what actually fails `make lint`
 
 `.golangci.yml` (golangci-lint v2.16, custom build with `logcheck`) enables
@@ -565,10 +630,20 @@ EOF
   `file bin/manager bin/plugin-taints | grep -c 'statically linked'` (must be 2).
 - **Cluster:** `make e2e` (kind up → images → deploy → integration suite). It builds
   the images once and deploys on every run (T27); the script renders the chart and
-  validates it with a server-side dry run (T21); after `make kind-load` run
-  `SKIP_BUILD=true ./hack/e2e.sh` instead. With `KIND_CLUSTER=<name>`: the script
-  trusts the current kubeconfig context (#33), so point `KUBECONFIG` at a private file
-  first, because `kind create cluster` rewrites the shared `~/.kube/config`.
+  validates it with a server-side dry run (T21), and installs the chart with Helm
+  when `helm` is on the host (`HELM_CHART_DIR`, scenario `TestHelmChartRunsACheck`);
+  after `make kind-load` run `SKIP_BUILD=true ./hack/e2e.sh KIND_CLUSTER=nhe` instead.
+- **`hack/e2e.sh` creates no cluster** (#44): without `KIND_CLUSTER` it stops with the
+  command that creates one; with the name it exports the kubeconfig of that cluster
+  into a private file (`kind export kubeconfig --kubeconfig`, mode 600, removed on
+  exit) and points `KUBECONFIG` at it, so the kubeconfig of the user is neither read
+  nor changed. `make deploy` and `make build-installer` render on a temporary copy of
+  `config/`: `IMG=<other tag>` no longer rewrites `config/manager/kustomization.yaml`.
+- **One scenario at a time:** `go test -tags=integration -count=1 -run '<Name>'`
+  with the variables `TestMain` reads (read them in `test/integration/helpers_test.go`);
+  `TestMain` talks to the cluster, so never compile the suite with `go test` without
+  the lock: `go vet -tags=integration ./test/...` or `go test -c` compile it without
+  running it.
 - **The lint run covers the integration suite:** `test/integration` carries the build
   tag `integration`, and `.golangci.yml` sets `run.build-tags` so `make lint` sees it.
 - **Nothing here replaces the race run.** CI's unit job runs `go test -race -count=1 ./...`;
@@ -730,7 +805,7 @@ be decided and say so. Other agents were editing `checkrun_controller.go`,
 | NHE-11 | MEDIUM | `readLogs`, `SetupWithManager` | FIXED the log request runs under `context.WithTimeout(ctx, 15*time.Second)`, so a hung kubelet blocks a reconcile worker for at most 15 s | (`internal/controller/checkrun_controller.go:594-596` `readLogs`) |
 | NHE-12 | MEDIUM | `ParseResult` | FIXED more than 128 metrics or a name over 128 characters is rejected, and the rest of the text is cut instead of rejected: `summary` to 512 bytes (`MaxSummaryBytes`), `details` to the first 32 (`MaxResultDetails`) with every text field cut at 256 bytes (`MaxDetailBytes`); the NodeTest transition events are cut like the others (NHE-19) | (`internal/engine/result.go` constants, `ParseResult`, `Truncate`; `TestParseResultKeepsTextWithinBounds`) |
 | NHE-13 | MEDIUM | `plugins/taints` | FIXED by documentation, no `ignoreOwned` param: README section "Thresholds and node actions", `docs/plugin-contract.md` §7 and §12, the worked example `examples/taint-recovery-actions.yaml`, and the plugin's own README ("The engine's own taints count too") | (`plugins/taints/README.md`) |
-| NHE-14 | MEDIUM | `CheckRunSpec.Node` | PARTLY FIXED, by design: `spec.node` "does not have to be a target of the NodeTest" and `dispatch` never consults `engine.Targets`, so a manual CheckRun runs the Plugin on an excluded or control-plane node. Stated as a risk in the README ("Manual runs") and as a comment in `config/rbac/checkrun_editor_role.yaml`; there is no enforcement | Optional enforcement behind a flag (`api/v1alpha1/checkrun_types.go`; `internal/controller/checkrun_controller.go` `dispatch`) |
+| NHE-14 | MEDIUM | `CheckRunSpec.Node` | FIXED behind a flag (#21, merged as `892d514`): `--manual-runs-targets-only` (default off) makes `dispatch` end a manual CheckRun whose node is not a target of its NodeTest as `Error`/`NodeNotTargeted`, before the owner patch, never admitted, never charged, never given a Pod. Off by default: an installation keeps the right to probe any node; the flag is not a security boundary (a hand-made run with `trigger: Schedule` or `Trigger` bypasses it, #31). Chart value `queue.manualRunsTargetsOnly`; integration scenario `TestManualRunTargetsOnly`, which fails against a manager without the wiring, against one that checks scheduled runs too, and against one that refuses every manual run | (`internal/controller/checkrun_controller.go` `refuseUntargeted`; `internal/engine/result.go`; `test/integration/manual_targets_test.go`) |
 | NHE-15 | MEDIUM | `NodeHealth.reconcile`, `engine.Summarize` | FIXED NodeHealth counts a node as `passing` only when it is not failing, so the health is no longer `Degraded` with "1 passing, 1 failing of 1 tests". `engine.Summarize` still counts a recovering node in both `summary.pass` and `summary.failing`; the field doc now says so | (`internal/controller/nodehealth_controller.go:103-108`; `internal/engine/nodestate.go:104-123`; `api/v1alpha1/nodetest_types.go:162-164`) |
 | NHE-16 | MEDIUM | `engine.RunName` | FIXED run names are `<test>.<node>.<slot unix>`: sanitized parts joined with a dot, which sanitizing never produces, plus a hash suffix when sanitizing lost information or the name is too long | (`internal/engine/names.go:46-78`) |
 | NHE-17 | LOW | `cmd/main.go` | FIXED `--pod-start-timeout` defaults to 30 s, shorter than `timeout + podGrace` (75 s at the default `timeoutSeconds` of 60), so `PodStuck` is reachable. Nothing validates the relation: a NodeTest with `timeoutSeconds` of 15 or less still cannot show it (§3.1) | (`cmd/main.go:100-101`; `internal/controller/checkrun_controller.go:413-426`; `api/v1alpha1/nodetest_types.go:27`; chart default `charts/node-health-engine/values.yaml:49-52`) |
@@ -739,20 +814,25 @@ be decided and say so. Other agents were editing `checkrun_controller.go`,
 | NHE-20 | LOW | `ParseResult`, `Judge` | FIXED a `{...}` line that does not decode is reported as `malformed result JSON: <err>` when no result line exists; a Pod that failed without reason or message gets "the plugin Pod failed before the container started" | (`internal/engine/result.go:90-131`, `:262-273`) |
 | NHE-21 | LOW | `engine.BuildPod` | FIXED the Plugin's `spec.pod.env` comes first and the `NHE_*` variables are appended after it, so the engine's variables win | (`internal/engine/pod.go:150-154`) |
 | NHE-22 | LOW | `CheckRunReconciler.adopt` | FIXED `dispatch` makes the NodeTest the controller owner of every run that has none, before the capacity check and whatever else can fail, and the executor repeats the patch on every pass while the run is active (a single refused patch on a busy API server used to leave the run ownerless for good; seen once in the e2e suite on 2026-12-20, the error line of that run is lost). Left: a run whose NodeTest is gone fails `TestNotFound` before it can be adopted and stays | (`internal/controller/checkrun_controller.go` `adopt`; `TestCheckRunAdoptsRunsWithoutController`, `TestCheckRunRetriesAdoptionWhileActive`; the integration scenario `TestManualRunTriggerIdempotencyHistoryGCAndPluginHotSwap` asserts the owner and that deleting the NodeTest deletes the manual run) |
-| NHE-23 | LOW | `pkg/sdk` | PARTLY FIXED `SetLogger` writes under `loggerMu`; `--params-file` is read through `io.LimitReader` and rejected above 4 MiB; `ReadInput` refuses an `apiVersion` other than `sdk.APIVersion`. Open: `Input.Params` is still `map[string]any`, so integers above 2^53 lose precision (documented as a limitation in `docs/plugin-contract.md` §8) | Decode numbers as `json.Number` (`pkg/sdk/sdk.go`) |
+| NHE-23 | LOW | `pkg/sdk` | FIXED (#20, merged as `d4f4a79`): a number in `params` is decoded as `json.Number` and moves into an `int64` or `uint64` with every digit (`engine.parseParams` validates the JSON first, `sdk.decodeJSON` uses `UseNumber`); `SetLogger` writes under `loggerMu`; `--params-file` is read through `io.LimitReader` and rejected above 4 MiB; `ReadInput` refuses another `apiVersion`. The limit that stays is the API server's: it keeps an integer exact up to 2^63-1 and stores anything bigger as the nearest `float64` (`test/integration/params_test.go`, both cases) | (`pkg/sdk/sdk.go`; `internal/engine/pod.go`; `test/plugins/params`) |
 | NHE-24 | LOW | RBAC markers | FIXED every marker grants only what is called: the NodeTest reconciler `get;list;watch;create;delete` on `checkruns`, the CheckRun reconciler `patch` (`adopt`); the chart's `clusterrole.yaml` mirrors `role.yaml` rule for rule | (`config/rbac/role.yaml`; `charts/node-health-engine/templates/clusterrole.yaml`; the check is in §7) |
 | NHE-25 | LOW | `go.mod`, `Makefile`, `.golangci.yml` | FIXED ginkgo and gomega are gone from `go.mod`; the exclusion paths are anchored; `make e2e` builds the images once (the target exports `SKIP_BUILD=true` for the script); the tools are rebuilt when the Makefile changes, not whenever `bin/` changes (order-only prerequisite) | (`Makefile`) |
 | NHE-26 | LOW | `test/integration` | FIXED the sleeps are gone: `waitForQueuedBehind` waits for the queue state its scenario needs, `waitForReconcileAfter` waits for `status.observedGeneration`. The suite passed four times in a row on 2026-12-20 | (`test/integration/helpers_test.go`; what is still weak is NHE-31) |
 | NHE-27 | LOW | `dispatch`, `runToTest` | OPEN every Pending run still calls `dispatch` on each 2 s tick, and every CheckRun event still maps to its NodeTest through `Watches(&v1alpha1.CheckRun{}, ...)` with no predicate; `dispatchMu` serializes those calls but does not rate-limit them | Rate-limit dispatch; predicate on phase changes (`internal/controller/checkrun_controller.go:122-134`, `:143`; `internal/controller/nodetest_controller.go:504`, `:513-519`) |
 | NHE-28 | HIGH | `engine.ParseSchedule` | FIXED an expression without an occurrence (`0 0 31 2 *`) parsed, was reported `Ready`, created one run for the zero slot and was then retried every second with a failed Create per target node; now rejected with `InvalidSchedule`, and `MissedSlot` reports no slot for such a schedule (T22) | (`internal/engine/schedule.go`; `TestParseScheduleRejectsExpressionsWithoutOccurrence`, `TestMissedSlotWithoutAnyOccurrence`, `TestNodeTestRejectsScheduleWithoutOccurrence`) |
 | NHE-29 | HIGH | `config/manager/manager.yaml`, chart | FIXED the manager had no toleration for `NoExecute` taints, so its own taint action evicted it, and on a cluster without another node it could never lift the taint again (the integration suite evicted the manager once). Now two default tolerations towards a NotReady node (300 s) and a keyless `Exists`/`NoExecute`; a toleration cannot match a key prefix, `nodehealth.io/` alone is rejected by the API server (T19) | (`config/manager/manager.yaml`; `charts/node-health-engine/values.yaml` `tolerations`) |
-| NHE-30 | MEDIUM | `charts/node-health-engine/templates/deployment.yaml` | FIXED the Pod security context was rendered under `podSecurityContext`, a field that does not exist: a strict API server rejects it, a lenient one drops it, so the manager installed through Helm was not `restricted`. Found by a server-side dry run of the rendered chart; `hack/e2e.sh` runs that check on every e2e run (T21) | (`charts/node-health-engine/templates/deployment.yaml`; `hack/e2e.sh`) |
+| NHE-30 | MEDIUM | `charts/node-health-engine/templates/deployment.yaml` | FIXED the Pod security context was rendered under `podSecurityContext`, a field that does not exist: a strict API server rejects it, a lenient one drops it, so the manager installed through Helm was not `restricted`. Found by a server-side dry run of the rendered chart; `hack/e2e.sh` runs that check on every e2e run (T21)  The integration suite installs the chart with Helm and reads the Pod security context of the Deployment back (#38, `TestHelmChartRunsACheck`), so the defect fails CI today | (`charts/node-health-engine/templates/deployment.yaml`; `hack/e2e.sh`) |
 | NHE-31 | MEDIUM | `test/integration` | PARTLY FIXED the restart scenario passed on the old process, back-to-back runs failed on a Terminating namespace, unguarded Get+Update conflicted with the engine, and the first scenario tainted the node of the manager: all four are fixed. Open: the queue scenario verifies the per-test cap, not the priority order (unit-tested in `engine.SortPending`); the hot-swap has no barrier before the next trigger; two negative assertions read the Node right after the run is final | (`test/integration/scenarios_test.go`) |
-| NHE-32 | MEDIUM | `cmd/main.go`, manager Deployment | OPEN `LeaderElectionReleaseOnCancel` is set, yet a rolling restart during the e2e suite of 2026-12-20 left the cluster without a manager for about 28 s (lease attempted 21:01:01Z, acquired 21:01:29Z). Hypothesis, not measured: the old manager is terminated only after the new Pod is Ready, and the lease then expires instead of being released. Record the Pod timeline of a rollout and make the handover immediate | (`cmd/main.go`; `config/manager/manager.yaml`) |
+| NHE-32 | MEDIUM | `cmd/main.go`, manager Deployment | FIXED (#22, merged as `762f07d`): `GracefulShutdownTimeout` is 0, so a manager that is asked to stop releases its lease at once instead of waiting up to 30 s for its runnables and being killed first (the kubelet gives the Pod 10 s). `TestHandoverOnRollingRestartIsBounded` measures the gap without a leader from the Lease and its events: 1 to 4 s with the fix, 27 to 32 s against the manager without it. The blocker of the original run of the e2e suite was never identified; the review left four remarks in #52 | (`cmd/main.go` `gracefulShutdownTimeout`; `test/integration/handover_test.go`) |
 | NHE-33 | HIGH | `.github/workflows` | FIXED (PR #17, merged as `b6f6a89`) the repository uses SHA-256 object ids and `actions/checkout` could not clone it: every workflow, on `main` and on every pull request, failed at "Clone the code" with `couldn't find remote ref <64 hex characters>` (#14). `GIT_DEFAULT_HASH: sha256` on the four clone steps (T25) | (`.github/workflows/*.yml`; T25) |
 | NHE-34 | LOW | `hack/e2e.sh` | FIXED (PR #11) the commit that added the Helm check to the script carried `mode change 100755 => 100644`, so `make e2e` failed on a fresh clone with `Permission denied` (#15). The bit is restored inside that commit; a CI check for it is proposed in #27 | (`hack/e2e.sh`; T26) |
 | NHE-35 | LOW | `.github/workflows` | FIXED (PR #17, merged as `b6f6a89`) a push to a branch with an open pull request started every workflow twice, for `push` and for `pull_request` (#16); the push trigger is limited to `main` | (`.github/workflows/*.yml`; §11) |
 | NHE-36 | HIGH | `hack/e2e.sh`, `Makefile` | FIXED (PR #17, merged as `b6f6a89`; T27) `make e2e` exports `SKIP_BUILD=true`, and the build block of the script was the only place that installed the CRDs and deployed the manager: on a fresh cluster, which is every run of GitHub Actions, the suite never started (`namespaces "node-health-engine-system" not found`). Hidden on the developer machine by the cluster that always had the engine. The deploy now stands after the block and runs on every invocation, busybox goes through `make kind-load`; proven on a fresh cluster (`ok ... 124.909s` and, with `SKIP_BUILD=true`, `ok ... 106.973s`) | (`hack/e2e.sh`; `Makefile`; #18) |
+| NHE-37 | LOW | `docs/architecture.md`, `test/integration/handover_test.go`, manifests | OPEN (#52) the review of #22 left four remarks: the figure "15 to 26 s" of the handover is not derived from the timings (about 13 to 24 s), a comment claims a jitter on renewals that does not exist, the diagnostics of the scenario accuse the manager on the path "the connection never breaks", and `terminationGracePeriodSeconds: 10` equals the release budget | (#52) |
+| NHE-38 | MEDIUM | `dispatch` | OPEN (#31) a `CheckRun` created by hand with `trigger: Schedule` or `Trigger` is not checked by `--manual-runs-targets-only` and runs the Plugin on any node. Decision: option 1 of the issue (refuse a run whose name is not what the engine would have created) | (`internal/controller/checkrun_controller.go`; `engine.RunName`, `engine.TriggerRunName`) |
+| NHE-39 | LOW | CI, `hack/`, `examples/` | OPEN (#48) nothing runs `shellcheck` over the scripts under `hack/`, and nothing applies `examples/` or `config/samples/` against an API server, so a renamed field leaves them wrong | (#48) |
+| NHE-40 | MEDIUM | CI, dependencies | OPEN (#49) no `dependabot.yml`, no `govulncheck`: a vulnerable module or an outdated action is noticed by nobody | (#49) |
+| NHE-41 | LOW | `test/integration/helpers_test.go` | OPEN (#46) the comment of `workerWithoutManager` says the manager tolerates no taint; stale since NHE-29 | (#46) |
 
 ## 11. Environment facts (2026-12-20)
 
@@ -762,7 +842,10 @@ Re-read on 2026-12-20 by reading files only. What is marked "carried over" comes
 - WSL Ubuntu 24.04.5 LTS (carried over); Go 1.27.5 (`/usr/local/go/VERSION`; `go.mod`
   says `go 1.26.0`); `CGO_ENABLED=1` by default and `GOPATH=/home/danil/go` (carried
   over).
-- The WSL VM has 14 cores and 7 GB of memory: two kind clusters of three nodes
+- The WSL VM has 14 cores and 7 GB of memory: `nhe` plus **one** throwaway kind cluster of three nodes is the limit (T29; three clusters at once killed the ZCode runtime on 2026-12-20), a parallel build is fine. A second cluster also needs `fs.inotify.max_user_instances` raised
+  (`sudo sysctl -w fs.inotify.max_user_instances=1024`; the default of 128 lets six
+  nodes crash-loop with `too many open files`, and the change does not survive a
+  restart of WSL).
   are the limit, a parallel build is fine and a third cluster is not. A second
   cluster also needs `fs.inotify.max_user_instances` raised
   (`sudo sysctl -w fs.inotify.max_user_instances=1024`; the default of 128 lets six
@@ -779,9 +862,18 @@ Re-read on 2026-12-20 by reading files only. What is marked "carried over" comes
   `golangci-lint` v2.16.0 (custom build; an older `golangci-lint-v2.13.1` binary is
   still there). `kubectl` and `kind` are on PATH.
 - Images: `nodehealth-engine/manager:dev`, `nodehealth-engine/plugin-taints:dev`,
+  `nodehealth-engine/plugin-params:dev`, `busybox:1.36` (the two plugins and busybox are run by
+  the integration suite). All four must be in every kind node (T2); `make kind-load` pulls and
+  loads all four (`PARAMS_PLUGIN_IMG` is the variable of the third).
   `busybox:1.36` (used by the integration suite as a plugin image). All three must be
   in every kind node (T2); `make kind-load` pulls and loads all three.
 - Integration suite: namespace `nhe-it`, manager in `node-health-engine-system`
+  (`deploy/node-health-engine-controller-manager`), ServiceAccount `plugin-taints`
+  with ClusterRole `nhe-it-plugin-taints` (`get` on nodes), created and removed by
+  `TestMain`. Default wait timeout 90 s, poll interval 500 ms. `hack/e2e.sh` sets
+  `HELM_CHART_DIR` when `helm` is on the host, which switches the Helm scenario on; a
+  scenario of its own is run with `-run` under the lock (§7). The suite is the only
+  proof of the cluster that counts (§8.1).
   (`deploy/node-health-engine-controller-manager`), ServiceAccount `plugin-taints`
   with ClusterRole `nhe-it-plugin-taints` (`get` on nodes), created and removed by
   `TestMain`. Default wait timeout 90 s, poll interval 500 ms.
@@ -790,7 +882,9 @@ Re-read on 2026-12-20 by reading files only. What is marked "carried over" comes
   `--nodetest-concurrency=4`, `--checkrun-concurrency=8`, `--nodehealth-concurrency=4`,
   `--metrics-bind-address=0` (off; the Kustomize manifests and the chart enable it),
   `--health-probe-bind-address=:8081`, `--pprof-bind-address=""` (off),
-  `--leader-elect=false` (on in the Kustomize manifests and in the chart). The
+  `--leader-elect=false` (on in the Kustomize manifests and in the chart),
+  `--manual-runs-targets-only=false`, `--zap-devel=true` (a leftover of the scaffold:
+  every deployment logs at debug level today, #39). The
   Kustomize manifests pass `--leader-elect`, `--health-probe-bind-address=:8081` and
   the two limits (`config/manager/manager.yaml`); the chart renders every flag from
   `values.yaml` (`queue.podStartTimeout: 30s`, `queue.keepFailedPods: false`,
@@ -802,9 +896,11 @@ Re-read on 2026-12-20 by reading files only. What is marked "carried over" comes
 - Manager Pod: tolerations `node.kubernetes.io/not-ready` and `unreachable` with
   `tolerationSeconds: 300`, then a keyless `Exists`/`NoExecute` (NHE-29, T19), both in
   the Kustomize manifests and as the chart default; `LeaderElectionReleaseOnCancel` is
-  on (NHE-32 is still open).
+  on and `GracefulShutdownTimeout` is 0 (NHE-32, fixed); `terminationGracePeriodSeconds: 10`
+  in both places, which the unit tests of `cmd` pin against the release budget.
 - CI (`.github/workflows`): `lint.yml` builds the lint tool with `make golangci-lint`,
-  runs `make lint-config` and `make lint`, and lints the chart with
+  runs `make lint-config` and `make lint`, fails when a `*.sh` known to git is not stored as
+  `100755` (#44), and lints the chart with
   `helm lint charts/node-health-engine`; `test.yml` runs `go test -race -count=1 ./...`
   directly (no `go mod tidy`, no `make test`; the integration suite stays out through
   its build tag); `test-e2e.yml` installs kind v0.33.0 and runs `make e2e` (NHE-10,

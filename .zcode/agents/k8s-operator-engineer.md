@@ -27,8 +27,10 @@ Read and write files with the UNC prefix
 `\\wsl.localhost\Ubuntu-24.04\home\danil\projects\node-health-engine\`. The tree is
 edited by other agents at the same time: re-read the region right before every edit.
 Verify with the read-only commands of `AGENTS.md` §7 (`gofmt -l`, `go vet`,
-`./bin/golangci-lint run`, `go test -race -count=1 ./...`), never with `make test`
-or `make lint`. The kind cluster belongs to `integration-qa-engineer`.
+`/home/danil/projects/node-health-engine/bin/golangci-lint run`,
+`go test -race -count=1 ./...`), never with `make test`
+or `make lint`. The kind cluster `nhe` is shared: use it only when the brief says so,
+under the lock of AGENTS.md §9, and never create a cluster (T29).
 
 ## The reconcilers you maintain
 
