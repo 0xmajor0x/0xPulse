@@ -350,6 +350,50 @@ func TestHelmSplitImage(t *testing.T) {
 	}
 }
 
+// helmFlagIsOn reports whether args turn the boolean flag name on: the bare
+// flag and name=true are on, name=false and its absence are off. The
+// Kustomize manifests pass booleans bare and the chart passes them with an
+// explicit value, so an assertion on a boolean flag of the manager accepts
+// both forms. A flag given twice is taken from the last occurrence, as the
+// flag package and extraArgs (values.yaml) treat it.
+func helmFlagIsOn(args []string, name string) bool {
+	on := false
+	for _, arg := range args {
+		switch arg {
+		case name:
+			// The bare flag: a boolean flag is true without a value.
+			on = true
+		case name + "=true":
+			on = true
+		case name + "=false":
+			on = false
+		}
+	}
+	return on
+}
+
+// TestHelmFlagIsOn pins the cases of helmFlagIsOn.
+func TestHelmFlagIsOn(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		args []string
+		want bool
+	}{
+		{"absent", []string{"--health-probe-bind-address=:8081"}, false},
+		{"bare", []string{"--health-probe-bind-address=:8081", "--leader-elect"}, true},
+		{"explicit true", []string{"--leader-elect=true"}, true},
+		{"explicit false", []string{"--leader-elect=false"}, false},
+		{"false after true", []string{"--leader-elect=true", "--leader-elect=false"}, false},
+		{"a flag that starts with the name", []string{"--leader-elect-other=1"}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := helmFlagIsOn(c.args, "--leader-elect"); got != c.want {
+				t.Errorf("helmFlagIsOn(%q, --leader-elect) = %t, want %t", c.args, got, c.want)
+			}
+		})
+	}
+}
+
 // helmInstall installs the chart from helmChartDir as the release of the
 // scenario and waits until the manager it deploys is available.
 func helmInstall(t *testing.T, ctx context.Context, image string) {
@@ -651,8 +695,8 @@ func helmAssertPodTemplate(t *testing.T, ctx context.Context, image string) {
 		t.Errorf("Deployment %s: the last toleration is %+v, want the keyless Exists for NoExecute "+
 			"that keeps the manager on a node it tainted itself", key, last)
 	}
-	if !slices.Contains(container.Args, "--leader-elect") {
-		t.Errorf("Deployment %s: the args of the %s container are %q, want --leader-elect among them",
+	if !helmFlagIsOn(container.Args, "--leader-elect") {
+		t.Errorf("Deployment %s: the args of the %s container are %q, want --leader-elect or --leader-elect=true among them",
 			key, managerContainer, container.Args)
 	}
 }
