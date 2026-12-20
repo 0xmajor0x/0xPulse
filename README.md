@@ -577,7 +577,7 @@ Cluster-scoped, shortName `nhnode`. Columns: `Health`, `Ready`, `Pass`, `Fail`, 
 | `passing` | Of those, the tests whose latest verdict is `Pass` and for which the node is not `failing`. |
 | `errored` | Of those, the tests whose latest verdict is `Error` and for which the node is not `failing`. |
 | `failing` | Of those, the tests for which the node is `failing` (`failureThreshold` reached). While a recovery is in progress (`failing: true`, latest run `Pass`), the test is counted here, not in `passing`. |
-| `checks[]` | One element per targeted test, by `namespace` and `name`: `namespace`, `name`, `verdict`, `failing`, `since`, `lastRunTime`, `summary`, `metrics`. |
+| `checks[]` | The targeted tests, failing first, then by `namespace` and `name`: `namespace`, `name`, `verdict`, `failing`, `since`, `lastRunTime`, `summary`, `metrics`. Capped at 1000 entries and at 1 MiB of marshaled checks; `checksListed` says how many entries the list holds, `checksOmitted` how many targeted tests have no entry. `tests`, `passing`, `errored`, `failing` and `lastEvaluatedTime` always cover the full set. |
 | `lastEvaluatedTime` | Time of the latest finished run among the tests of the node. |
 | `conditions` | Reserved; the engine does not fill it. |
 

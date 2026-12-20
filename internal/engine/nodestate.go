@@ -193,6 +193,71 @@ func sizeOfState(state *v1alpha1.NodeState) int {
 	return len(wire)
 }
 
+// MaxStatusChecks caps how many checks the status of a NodeHealth carries in
+// status.checks[]. An ordinary entry is a few hundred bytes of JSON (a short
+// summary, a handful of metrics), but an entry can carry 128 metrics of
+// 128-byte names each, about 19 KiB of JSON, so count alone is not enough:
+// TrimCheckStates keeps the list under MaxStatusNodesBytes as well. At 1000
+// entries the status of a node stays writable, and the summary fields, the
+// action plan and the metrics registry are computed from the full set
+// (issue #115).
+const MaxStatusChecks = 1000
+
+// TrimCheckStates caps a derived check-state slice at MaxStatusChecks entries
+// and at MaxStatusNodesBytes of marshaled JSON. The failing checks are kept
+// first and the rest follows by namespace and name, so the order of the
+// listed checks does not depend on the order the cache answered the list in,
+// and a check is left out only when more checks target the node than fit:
+// failing checks beyond the limit are omitted too, by namespace and name,
+// because the cap is absolute. The first entry is always kept, so a single
+// oversized entry is listed alone rather than lost. It returns the kept
+// entries and how many were omitted.
+func TrimCheckStates(checks []v1alpha1.NodeCheckState) (kept []v1alpha1.NodeCheckState, omitted int) {
+	if len(checks) == 0 {
+		return checks, 0
+	}
+	ordered := checks
+	if len(checks) > 1 {
+		failing := make([]v1alpha1.NodeCheckState, 0, len(checks))
+		passing := make([]v1alpha1.NodeCheckState, 0, len(checks))
+		for _, check := range checks {
+			if check.Failing {
+				failing = append(failing, check)
+			} else {
+				passing = append(passing, check)
+			}
+		}
+		byKey := func(a, b v1alpha1.NodeCheckState) int {
+			return cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Name, b.Name))
+		}
+		// Stable: the namespace and name pair is unique (one entry per
+		// NodeTest), so the result does not depend on the input order.
+		slices.SortStableFunc(failing, byKey)
+		slices.SortStableFunc(passing, byKey)
+		ordered = append(failing, passing...)
+	}
+	kept = make([]v1alpha1.NodeCheckState, 0, min(len(ordered), MaxStatusChecks))
+	size := 0
+	for _, check := range ordered {
+		if len(kept) == MaxStatusChecks {
+			break
+		}
+		entry, err := json.Marshal(check)
+		if err != nil {
+			// A NodeCheckState carries only strings, times and float64
+			// numbers, so Marshal cannot fail on it; an entry that did
+			// anyway is omitted rather than freezing the status.
+			continue
+		}
+		if len(kept) > 0 && size+len(entry) > MaxStatusNodesBytes {
+			break
+		}
+		size += len(entry)
+		kept = append(kept, check)
+	}
+	return kept, len(ordered) - len(kept)
+}
+
 // Summarize counts the node states of a NodeTest.
 func Summarize(states []v1alpha1.NodeState) v1alpha1.NodeTestSummary {
 	var summary v1alpha1.NodeTestSummary

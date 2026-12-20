@@ -118,10 +118,28 @@ type NodeHealthStatus struct {
 	// +optional
 	LastEvaluatedTime *metav1.Time `json:"lastEvaluatedTime,omitempty"`
 
-	// checks hold the state of every NodeTest that targets the node, ordered
-	// by namespace and name.
+	// checks hold the state of every NodeTest that targets the node, capped
+	// by count and by bytes (engine.MaxStatusChecks and
+	// engine.MaxStatusNodesBytes): the failing checks come first, then the
+	// rest by namespace and name. Tests, passing, failing, errored and
+	// lastEvaluatedTime always count or cover the full set, whether or not
+	// every check fits in this list.
 	// +optional
 	Checks []NodeCheckState `json:"checks,omitempty"`
+
+	// ChecksListed is how many entries checks holds. It is lower than Tests
+	// when more checks target the node than the status can carry.
+	// +optional
+	ChecksListed int32 `json:"checksListed,omitempty"`
+
+	// ChecksOmitted is how many NodeTests that target the node have no entry
+	// in checks. The failing checks are kept first, then the rest by
+	// namespace and name, so a check is left out only when more checks
+	// target the node than the count and the byte budget of the status
+	// allow. The state of an omitted check is not recorded here: its runs
+	// are the CheckRuns of the test on this node.
+	// +optional
+	ChecksOmitted int32 `json:"checksOmitted,omitempty"`
 
 	// conditions represent the current state of the NodeHealth resource.
 	// +listType=map
