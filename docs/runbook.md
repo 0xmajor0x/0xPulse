@@ -71,6 +71,16 @@ kubectl get nhtest <name> -n <ns> -o jsonpath='{.status.conditions[*].message}';
 
 # State of the test on each node: verdict, streak, reason of the last non-passing run
 kubectl get nhtest <name> -n <ns> -o jsonpath='{range .status.nodes[*]}{.name}{"\t"}{.verdict}{"\t"}failing={.failing}{"\t"}fails={.consecutiveFailures}{"\t"}{.reason}{"\n"}{end}'
+# A test with more than 1000 targets keeps the failing nodes and the first 1000 by name:
+# status.nodesListed says how many entries the list holds, status.nodesOmitted how many
+# targets have no entry (summary.total still counts all of them).
+
+# A node without an entry (nodesOmitted > 0): its runs are
+kubectl get nhrun -n <ns> -l nodehealth.io/node=<node>
+# and the per-test check in its NodeHealth is
+kubectl get nodehealth <node> -o jsonpath='{.status.checks[?(@.name=="<test>")]}'
+# (the NodeHealth of a node reports only the tests that list it, so a test that
+# trimmed the node has no check there; the CheckRuns above always exist).
 
 # Plugins: image, how many tests use them, Ready
 kubectl get nhplug -A -o custom-columns='NS:.metadata.namespace,NAME:.metadata.name,IMAGE:.spec.pod.image,TESTS:.status.tests,READY:.status.conditions[?(@.type=="Ready")].status'
