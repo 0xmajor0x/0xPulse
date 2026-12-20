@@ -144,6 +144,8 @@ kubectl -n node-health-engine-system patch deploy/node-health-engine-controller-
 
 `hack/e2e.sh` does exactly that before the integration suite runs, so a failed scenario still prints the debug lines.
 
+- After a cluster upgrade, check that the manager still supports the minor it runs on: it reads the server version once at startup, and its log carries `Kubernetes server version` with the minors of `hack/k8s-versions.txt` - or the warning `is outside the supported minors` when the upgrade moved the cluster outside the range (the manager keeps running; the list is a statement of support, not a gate). Find the line with `kubectl -n node-health-engine-system logs deploy/node-health-engine-controller-manager -c manager | grep -m1 'Kubernetes server version'`.
+
 | Source | Reason | Meaning |
 |----------|--------|-------|
 | `CheckRun` | `=<status.reason>` | Warning on every unsuccessful final phase |

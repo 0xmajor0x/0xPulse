@@ -21,21 +21,27 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"maps"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/yaml"
+	"k8s.io/client-go/rest"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 )
@@ -608,3 +614,114 @@ func chartPodGracePeriod(t *testing.T, dir string) *int64 {
 	}
 	return chart.TerminationGracePeriodSeconds
 }
+
+// TestLogServerVersionLogsTheSupportedMinors runs logServerVersion against
+// fake API servers and pins the three lines it can log: the version with the
+// supported minors, the message that says the server runs outside them, and
+// the line that says the version could not be read. That the manager keeps
+// running in every case the test proves by logServerVersion returning at all.
+func TestLogServerVersionLogsTheSupportedMinors(t *testing.T) {
+	// serve points a rest.Config at a fake API server that answers /version
+	// with status, carrying gitVersion.
+	serve := func(gitVersion string, status int) func(*testing.T) *rest.Config {
+		return func(t *testing.T) *rest.Config {
+			t.Helper()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if status != http.StatusOK {
+					// A 4xx: client-go retries 5xx, which would turn this
+					// case into the timeout of the 10 s bound.
+					w.WriteHeader(status)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"major":"1","minor":"37","gitVersion":%q}`, gitVersion)
+			}))
+			t.Cleanup(server.Close)
+			return &rest.Config{Host: server.URL}
+		}
+	}
+	// refused points at a loopback port that was free a moment ago and
+	// nothing listens on.
+	refused := func(t *testing.T) *rest.Config {
+		t.Helper()
+		return &rest.Config{Host: freeLoopbackAddr(t)}
+	}
+
+	// ctrl.SetLogger fulfills the root logger once: the sink of the first
+	// call is the one every later call ignores. One logger is therefore set
+	// for the whole test, and its writer is swapped per subtest.
+	var current struct {
+		mu sync.Mutex
+		w  io.Writer
+	}
+	current.w = io.Discard
+	dest := writerFunc(func(p []byte) (int, error) {
+		current.mu.Lock()
+		defer current.mu.Unlock()
+		return current.w.Write(p)
+	})
+	ctrl.SetLogger(zap.New(func(o *zap.Options) { o.DestWriter = dest }))
+
+	for _, tc := range []struct {
+		name    string
+		config  func(*testing.T) *rest.Config
+		want    []string
+		notWant []string
+	}{
+		{
+			name:    "a supported server logs the version and the minors",
+			config:  serve("v1.37.0", http.StatusOK),
+			want:    []string{"Kubernetes server version", "v1.37.0", `"1.36"`, `"1.37"`, `"1.38"`},
+			notWant: []string{"is outside the supported minors", couldNotReadServerVersion},
+		},
+		{
+			name:    "a server outside the minors logs the message that says so",
+			config:  serve("v1.39.1", http.StatusOK),
+			want:    []string{"is outside the supported minors", "v1.39.1", `"1.36"`, `"1.37"`, `"1.38"`},
+			notWant: []string{couldNotReadServerVersion},
+		},
+		{
+			name:    "an API server that refuses the connection logs the error",
+			config:  refused,
+			want:    []string{couldNotReadServerVersion},
+			notWant: []string{"is outside the supported minors", `"gitVersion":`},
+		},
+		{
+			name:    "an API server that refuses the request logs the error",
+			config:  serve("v1.37.0", http.StatusBadRequest),
+			want:    []string{couldNotReadServerVersion},
+			notWant: []string{"is outside the supported minors", `"gitVersion":`},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			current.mu.Lock()
+			current.w = &buf
+			current.mu.Unlock()
+			t.Cleanup(func() {
+				current.mu.Lock()
+				defer current.mu.Unlock()
+				current.w = io.Discard
+			})
+
+			logServerVersion(context.Background(), tc.config(t))
+
+			out := buf.String()
+			for _, want := range tc.want {
+				if !strings.Contains(out, want) {
+					t.Errorf("the log does not contain %q:\n%s", want, out)
+				}
+			}
+			for _, notWant := range tc.notWant {
+				if strings.Contains(out, notWant) {
+					t.Errorf("the log contains %q:\n%s", notWant, out)
+				}
+			}
+		})
+	}
+}
+
+// writerFunc adapts a function to io.Writer.
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }

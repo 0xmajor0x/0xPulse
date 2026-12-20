@@ -1157,6 +1157,8 @@ Upstream Kubernetes maintains the three most recent minor releases ([version ske
 1.38 gcr.io/k8s-staging-kind/node:v1.38.0
 ```
 
+The manager knows the same list: it reads the version of the API server once at startup and logs it (`Kubernetes server version`, with the minors of the list), and warns in the same log when the server runs a minor outside the range (`is outside the supported minors`); the list is a statement of support, not a gate, so the manager keeps running.
+
 `kindest/node` has no image for 1.38 yet: the file lists the staging image that kind `main` declares as its default since commit `e0225587` (`gcr.io/k8s-staging-kind/node:v1.38.0`). Every leg of CI runs the same kind binary, the release v0.33.0: it created a Ready three-node cluster from that staging image (server `v1.38.0`) when this matrix was set up, so no kind built from `main` is needed until a kind release ships a `kindest/node` image for 1.38.
 
 Where it is tested: the e2e workflow (`.github/workflows/test-e2e.yml`) reads the file and runs one `Run on kind (<minor>)` job per minor - cluster, images, deploy and the full integration suite - on every pull request and every push to `main`; the log of each leg carries the server version (`hack/e2e.sh` prints `==> Kubernetes <gitVersion> on cluster <name>` before the suite). Locally, one minor is chosen with `make e2e KIND_NODE_IMAGE=<image>` (or `make kind-up KIND_NODE_IMAGE=<image>` for a cluster you keep); `hack/k8s-versions.sh image <minor>` prints the image of a minor, `hack/k8s-versions.sh minors` the minors.
