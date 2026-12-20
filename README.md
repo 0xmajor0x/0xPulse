@@ -352,7 +352,7 @@ Namespaced, shortName `nhplug`. Columns: `Display`, `Image`, `Tests`, `Ready`, `
 | `spec.pod.priorityClassName` | string, 1-253 | - | PriorityClass of the Pod. |
 | `spec.pod.volumes`, `spec.pod.volumeMounts` | ≤32 each | - | For example hostPath for `/proc`. |
 | `spec.pod.imagePullSecrets` | ≤16 | - | Secrets for pulling the image. |
-| `spec.outputs[]` | ≤128 | - | Declaration of outputs: `name` (1-128, required), `kind` (`metric` \| `detail`, `metric` by default), `unit` (≤32), `description` (≤1024). |
+| `spec.outputs[]` | ≤128 | - | Declaration of outputs: `name` (1-128, required), `kind` (`metric` \| `detail`, `metric` by default), `unit` (≤32), `description` (≤1024). The `Expectations` condition of a NodeTest counts only outputs of kind `metric` (or empty, the default) as declared metrics; an output declared as `detail` never satisfies an expectation. |
 
 `status`: `observedGeneration`, `image` (the image the controller saw last), `tests` (how many `NodeTest`s in the same namespace use the plugin; recomputed when the plugin changes and when one of them is created, repointed or deleted), `conditions` (`Ready`, reason `Accepted`).
 
@@ -648,7 +648,7 @@ The label value is validated as a label value (≤63 characters, valid character
 | Object | Condition | `True` when | `False`, reason |
 |---|---|---|---|
 | `NodeTest` | `Ready` | runs are scheduled | `InvalidSchedule` (the schedule did not parse), `PluginNotFound`, `NoTargetNodes` |
-| `NodeTest` | `Expectations` | every expectation uses a declared metric | `UndeclaredMetric` (`expect` names a metric that is absent from the plugin's `spec.outputs`; checked only if the plugin declares `outputs`) |
+| `NodeTest` | `Expectations` | every expectation uses a declared metric | `UndeclaredMetric` (`expect` names a metric that is absent from the plugin's `spec.outputs` or is declared there as `detail`; checked only if the plugin declares `outputs`) |
 | `Plugin` | `Ready` | reason `Accepted` - the plugin can be used by NodeTests | never set to `False` |
 | `NodeHealth` | - | the `conditions` field is reserved, the engine does not fill it | - |
 
