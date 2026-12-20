@@ -127,4 +127,4 @@ spec:
       # client-go gives the release up to the renew deadline (10 s). The Pod
       # must live at least that long: a manager killed before it released
       # leaves the cluster without a manager until the lease expires.
-      terminationGracePeriodSeconds: 10
+      terminationGracePeriodSeconds: 15

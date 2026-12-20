@@ -325,9 +325,10 @@ kubectl -n node-health-engine-system logs deployment/node-health-engine-controll
 ```
 
 Expected: the acquisition follows the `SIGTERM` by one poll (2 to 4.4 s), at
-most by 15 s when the API server is slow. About 25 s means the old manager
-died holding the lease: check `terminationGracePeriodSeconds` of the
-Deployment (10 s or more, the budget of the release).
+most by about 15 s when the API server is slow. About 30 s means the old
+manager died holding the lease: check `terminationGracePeriodSeconds` of the
+Deployment (15 s, which covers the 10 s the release may take with 5 s to
+spare).
 
 ---
 
