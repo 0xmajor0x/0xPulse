@@ -59,6 +59,12 @@ From a clean checkout of `main` (the tag must carry what you release):
    first release, leave out the previous tag and the script starts at the
    root commit. Commit `CHANGELOG.md` through a pull request and merge it.
 
+   There is no `CHANGELOG.md` in the tree yet and there is no tag yet: the
+   first release creates the file in that commit, and the notes script is
+   called with the tag alone (`./hack/release-notes.sh v0.1.0 >>
+   CHANGELOG.md`); the command with `git describe` above is for every
+   release after the first.
+
 2. Tag `main` and push the tag:
 
    ```sh
@@ -73,6 +79,14 @@ From a clean checkout of `main` (the tag must carry what you release):
    notes in the draft if you want to say more - editing the draft is safe.
 
 5. Publish the draft. The release then shows the assets under its tag.
+
+Running the workflow of a tag again needs a preparation step: the
+`Create the draft release` job calls `gh release create`, which refuses a
+second release for the same tag, drafts included. Delete the draft first
+(`gh release delete v0.2.0 --yes`) and re-run the workflow of the tag, or
+re-run only the failed jobs of the run - the images and the chart are
+pushed again under the same tags either way, and a manifest list carries
+both platforms whatever was missing before.
 
 ## Dry run
 

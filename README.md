@@ -33,6 +33,7 @@ Documentation: [Architecture](docs/architecture.md) | [Plugin contract](docs/plu
 - [Observability and Prometheus metrics](#observability-and-prometheus-metrics)
 - [Writing your own plugin](#writing-your-own-plugin)
 - [Supported Kubernetes versions](#supported-kubernetes-versions)
+- [Releases](#releases)
 - [Development and testing](#development-and-testing)
 
 ## What it is

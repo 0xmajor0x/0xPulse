@@ -58,6 +58,10 @@ jobs:
   # only for a plain v<major>.<minor>.<patch> (a release, not a test tag).
   decide:
     name: Decide the mode
+    # Deleting a ref is a push event too, and the checkout of the jobs that
+    # need this one would fail on the ref that is already gone. With the
+    # guard the run of a deletion skips itself instead.
+    if: ${{ github.event.deleted != true }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}
@@ -345,9 +349,25 @@ jobs:
             for t in "${tags[@]}"; do
               tag_args+=(-t "$IMAGE_PREFIX/$image:$t")
             done
-            digest="$(docker buildx imagetools create "${tag_args[@]}" "${args[@]}")"
+            # imagetools create prints nothing on stdout (its progress goes
+            # to stderr), so the digest of the list is read back after the
+            # join, and the manifest and its platforms are printed for the
+            # log: the attestation and the SBOM below are bound to this
+            # digest, and the list must be the joined pair and nothing else.
+            docker buildx imagetools create "${tag_args[@]}" "${args[@]}"
+            digest="$(docker buildx imagetools inspect "$IMAGE_PREFIX/$image:$TAG" --format '{{.Manifest.Digest}}')"
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::could not read the digest of the manifest list back: '$digest'" >&2
+              exit 1
+            fi
             printf '%s\n' "$digest" > "$RUNNER_TEMP/final/$image"
-            echo "$image $IMAGE_PREFIX/$image:$TAG = $digest"
+            echo "$image manifest: $(docker buildx imagetools inspect "$IMAGE_PREFIX/$image:$TAG" --format '{{json .Manifest}}')"
+            platforms="$(docker buildx imagetools inspect "$IMAGE_PREFIX/$image:$TAG" --format '{{range .Image.Manifests}}{{.Platform.OS}}/{{.Platform.Architecture}}{{"\n"}}{{end}}' | LC_ALL=C sort | tr '\n' ' ')"
+            if [[ "$platforms" != "linux/amd64 linux/arm64 " ]]; then
+              echo "::error::$IMAGE_PREFIX/$image:$TAG lists [$platforms], want exactly linux/amd64 and linux/arm64" >&2
+              exit 1
+            fi
+            echo "$image $IMAGE_PREFIX/$image:$TAG = $digest ($platforms)"
           done
           {
             echo "manager=$(cat "$RUNNER_TEMP/final/manager")"
@@ -577,7 +597,7 @@ jobs:
             echo "## Owner checklist"
             echo
             echo "- [ ] Read the notes above and publish the draft (Releases, edit the draft, Publish release)."
-            echo "- [ ] The three packages \`$PREFIX/manager\`, \`$PREFIX/plugin-taints\` and \`$PREFIX/plugin-params\` are private on their first publish: set the visibility of each to public once (package page, Package settings, Danger Zone, Change visibility)."
+            echo "- [ ] The four packages \`$PREFIX/manager\`, \`$PREFIX/plugin-taints\`, \`$PREFIX/plugin-params\` and \`ghcr.io/0xmajor0x/charts/0xpulse\` are private on their first publish: set the visibility of each to public once (package page, Package settings, Danger Zone, Change visibility)."
             echo "- [ ] $latest_note"
             echo "- [ ] Delete the image and chart versions of test releases: the token of this workflow cannot, it has no \`delete:packages\` scope."
           } > body.md
