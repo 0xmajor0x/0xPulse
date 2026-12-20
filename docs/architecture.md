@@ -80,7 +80,7 @@ Ownership is expressed through owner references, and deletion cascades without a
 - `NodeTest` → `CheckRun` (controller reference through `SetControllerReference`) → the plugin Pod (controller reference to the `CheckRun`);
 - `Node` → `NodeHealth` (a plain owner reference).
 
-A manual `CheckRun` has no owner reference when it is created. At dispatch the engine makes its `NodeTest` the controller owner (`adopt`, called in the candidate loop of `dispatch` and again on every pass of the executor while the run is active; `setOwner` is the patch itself, a failure of it is logged and costs the run nothing), so the adopted run also goes away with the test. A run that `--manual-runs-targets-only` refuses (section 4.3) gets the same owner right after the refusal. A run that already has a different controller is left alone; if the owner patch failed on every pass, the run outlives the test, and after the test is deleted nobody cleans it up.
+A manual `CheckRun` has no owner reference when it is created. At dispatch the engine makes its `NodeTest` the controller owner (`adopt`, called in the candidate loop of `dispatch` and again on every pass of the executor while the run is active; `setOwner` is the patch itself, a failure of it is logged and costs the run nothing), so the adopted run also goes away with the test. A run that `--manual-runs-targets-only` refuses (section 4.3) gets the same owner right after the refusal. A run that already has a different controller is left alone. A final run that still has no controller owner is adopted once more on its next reconcile, as long as its NodeTest exists (`adoptFinal`); the error of the patch is returned, so the retry comes back with the backoff of the controller, and only a run whose NodeTest is gone stays ownerless, because a retry could never succeed.
 
 ## 2. Components and data flow
 
@@ -335,7 +335,9 @@ dispatch():
     test(r) is gone                     -> Error/TestNotFound, continue     # can never run: no capacity is waited for
     targets-only check (below)          -> Error/NodeNotTargeted, continue  # the same
     adopt(run, test)                    # controller owner = NodeTest if there is none; a failure is only logged,
-                                        # and the executor repeats the patch on every pass of the run
+                                        # and the executor repeats the patch on every pass of the run; once the run
+                                        # is final, reconcile adopts it again (adoptFinal) - the retry comes from the
+                                        # reconcile that the status write woke, with the backoff of the controller
     candidates += r
   SortPending(candidates)        # priority descending, creationTimestamp ascending, namespace, name
 
