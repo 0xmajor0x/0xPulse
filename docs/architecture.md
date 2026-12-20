@@ -153,7 +153,7 @@ Plugins need no reconcile to work: every `CheckRun` resolves its `Plugin` at dis
 1. `Get` the plugin.
 2. List the `NodeTest` objects of the same namespace with `spec.plugin == name` (`NodeTestPluginIndex`).
 3. New status: `observedGeneration`, `image` (`spec.pod.image`), `tests` (the number of tests) and the condition `Ready=True` / `Accepted`.
-4. Event `PluginUpdated` (Normal) if the previous `status.image` is not empty and differs from the new one.
+4. Event `PluginUpdated` (Normal) if the previous `status.image` is not empty and differs from the new one. The event is recorded after the status write of step 5 succeeded (or no write was needed), so a conflict or a failed write does not repeat it (#118, #156).
 5. `Status().Update`, only if the status changed.
 
 A change of `status.tests` emits no event of its own: `PluginUpdated` announces an image change of the Plugin and nothing else.
