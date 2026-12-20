@@ -794,6 +794,8 @@ maxConcurrent == 0  || running_of_test < maxConcurrent (spec.maxConcurrentRuns N
 
 A run that does not fit into the budget is simply skipped in this pass; the candidates after it (including those with a lower priority) are started if there is room for them. Dispatcher passes are serialized (a mutex), and the runs dispatched by this process are counted in the budget even if the controller cache has not seen their `Running` yet - so parallel reconciles do not exceed the limits. `Pending` runs with a missing `Plugin` or unparsable `params` get their final phase `Error` right there, before the Pod is created.
 
+At most one pass runs per 500 ms, whatever the number of waiting runs asks for passes: a reconcile that arrives inside this cooldown returns at once with the rest of it (plus a fixed per-run offset of up to 2 s, so the waiting runs do not all come back at once), takes no list and admits nothing; the next pass then runs and refills a freed slot. A run whose pass ran without room for it still comes back on the normal 2 s tick. A pass that just finished is followed by the next one at once if it was slow, and not earlier than 500 ms later if it was fast. The passes are counted in `node_health_engine_dispatch_passes_total` and timed in `node_health_engine_dispatch_duration_seconds`, so the bound is visible: about two passes a second per manager.
+
 The queue is exactly the set of `Pending` runs: `kubectl get nhrun -A` or the metric `node_health_engine_check_runs_active{phase="Pending"}`.
 
 ### Manager flags
@@ -934,8 +936,10 @@ All the engine's own metrics have the prefix `node_health_engine_` and are regis
 | `node_health_engine_plugin_metric` | Gauge | `namespace`, `test`, `node`, `plugin`, `metric` | Metrics from the result of the latest run (`metric` is a key from `result.metrics`). Stale series are removed when the `NodeTest` is deleted. |
 | `node_health_engine_node_health` | Gauge | `node`, `health` | `1` for every node; `health`: `Healthy` / `Degraded` / `Unhealthy` / `Unknown`. Series of deleted nodes are removed. |
 | `node_health_engine_dispatch_capacity` | Gauge | `limit` | Effective dispatcher limits: `limit="global"`, `limit="per_node"`; `0` - no limit. |
+| `node_health_engine_dispatch_passes_total` | Counter | - | Dispatcher passes that ran. The cooldown of the dispatcher keeps this at about two a second per manager, whatever waits in the queue. |
+| `node_health_engine_dispatch_duration_seconds` | Histogram | - | How long one dispatcher pass took, from the cooldown check to the last admission. |
 
-Histograms: `_bucket`, `_sum`, `_count`. Buckets of `check_run_duration_seconds`: `0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300`; `check_run_queue_seconds`: `0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300`.
+Histograms: `_bucket`, `_sum`, `_count`. Buckets of `check_run_duration_seconds`: `0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300`; `check_run_queue_seconds`: `0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300`; `dispatch_duration_seconds`: `0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10`.
 
 ### PromQL
 
