@@ -928,6 +928,8 @@ Re-read on 2026-12-20 by reading files only. What is marked "carried over" comes
   three-node cluster from that staging image (server `v1.38.0`, verified locally on
   2026-12-20), so no kind built from `main` is needed until a kind release ships a
   `kindest/node` image for 1.38. The scheduled workflow `k8s-matrix-drift.yml`
-  (daily 03:17 UTC) compares the file with the minors derived from `stable.txt` and
-  opens or updates the issue `Kubernetes support matrix is behind upstream` on
-  drift; it never fails.
+  (daily 03:17 UTC) compares the file with the minors derived from `stable.txt`
+  and checks that every listed image still resolves in its registry; on drift -
+  a minor the file lacks, or a listed image its registry no longer serves - it
+  opens or updates the issue `Kubernetes support matrix is behind upstream` and
+  names every missing image with its minor; it never fails.

@@ -1,7 +1,8 @@
 # Keeps the Kubernetes support matrix current. Runs daily (03:17 UTC) and on
 # workflow_dispatch; it never fails on drift: the signal is the issue titled
 # "Kubernetes support matrix is behind upstream", opened once and updated
-# with a comment while the drift lasts.
+# with a comment while the drift lasts. Drift is a minor the file does not
+# list, or a listed image its registry no longer serves.
 name: Kubernetes support matrix drift
 
 on:
@@ -83,24 +84,51 @@ jobs:
             echo "drift=true" >> "$GITHUB_OUTPUT"
           fi
 
+      # A listed node image can disappear from its registry (the staging
+      # image of kind main is not an immutable release). A missing image is
+      # drift too: the next pull request would go red in that leg with a
+      # pull error, and the issue must say it first.
+      - name: Check that every listed image still resolves
+        id: images
+        run: |
+          set -euo pipefail
+          missing=""
+          while read -r minor image; do
+            if ! docker manifest inspect "$image" > /dev/null 2>&1; then
+              echo "missing: $minor $image"
+              missing="${missing}${minor} ${image}"$'\n'
+            fi
+          done < <(awk '!/^#/ && NF >= 2 { print $1, $2 }' hack/k8s-versions.txt)
+          if [ -n "$missing" ]; then
+            {
+              echo "missing<<EOF"
+              printf '%s' "$missing"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
       # The issue is the signal; the workflow itself stays green. One issue
       # with a fixed title: created when none is open, commented with the
       # fresh state otherwise (the comment is skipped when the latest one
-      # already reports the same upstream minors).
+      # already reports the same state: the upstream minors and the missing
+      # images).
       - name: Open or update the drift issue
-        if: steps.compare.outputs.drift == 'true'
+        if: steps.compare.outputs.drift == 'true' || steps.images.outputs.missing != ''
         env:
           GH_TOKEN: ${{ github.token }}
           UPSTREAM: ${{ steps.upstream.outputs.upstream }}
           STABLE: ${{ steps.upstream.outputs.stable }}
+          MISSING: ${{ steps.images.outputs.missing }}
         run: |
           set -euo pipefail
           title="Kubernetes support matrix is behind upstream"
+          ours="$(./hack/k8s-versions.sh minors | sort -V)"
           # Fingerprint of this drift state, the first line of every comment:
           # an exact match against the latest comment keeps the daily run from
-          # repeating itself, and any change to stable or to the file updates
-          # the issue.
-          fingerprint="<!-- k8s-matrix-drift: stable=$STABLE ours=$(./hack/k8s-versions.sh minors | sort -V | paste -sd, -) -->"
+          # repeating itself, and any change to stable, to the file or to a
+          # missing image updates the issue.
+          missing_fp="$(printf '%s' "$MISSING" | awk 'NF { print $1 ":" $2 }' | paste -sd, -)"
+          fingerprint="<!-- k8s-matrix-drift: stable=$STABLE ours=$(printf '%s' "$ours" | paste -sd, -) missing=$missing_fp -->"
           body_file="$(mktemp)"
           {
             echo "$fingerprint"
@@ -110,14 +138,26 @@ jobs:
             echo ""
             echo "\`hack/k8s-versions.txt\` lists:"
             echo ""
-            ./hack/k8s-versions.sh minors | while IFS= read -r m; do echo "- \`$m\`"; done
+            while IFS= read -r m; do echo "- \`$m\`"; done <<< "$ours"
             echo ""
-            echo "The integration suite runs on every minor of that file; it is behind upstream. Fix it locally with:"
+            if [ "$ours" != "$UPSTREAM" ]; then
+              echo "The minors of the file are behind upstream: the integration suite does not run on every minor it should."
+              echo ""
+            fi
+            if [ -n "$MISSING" ]; then
+              echo "The registries no longer serve these listed kind node images (the next pull request cannot pull them):"
+              echo ""
+              while read -r minor image; do
+                if [ -n "$minor" ]; then echo "- \`$minor\`: \`$image\`"; fi
+              done <<< "$MISSING"
+              echo ""
+            fi
+            echo "Fix it locally with:"
             echo ""
             echo "    curl -fsSL https://dl.k8s.io/release/stable.txt   # the stable minor upstream supports"
             echo "    ./hack/k8s-versions.sh minors                     # what this repository lists"
             echo ""
-            echo "then edit \`hack/k8s-versions.txt\` to the upstream minors, oldest first, one line per minor (\`<minor> <kind node image>\`; the image of a new minor is found in the release notes of the latest kind release), and open a pull request."
+            echo "then edit \`hack/k8s-versions.txt\` to the upstream minors, oldest first, one line per minor (\`<minor> <kind node image>\`; for the image of a line take the node image of the latest kind release, or the staging image that kind \`main\` declares as its default when no kind release ships an image for that minor yet), and open a pull request."
             echo ""
             echo "This issue is opened and updated by the scheduled workflow \`k8s-matrix-drift.yml\` (daily). It closes itself never: close it when the matrix matches upstream again."
           } > "$body_file"
