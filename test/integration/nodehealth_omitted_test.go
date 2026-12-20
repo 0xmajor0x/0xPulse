@@ -45,8 +45,11 @@ const (
 	// the scenario has 1002 targets, two more than the engine.MaxStatusNodes
 	// entries the status of a NodeTest carries.
 	omitFakeNodes = 999
-	// omitLabel is the label the fake Nodes carry and are deleted by.
-	omitLabel = "nhe.io/scenario"
+	// omitLabel is the label the fake Nodes carry and are deleted by. The
+	// key is scenarioLabel, the one marker of the suite (helpers_test.go),
+	// so the guard of TestMain removes them when a killed run left them
+	// behind; the scenario keeps its value "omitted" on the shared key.
+	omitLabel = scenarioLabel
 	// omitTaintKey is the taint the actions of the failing test ask for.
 	omitTaintKey = "nodehealth.io/omit-fail"
 )
