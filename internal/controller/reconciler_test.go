@@ -514,8 +514,8 @@ func TestCheckRunAdoptsRunsWithoutController(t *testing.T) {
 		{name: "a plain owner reference is kept", owners: []metav1.OwnerReference{configMap}, plugin: true, adopted: true,
 			wantPhase: v1alpha1.CheckRunRunning, wantPods: 1},
 		{name: "another controller", owners: []metav1.OwnerReference{job}, plugin: true, wantPhase: v1alpha1.CheckRunRunning, wantPods: 1},
-		// Adoption comes first: a run that fails for another reason is a
-		// record of the test all the same.
+		// A run that fails for another reason is a record of the test all
+		// the same: the refusal is recorded first, the adoption follows it.
 		{name: "the Plugin is missing", adopted: true, wantPhase: v1alpha1.CheckRunError, wantReason: engine.ReasonPluginNotFound},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -533,8 +533,8 @@ func TestCheckRunAdoptsRunsWithoutController(t *testing.T) {
 				t.Fatalf("creating CheckRun: %v", err)
 			}
 			key := client.ObjectKeyFromObject(run)
-			// One pass adopts the run and dispatches it: the owner is set
-			// before the status write that moves it on.
+			// One pass adopts the run and dispatches it; a refused run is
+			// adopted right after its refusal was recorded.
 			if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
 				t.Fatalf("Reconcile() error = %v", err)
 			}

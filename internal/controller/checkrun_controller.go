@@ -150,10 +150,11 @@ func (r *CheckRunReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 
 // dispatch moves Pending runs to Running while the concurrency limits allow
 // it and returns the keys of the runs it dispatched. Pending runs that can
-// never be dispatched, because their NodeTest or Plugin is gone or because
-// refuseUntargeted turns them down, fail right away instead of waiting for
-// capacity. The map holds the runs that were dispatched, with their updated
-// status.
+// never be dispatched, because their NodeTest or Plugin is gone, because
+// their params can never reach a plugin, or because refuseUntargeted turns
+// them down, fail right away instead of waiting for capacity. Every refusal
+// goes through refuse, which writes it before the owner patch. The map holds
+// the runs that were dispatched, with their updated status.
 func (r *CheckRunReconciler) dispatch(ctx context.Context) (map[types.NamespacedName]*v1alpha1.CheckRun, error) {
 	r.dispatchMu.Lock()
 	defer r.dispatchMu.Unlock()
@@ -250,6 +251,13 @@ func (r *CheckRunReconciler) dispatch(ctx context.Context) (map[types.Namespaced
 		if held {
 			continue
 		}
+		plugin, err := r.lookupPlugin(ctx, run.Namespace, test.Spec.Plugin, plugins)
+		if err != nil {
+			return nil, err
+		}
+		if r.refuseUndispatchable(ctx, run, test, plugin) {
+			continue
+		}
 		// Best effort: without it the run only outlives its NodeTest.
 		r.adopt(ctx, run, test)
 		settings := engine.SettingsOf(test)
@@ -263,21 +271,7 @@ func (r *CheckRunReconciler) dispatch(ctx context.Context) (map[types.Namespaced
 			continue
 		}
 		test := tests[types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.Test}]
-		plugin, err := r.lookupPlugin(ctx, run.Namespace, test.Spec.Plugin, plugins)
-		if err != nil {
-			return admitted, err
-		}
-		if plugin == nil {
-			log.Error(nil, "Plugin of pending CheckRun is gone", "checkRun", run.Name, "plugin", test.Spec.Plugin)
-			_ = r.finish(ctx, run, v1alpha1.CheckRunError, engine.ReasonPluginNotFound,
-				fmt.Sprintf("Plugin %q of NodeTest %q does not exist", test.Spec.Plugin, run.Spec.Test))
-			continue
-		}
-		// Params that are not a JSON object can never reach a plugin.
-		if _, err := engine.BuildInput(run, test, plugin, time.Now()); err != nil {
-			_ = r.finish(ctx, run, v1alpha1.CheckRunError, engine.ReasonInvalidParams, err.Error())
-			continue
-		}
+		plugin := plugins[types.NamespacedName{Namespace: run.Namespace, Name: test.Spec.Plugin}]
 		if err := r.start(ctx, run, test, plugin); err != nil {
 			logWriteFailure(ctx, err, "Could not dispatch CheckRun", run.Name)
 			continue
@@ -382,18 +376,32 @@ func (r *CheckRunReconciler) setOwner(ctx context.Context, run *v1alpha1.CheckRu
 	return nil
 }
 
+// refuse ends a pending run at dispatch as Error with the reason. Whether
+// the write got through or not, the run is out of this pass: a run whose
+// refusal could not be recorded stays Pending and is refused on its next
+// tick, so it is never a candidate here.
+//
+// The refusal is written before the run gets its NodeTest as owner. The
+// informer cache lags behind the writes, so a later pass may still list the
+// run as Pending. That copy carries the version from before the refusal, and
+// its write ends in a conflict instead of a second refusal with a second
+// event; an owner patch first would hand the copy the current version (#30).
+// A refused run is a record of its NodeTest all the same: once the refusal
+// is in, the run is adopted, so it is deleted together with the test.
+func (r *CheckRunReconciler) refuse(ctx context.Context, run *v1alpha1.CheckRun, test *v1alpha1.NodeTest, reason, message string) {
+	if err := r.finish(ctx, run, v1alpha1.CheckRunError, reason, message); err != nil {
+		logWriteFailure(ctx, err, "Could not refuse the CheckRun", run.Name)
+		return
+	}
+	r.adopt(ctx, run, test)
+}
+
 // refuseUntargeted ends a run created by hand whose node its NodeTest does
 // not target and reports whether the run is out of this dispatch pass: it
 // was refused, or the refusal could not be recorded and it waits for its
 // next tick. Either way it is never a candidate and never takes capacity.
 // Nothing happens while ManualTargetsOnly is off, and runs the engine
 // scheduled itself are not checked: they come from the target list.
-//
-// The refusal is written before the run gets its NodeTest as owner. The
-// informer cache lags behind the writes, so a pass may still list the run as
-// Pending. That copy carries the version from before the refusal, and its
-// write ends in a conflict instead of a second event; an owner patch first
-// would hand the copy the current version.
 //
 // The node is read from the informer cache, and a node the engine does not
 // know is not a target either. The returned error kept the engine from
@@ -414,14 +422,29 @@ func (r *CheckRunReconciler) refuseUntargeted(ctx context.Context, run *v1alpha1
 		return false, nil
 	}
 	message := fmt.Sprintf("Node %q is not a target of NodeTest %q%s, so the manual run was refused", run.Spec.Node, test.Name, note)
-	if err := r.finish(ctx, run, v1alpha1.CheckRunError, engine.ReasonNodeNotTargeted, message); err != nil {
-		logWriteFailure(ctx, err, "Could not refuse the CheckRun", run.Name)
-		return true, nil
-	}
-	// A refused run is a record of its NodeTest all the same: with the test
-	// as owner it is deleted together with it.
-	r.adopt(ctx, run, test)
+	r.refuse(ctx, run, test, engine.ReasonNodeNotTargeted, message)
 	return true, nil
+}
+
+// refuseUndispatchable ends a pending run that can never be dispatched, no
+// matter how free the queue is: the Plugin of its NodeTest does not exist,
+// or the params of the test are not a JSON object. It reports whether the
+// run is out of this pass, which is the case as soon as it was refused or
+// its refusal could not be recorded yet. Like every refusal at dispatch, the
+// write goes through refuse, before the owner patch.
+func (r *CheckRunReconciler) refuseUndispatchable(ctx context.Context, run *v1alpha1.CheckRun, test *v1alpha1.NodeTest, plugin *v1alpha1.Plugin) bool {
+	if plugin == nil {
+		logf.FromContext(ctx).Error(nil, "Plugin of pending CheckRun is gone", "checkRun", run.Name, "plugin", test.Spec.Plugin)
+		r.refuse(ctx, run, test, engine.ReasonPluginNotFound,
+			fmt.Sprintf("Plugin %q of NodeTest %q does not exist", test.Spec.Plugin, run.Spec.Test))
+		return true
+	}
+	// Params that are not a JSON object can never reach a plugin.
+	if _, err := engine.BuildInput(run, test, plugin, time.Now()); err != nil {
+		r.refuse(ctx, run, test, engine.ReasonInvalidParams, err.Error())
+		return true
+	}
+	return false
 }
 
 // logWriteFailure reports an error of a status write made during a dispatch
@@ -640,7 +663,8 @@ func (r *CheckRunReconciler) refreshActive(ctx context.Context) {
 // succeeded, so a run counts exactly once no matter how it ended: also a run
 // refused at dispatch, which never started and carries no duration (#29). A
 // second pass over a run the cache still lists as Pending counts nothing,
-// because its stale write ends in a conflict (T8).
+// because its stale write ends in a conflict (T8) — which is why the
+// refusals of dispatch are written before the owner patch (#30).
 func (r *CheckRunReconciler) record(run *v1alpha1.CheckRun) {
 	if run.Status.Duration != nil {
 		engine.ObserveRun(run, string(run.Spec.Trigger), run.Status.Duration.Seconds())
