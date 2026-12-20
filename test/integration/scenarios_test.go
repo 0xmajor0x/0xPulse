@@ -57,8 +57,11 @@ func TestDynamicTaintsPluginLifecycle(t *testing.T) {
 	ctx := context.Background()
 	workers := readyWorkerNodes(t)
 	cpNode := controlPlaneNodeName(t)
-	// The NoExecute taint below must not land on the node that runs the
-	// controller manager: it tolerates no taint and would be evicted.
+	// The manager tolerates every NoExecute taint (config/manager/manager.yaml),
+	// but not the NoSchedule taint this scenario adds below: the taints must
+	// stay off the node that runs the controller manager, so a manager Pod
+	// that restarts while they are on can still be replaced there and the
+	// leader lease does not move in the middle of the test.
 	targetWorker := workerWithoutManager(t, workers)
 
 	createPlugin(t, &nodehealthv1alpha1.Plugin{
