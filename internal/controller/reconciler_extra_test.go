@@ -424,6 +424,7 @@ func newRunReconciler(c client.Client, output string, mutate func(*CheckRunRecon
 		Client:            c,
 		Scheme:            testScheme(),
 		Recorder:          record.NewFakeRecorder(256),
+		APIReader:         c,
 		MaxConcurrentRuns: 4,
 		PodStartTimeout:   time.Minute,
 		// The stepped clock keeps every pass of the test outside the cooldown
@@ -2181,7 +2182,7 @@ func TestCheckRunRetriesTheLogsUntilTheGracePeriodEnds(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			run := started("ns", "r1", "t", "w1", tc.startedAgo, 1)
-			c := newClient(t, node("w1", nil), echoPlugin("ns"), newTest("ns", "t", nil), run, pluginPod(run, succeeded))
+			c, writes := countWritesOf(newClient(t, node("w1", nil), echoPlugin("ns"), newTest("ns", "t", nil), run, pluginPod(run, succeeded)), "r1")
 			r := newRunReconciler(c, "", func(r *CheckRunReconciler) { r.KeepFailedPods = tc.keep })
 			if tc.content == "" {
 				r.LogReader = func(context.Context, string, string, *corev1.PodLogOptions) (io.ReadCloser, error) {
@@ -2208,11 +2209,15 @@ func TestCheckRunRetriesTheLogsUntilTheGracePeriodEnds(t *testing.T) {
 				}
 				requirePods(t, ctx, c, "ns", wantPods)
 			} else {
-				// The kubelet may not have the logs ready yet: the error
-				// goes back to the queue and the run stays open, Pod and
-				// all.
-				expectReconcile(t, ctx, r, req("ns", "r1"), ctrl.Result{}, boom)
+				// A failed read inside the grace is a poll, not a reconcile
+				// error: the run is looked at again on the watch tick and
+				// stays open, Pod and all, without a status write and
+				// without a trip through the backoff of the queue.
+				expectReconcile(t, ctx, r, req("ns", "r1"), ticked, nil)
 				requirePhase(t, ctx, c, key, v1alpha1.CheckRunRunning, "")
+				if writes.status != 0 {
+					t.Errorf("%d status writes for a polled read, want 0", writes.status)
+				}
 				requireEvents(t, r.Recorder)
 				requirePods(t, ctx, c, "ns", 1)
 			}
@@ -2785,7 +2790,11 @@ func TestCheckRunLeavesARefusedManualRunAlone(t *testing.T) {
 		t.Errorf("writes = %+v, want %+v", *counted, want)
 	}
 
-	// A final run is not looked at any more.
+	// The run is final and already carries its owner: the refusal wrote the
+	// status first and patched the NodeTest in right after, so adoptFinal on
+	// this pass finds the owner in place and cleanupFinalPod finds no Pod
+	// (since #92 a final run without an owner would be adopted here). The
+	// pass proves the refusal stays one status write and one event.
 	expectReconcile(t, ctx, r, req("ns", "probe"), ctrl.Result{}, nil)
 	again := fetch(t, ctx, c, key, &v1alpha1.CheckRun{})
 	if !reflect.DeepEqual(first.Status, again.Status) || again.ResourceVersion != first.ResourceVersion {

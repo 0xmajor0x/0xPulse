@@ -38,7 +38,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -146,9 +145,15 @@ func (r *NodeTestReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 		status.NextScheduleTime = nil
 	} else {
 		if slot, due := dueSlot(sched, &test, &status, now); due {
-			if _, err := r.createRuns(ctx, &test, targets, runs.Items, slot, v1alpha1.TriggerSchedule, "", nil); err != nil {
+			created, err := r.createRuns(ctx, &test, targets, runs.Items, slot, v1alpha1.TriggerSchedule, "", nil)
+			if err != nil {
 				return ctrl.Result{}, err
 			}
+			// The runs of the slot count in the same write: the trigger below
+			// is judged against the run of the slot through the concurrency
+			// policy (issue #106), and status.active does not have to wait for
+			// the create events to come back.
+			runs.Items = append(runs.Items, created...)
 			log.V(1).Info("Scheduled CheckRuns", "slot", slot.Format(time.RFC3339), "nodes", len(targets))
 			status.LastScheduleTime = &metav1.Time{Time: slot}
 		}
@@ -175,10 +180,10 @@ func (r *NodeTestReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 			return ctrl.Result{}, err
 		}
 		status.LastTrigger = nonce
-		log.Info("Triggered CheckRuns", "created", created, "nodes", len(targets))
+		log.Info("Triggered CheckRuns", "created", len(created), "nodes", len(targets))
 		if !test.Spec.Actions.DisableEvents {
 			r.Recorder.Eventf(&test, corev1.EventTypeNormal, "Triggered",
-				"Created %d run(s) across %d target node(s) through the %s annotation", created, len(targets), v1alpha1.AnnotationTrigger)
+				"Created %d run(s) across %d target node(s) through the %s annotation", len(created), len(targets), v1alpha1.AnnotationTrigger)
 		}
 	}
 
@@ -268,9 +273,13 @@ func clamp(d, min, max time.Duration) time.Duration {
 // that the dispatcher can hold the name of a run created by hand against it
 // (#31) even when the annotation on the NodeTest has moved on. runs are the
 // runs of the test that already exist. The concurrency policy decides what
-// happens when a node still has an active run. The returned error is nil when
-// every run either exists or was created.
-func (r *NodeTestReconciler) createRuns(ctx context.Context, test *v1alpha1.NodeTest, targets []string, runs []v1alpha1.CheckRun, slot time.Time, trigger v1alpha1.Trigger, nonce string, nameFor func(string) string) (int, error) {
+// happens when a node still has an active run. It returns the runs it created
+// (the objects as they were created, their status the zero value: an empty
+// phase counts as Pending through engine.IsActive), so the caller can judge a
+// later step of the same reconcile against them; a run that already existed is
+// in neither the result nor the count. The returned error is nil when every
+// run either exists or was created.
+func (r *NodeTestReconciler) createRuns(ctx context.Context, test *v1alpha1.NodeTest, targets []string, runs []v1alpha1.CheckRun, slot time.Time, trigger v1alpha1.Trigger, nonce string, nameFor func(string) string) ([]v1alpha1.CheckRun, error) {
 	if nameFor == nil {
 		nameFor = func(node string) string { return engine.RunName(test.Name, node, slot) }
 	}
@@ -288,7 +297,7 @@ func (r *NodeTestReconciler) createRuns(ctx context.Context, test *v1alpha1.Node
 		}
 	}
 
-	created := 0
+	var created []v1alpha1.CheckRun
 	for _, node := range targets {
 		name := nameFor(node)
 		busy := false
@@ -329,7 +338,7 @@ func (r *NodeTestReconciler) createRuns(ctx context.Context, test *v1alpha1.Node
 		}
 		// Deleting the test deletes its scheduled runs and, through them,
 		// their Pods.
-		if err := controllerutil.SetControllerReference(test, run, r.Scheme); err != nil {
+		if err := setControllerOwner(test, run, r.Scheme); err != nil {
 			return created, err
 		}
 		if err := r.Create(ctx, run); err != nil {
@@ -337,7 +346,7 @@ func (r *NodeTestReconciler) createRuns(ctx context.Context, test *v1alpha1.Node
 				return created, err
 			}
 		} else {
-			created++
+			created = append(created, *run)
 		}
 	}
 	return created, nil
@@ -432,19 +441,36 @@ func setConditions(status *v1alpha1.NodeTestStatus, test *v1alpha1.NodeTest, plu
 		ObservedGeneration: test.Generation,
 	}
 	if pluginFound && len(plugin.Spec.Outputs) > 0 {
+		// Only outputs of kind metric count as declared metrics, the kind the
+		// CRD spells as its default: empty counts, "metric" counts, "detail"
+		// does not, and a kind the CRD rejects does not count either.
 		declared := map[string]bool{}
+		details := map[string]bool{}
 		for _, output := range plugin.Spec.Outputs {
-			declared[output.Name] = true
+			switch output.Kind {
+			case "", "metric":
+				declared[output.Name] = true
+			case "detail":
+				details[output.Name] = true
+			}
 		}
-		var missing []string
+		var missing, asDetails []string
 		for _, expectation := range test.Spec.Expect {
 			if !declared[expectation.Metric] {
 				missing = append(missing, expectation.Metric)
+				if details[expectation.Metric] {
+					asDetails = append(asDetails, expectation.Metric)
+				}
 			}
 		}
 		if len(missing) > 0 {
 			expectations.Status, expectations.Reason = metav1.ConditionFalse, ReasonUndeclaredMetric
-			expectations.Message = "metrics not declared by Plugin " + plugin.Name + ": " + strings.Join(missing, ", ")
+			if len(asDetails) > 0 {
+				expectations.Message = "metrics not declared as metrics by Plugin " + plugin.Name + ": " + strings.Join(missing, ", ") +
+					" (declared as details: " + strings.Join(asDetails, ", ") + ")"
+			} else {
+				expectations.Message = "metrics not declared by Plugin " + plugin.Name + ": " + strings.Join(missing, ", ")
+			}
 		}
 	}
 	meta.SetStatusCondition(&status.Conditions, expectations)
