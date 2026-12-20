@@ -83,6 +83,18 @@ func (r *NodeHealthReconciler) reconcile(ctx context.Context, req ctrl.Request) 
 	if err := r.List(ctx, &tests); err != nil {
 		return err
 	}
+	// The cache answers a list in an order that changes from one reconcile
+	// to the next, and AddAction keeps the first action per key. Without an
+	// order of our own, two failing tests that claim the same taint key or
+	// label key would put a different value on the node each time, wake the
+	// whole engine through the node fingerprint (T18) and flip the
+	// InvalidAction events with it. By namespace and name, the plan, the
+	// checks and the events are the same on every reconcile and replica
+	// (issue #121); the first of a shared key is the lexically first
+	// namespace/name.
+	slices.SortFunc(tests.Items, func(a, b v1alpha1.NodeTest) int {
+		return cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Name, b.Name))
+	})
 
 	// The finished runs of this node, in every namespace: NodeHealth is
 	// cluster-scoped and the tests of several namespaces run on one node.
@@ -129,9 +141,8 @@ func (r *NodeHealthReconciler) reconcile(ctx context.Context, req ctrl.Request) 
 			status.LastEvaluatedTime = state.LastRunTime
 		}
 	}
-	slices.SortFunc(status.Checks, func(a, b v1alpha1.NodeCheckState) int {
-		return cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Name, b.Name))
-	})
+	// status.Checks is already in the order of the sorted tests: namespace,
+	// then name.
 
 	status.Kubelet = engine.KubeletState(&node)
 	status.Health, status.Reason, status.Message = engine.AssessHealth(
