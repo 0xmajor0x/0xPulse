@@ -63,6 +63,7 @@ const (
 const (
 	ReasonReady            = "Ready"
 	ReasonInvalidSchedule  = "InvalidSchedule"
+	ReasonInvalidTrigger   = "InvalidTrigger"
 	ReasonPluginNotFound   = "PluginNotFound"
 	ReasonNoTargetNodes    = "NoTargetNodes"
 	ReasonMetricsDeclared  = "MetricsDeclared"
@@ -177,25 +178,43 @@ func (r *NodeTestReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 	var events []nodeTestEvent
 
 	// The trigger annotation fires a run on every target node; the nonce
-	// makes run names deterministic, so a retried reconcile adds nothing.
+	// makes run names deterministic, so a retried reconcile adds nothing. A
+	// nonce longer than engine.MaxTriggerNonceBytes is refused before
+	// anything is created: no run, status.lastTrigger stays as it was, and
+	// the Ready condition says why (issue #128).
+	var triggerErr error
 	if nonce := test.Annotations[v1alpha1.AnnotationTrigger]; nonce != "" && nonce != status.LastTrigger {
-		created, err := r.createRuns(ctx, &test, targets, runs.Items, now, v1alpha1.TriggerByEvent, nonce, func(node string) string {
-			return engine.TriggerRunName(test.Name, node, nonce)
-		})
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		status.LastTrigger = nonce
-		log.Info("Triggered CheckRuns", "created", len(created), "nodes", len(targets))
-		if !test.Spec.Actions.DisableEvents {
-			// The count is the one of the attempt that will write the status:
-			// after a conflict it can be 0, because the retry finds the runs of
-			// its predecessor already created.
-			events = append(events, nodeTestEvent{
-				eventType: corev1.EventTypeNormal,
-				reason:    "Triggered",
-				message:   fmt.Sprintf("Created %d run(s) across %d target node(s) through the %s annotation", len(created), len(targets), v1alpha1.AnnotationTrigger),
+		if len(nonce) > engine.MaxTriggerNonceBytes {
+			triggerErr = fmt.Errorf("the %s annotation is %d bytes long, at most %d are taken",
+				v1alpha1.AnnotationTrigger, len(nonce), engine.MaxTriggerNonceBytes)
+			if !test.Spec.Actions.DisableEvents {
+				// The refusal is recorded with the other events of the
+				// reconcile, after the status write that carries it.
+				events = append(events, nodeTestEvent{
+					eventType: corev1.EventTypeWarning,
+					reason:    "TriggerRejected",
+					message:   truncateUTF8(triggerErr.Error(), 1000),
+				})
+			}
+		} else {
+			created, err := r.createRuns(ctx, &test, targets, runs.Items, now, v1alpha1.TriggerByEvent, nonce, func(node string) string {
+				return engine.TriggerRunName(test.Name, node, nonce)
 			})
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			status.LastTrigger = nonce
+			log.Info("Triggered CheckRuns", "created", len(created), "nodes", len(targets))
+			if !test.Spec.Actions.DisableEvents {
+				// The count is the one of the attempt that will write the status:
+				// after a conflict it can be 0, because the retry finds the runs of
+				// its predecessor already created.
+				events = append(events, nodeTestEvent{
+					eventType: corev1.EventTypeNormal,
+					reason:    "Triggered",
+					message:   fmt.Sprintf("Created %d run(s) across %d target node(s) through the %s annotation", len(created), len(targets), v1alpha1.AnnotationTrigger),
+				})
+			}
 		}
 	}
 
@@ -205,7 +224,7 @@ func (r *NodeTestReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 	states := nodeStates(targets, runs.Items, settings)
 	status.Summary = engine.Summarize(states)
 	status.Active = countActive(runs.Items)
-	setConditions(&status, &test, found, plugin, targets, scheduleErr)
+	setConditions(&status, &test, found, plugin, targets, scheduleErr, triggerErr)
 
 	listed, omitted := engine.TrimNodeStates(states)
 
@@ -430,8 +449,10 @@ func indexStates(states []v1alpha1.NodeState) map[string]v1alpha1.NodeState {
 	return index
 }
 
-// setConditions fills the Ready and Expectations conditions.
-func setConditions(status *v1alpha1.NodeTestStatus, test *v1alpha1.NodeTest, pluginFound bool, plugin *v1alpha1.Plugin, targets []string, scheduleErr error) {
+// setConditions fills the Ready and Expectations conditions. A triggerErr
+// that is not nil is the refusal of an oversized trigger nonce; it is
+// reported after an invalid schedule and before a missing Plugin.
+func setConditions(status *v1alpha1.NodeTestStatus, test *v1alpha1.NodeTest, pluginFound bool, plugin *v1alpha1.Plugin, targets []string, scheduleErr error, triggerErr error) {
 	ready := metav1.Condition{
 		Type:               ConditionReady,
 		Status:             metav1.ConditionTrue,
@@ -442,6 +463,8 @@ func setConditions(status *v1alpha1.NodeTestStatus, test *v1alpha1.NodeTest, plu
 	switch {
 	case scheduleErr != nil:
 		ready.Status, ready.Reason, ready.Message = metav1.ConditionFalse, ReasonInvalidSchedule, scheduleErr.Error()
+	case triggerErr != nil:
+		ready.Status, ready.Reason, ready.Message = metav1.ConditionFalse, ReasonInvalidTrigger, triggerErr.Error()
 	case !pluginFound:
 		ready.Status, ready.Reason, ready.Message = metav1.ConditionFalse, ReasonPluginNotFound,
 			"Plugin "+test.Spec.Plugin+" does not exist in namespace "+test.Namespace

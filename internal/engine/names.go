@@ -47,6 +47,13 @@ func RunName(test, node string, slot time.Time) string {
 	return buildName(test, node, fmt.Sprintf("%d", slot.Unix()))
 }
 
+// MaxTriggerNonceBytes caps the nodehealth.io/trigger annotation. A nonce
+// has to be new, not long - a UUID, a timestamp, a commit fits into 128
+// bytes - and the value is copied into status.lastTrigger and into the
+// annotation of every CheckRun the trigger fires, so an unbounded value
+// would be multiplied into the API server with it.
+const MaxTriggerNonceBytes = 128
+
 // TriggerRunName returns the name of the CheckRun created by the
 // nodehealth.io/trigger annotation. It is deterministic in the nonce, so
 // retrying a trigger creates the run once.
@@ -60,8 +67,9 @@ func TriggerRunName(test, node, nonce string) string {
 // run without the cron slot it belongs to is not: the engine always knows
 // the slot it named. A trigger run is named by the nonce the engine stamps
 // on it under AnnotationTrigger; the engine fires only on a non-empty
-// annotation, so a trigger run without a nonce on it is not one of its runs
-// either. The empty name pairs with ok == false.
+// annotation of at most MaxTriggerNonceBytes bytes, so a trigger run
+// without a nonce on it, or with one longer than the cap, is not one of its
+// runs either. The empty name pairs with ok == false.
 func NameOfEngineRun(spec v1alpha1.CheckRunSpec, annotations map[string]string) (string, bool) {
 	switch spec.Trigger {
 	case v1alpha1.TriggerSchedule:
@@ -71,7 +79,7 @@ func NameOfEngineRun(spec v1alpha1.CheckRunSpec, annotations map[string]string) 
 		return RunName(spec.Test, spec.Node, spec.ScheduledTime.Time), true
 	case v1alpha1.TriggerByEvent:
 		nonce := annotations[v1alpha1.AnnotationTrigger]
-		if nonce == "" {
+		if nonce == "" || len(nonce) > MaxTriggerNonceBytes {
 			return "", false
 		}
 		return TriggerRunName(spec.Test, spec.Node, nonce), true

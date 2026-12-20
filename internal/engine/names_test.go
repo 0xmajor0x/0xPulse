@@ -151,6 +151,28 @@ func TestNameOfEngineRun(t *testing.T) {
 			annotations: nil,
 		},
 		{
+			// A nonce has to be new, not long: the engine fires none longer
+			// than the cap, so a run that carries one is not shaped like a
+			// run of the engine either.
+			name:        "a nonce longer than the cap is not a run of the engine",
+			spec:        v1alpha1.CheckRunSpec{Test: "t", Node: "w1", Trigger: v1alpha1.TriggerByEvent},
+			annotations: map[string]string{v1alpha1.AnnotationTrigger: strings.Repeat("n", 129)},
+		},
+		{
+			name:        "a nonce of exactly the cap is named like any other",
+			spec:        v1alpha1.CheckRunSpec{Test: "t", Node: "w1", Trigger: v1alpha1.TriggerByEvent},
+			annotations: map[string]string{v1alpha1.AnnotationTrigger: strings.Repeat("n", 128)},
+			wantName:    TriggerRunName("t", "w1", strings.Repeat("n", 128)),
+			wantOK:      true,
+		},
+		{
+			// The cap counts bytes, not characters: 43 runes of three bytes
+			// are 129 bytes.
+			name:        "a multibyte nonce is counted in bytes",
+			spec:        v1alpha1.CheckRunSpec{Test: "t", Node: "w1", Trigger: v1alpha1.TriggerByEvent},
+			annotations: map[string]string{v1alpha1.AnnotationTrigger: strings.Repeat("日", 43)},
+		},
+		{
 			name:        "empty test and node are named like the engine names them",
 			spec:        v1alpha1.CheckRunSpec{Trigger: v1alpha1.TriggerByEvent},
 			annotations: map[string]string{v1alpha1.AnnotationTrigger: "n"},
