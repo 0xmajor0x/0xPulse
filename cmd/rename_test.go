@@ -54,7 +54,7 @@ const (
 	// allowance; the next line that starts with "## " closes it.
 	readmeRel          = "README.md"
 	runbookRel         = "docs/runbook.md"
-	runbookSectionHead = "## Removing an installation made before the rename"
+	runbookSectionHead = "## 6. Removing an installation made before the rename"
 )
 
 // forbiddenHits returns one message per violation of the rules of the

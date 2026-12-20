@@ -2,7 +2,8 @@
 
 A practical Day-2 guide for SREs: quick node diagnosis, a walkthrough of all the
 `status.reason` codes, operations on the run queue, PromQL for a dashboard and
-emergency operations on the taints/labels that the engine puts on nodes.
+emergency operations on the taints/labels that the engine puts on nodes, and how
+an installation made before the rename is removed (§6).
 
 **Engine objects** (all belong to the `nodehealth` category, each has a shortName):
 
@@ -560,7 +561,7 @@ spec:
 
 ---
 
-## Removing an installation made before the rename
+## 6. Removing an installation made before the rename
 
 The rename of the project changed the names of what gets installed from now on - the
 namespace `0xpulse-system`, the Kustomize prefix `0xpulse-`, the chart `charts/0xpulse` -
@@ -612,7 +613,6 @@ helm list -A                    # the CHART column names the chart of a release
 helm uninstall <release> -n <namespace>
 ```
 
-The CRDs stay: the former chart installed them from its `crds/` directory, Helm installs
-CRDs from there without tracking them and never deletes them on uninstall, and so do the
-custom resources - the release of the current chart upgrades the same CRDs and keeps every
-Plugin, NodeTest, CheckRun and NodeHealth.
+The CRDs stay: the former chart installed them from its `crds/` directory, Helm does not
+upgrade or delete a CRD from there, and the current chart carries the same four files;
+so does every Plugin, NodeTest, CheckRun and NodeHealth.
