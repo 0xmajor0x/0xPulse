@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"reflect"
 	"strings"
@@ -278,6 +279,79 @@ func TestNodeTestDerivesStatesFromHistoryAndPrunes(t *testing.T) {
 	default:
 		t.Error("no event for the node that started failing")
 	}
+}
+
+// A NodeTest with more targets than fit into the status keeps the failing
+// nodes and the first 1000 nodes by name, counts the ones it left out, and
+// reports the transitions of every target, listed or omitted (#80).
+func TestNodeTestKeepsStatusNodesUnderTheLimit(t *testing.T) {
+	ctx := context.Background()
+	const targets = 1002
+	name := func(i int) string { return fmt.Sprintf("n%04d", i) }
+	objects := make([]client.Object, 0, targets+2)
+	for i := range targets {
+		objects = append(objects, node(name(i), map[string]string{"pool": "big"}))
+	}
+	test := newTest("ns", "big", func(test *v1alpha1.NodeTest) {
+		test.Spec.NodeSelector = map[string]string{"pool": "big"}
+		test.Spec.DeferFirstRun = true
+	})
+	objects = append(objects, echoPlugin("ns"), test)
+	c := newClient(t, objects...)
+	// Every target is failing in the stored status, so the next reconcile
+	// reports a recovery for all of them, the omitted ones included.
+	test.Status.Nodes = make([]v1alpha1.NodeState, 0, targets)
+	for i := range targets {
+		test.Status.Nodes = append(test.Status.Nodes, v1alpha1.NodeState{Name: name(i), Verdict: v1alpha1.VerdictFail, Failing: true})
+	}
+	if err := c.Status().Update(ctx, test); err != nil {
+		t.Fatal(err)
+	}
+	r := &NodeTestReconciler{Client: c, Scheme: testScheme(), Recorder: record.NewFakeRecorder(targets + 16)}
+	key := types.NamespacedName{Namespace: "ns", Name: "big"}
+
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+
+	got := fetch(t, ctx, c, key, &v1alpha1.NodeTest{})
+	if len(got.Status.Nodes) != engine.MaxStatusNodes || got.Status.NodesListed != engine.MaxStatusNodes ||
+		got.Status.NodesOmitted != targets-engine.MaxStatusNodes {
+		t.Fatalf("listed %d of %d entries, omitted %d; want %d entries and %d omitted",
+			got.Status.NodesListed, len(got.Status.Nodes), got.Status.NodesOmitted, engine.MaxStatusNodes, targets-engine.MaxStatusNodes)
+	}
+	// The summary is derived from every target, the omitted ones included;
+	// no run finished, so all of them are unknown.
+	if got.Status.Summary.Total != targets || got.Status.Summary.Unknown != targets {
+		t.Errorf("summary = %+v, want total %d and unknown %d", got.Status.Summary, targets, targets)
+	}
+	// No node is failing any more, so the list is the first 1000 by name.
+	for i, state := range got.Status.Nodes {
+		if state.Name != name(i) {
+			t.Fatalf("nodes[%d] = %s, want %s", i, state.Name, name(i))
+		}
+	}
+
+	events := recorded(t, r.Recorder)
+	if len(events) != targets {
+		t.Fatalf("%d events, want one per target node (%d)", len(events), targets)
+	}
+	for i := range targets {
+		if !strings.Contains(events[i], "NodeRecovered Node "+name(i)) {
+			t.Errorf("event %d = %q, want the recovery of %s", i, events[i], name(i))
+		}
+	}
+
+	// Reconciling again changes nothing: the trim of the same history gives
+	// the same bytes (invariant 2).
+	version := got.ResourceVersion
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatalf("second Reconcile() error = %v", err)
+	}
+	if got = fetch(t, ctx, c, key, &v1alpha1.NodeTest{}); got.ResourceVersion != version {
+		t.Error("the second reconcile rewrote the status: the trim is not deterministic")
+	}
+	requireEvents(t, r.Recorder)
 }
 
 func TestCheckRunDispatchRespectsTheLimits(t *testing.T) {
