@@ -24,11 +24,21 @@ import (
 // runViewOf converts a finished CheckRun into the RunView the state of a node
 // is derived from, and reports whether the run says anything: a run that is
 // not final, or that is final without a finishedTime, is not history yet and
-// is left out. It is the one conversion the NodeTest controller and the
-// NodeHealth controller share; the nil Result of a run that did not come out
-// of a plugin is read through the nil check (T11).
+// is left out, and neither is a run that ended Error/TestNotFound (#109). It
+// is the one conversion the NodeTest controller and the NodeHealth controller
+// share; the nil Result of a run that did not come out of a plugin is read
+// through the nil check (T11).
 func runViewOf(run *v1alpha1.CheckRun) (engine.RunView, bool) {
 	if !run.Status.Phase.Final() || run.Status.FinishedTime == nil {
+		return engine.RunView{}, false
+	}
+	// A run that ended Error/TestNotFound is the history of no NodeTest,
+	// whichever test carries that name later (#109): it was refused because
+	// no NodeTest existed, or finished after its own was deleted. It has no
+	// owner, and a NodeTest created later under the same name is another
+	// test, not the owner it never got — the same hole that the adoption at
+	// dispatch closes for runs whose test exists.
+	if run.Status.Phase == v1alpha1.CheckRunError && run.Status.Reason == engine.ReasonTestNotFound {
 		return engine.RunView{}, false
 	}
 	var metrics map[string]float64

@@ -55,11 +55,35 @@ func wantOneState(t *testing.T, states []v1alpha1.NodeState) v1alpha1.NodeState 
 	return states[0]
 }
 
+// nodeHealthCheckOf runs the NodeHealth reconcile for the node and returns
+// the check the NodeHealth carries for the test t of the namespace ns, or nil
+// when there is none.
+func nodeHealthCheckOf(t *testing.T, ctx context.Context, c client.Client, nodeName string) *v1alpha1.NodeCheckState {
+	t.Helper()
+	r := &NodeHealthReconciler{Client: c, Scheme: testScheme(), Recorder: record.NewFakeRecorder(64)}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: nodeName}}); err != nil {
+		t.Fatalf("NodeHealth Reconcile() error = %v", err)
+	}
+	var health v1alpha1.NodeHealth
+	if err := c.Get(ctx, types.NamespacedName{Name: nodeName}, &health); err != nil {
+		t.Fatalf("getting NodeHealth %s: %v", nodeName, err)
+	}
+	for i := range health.Status.Checks {
+		check := &health.Status.Checks[i]
+		if check.Namespace == "ns" && check.Name == "t" {
+			return check
+		}
+	}
+	return nil
+}
+
 // TestNodeTestIgnoresARunRefusedForAMissingTest pins the rule that a run
 // refused with Error/TestNotFound is the history of no NodeTest (#109):
 // whichever NodeTest carries that name later is another test, and the orphan
-// run says nothing about its nodes. A run of any other reason stays history,
-// ownerless or not — the guard against dropping every ownerless error run.
+// run says nothing about its nodes — in the status of the NodeTest and, since
+// the conversion is shared, in the checks the NodeHealth derives from the
+// runs of a node. A run of any other reason stays history, ownerless or not —
+// the guard against dropping every ownerless error run.
 func TestNodeTestIgnoresARunRefusedForAMissingTest(t *testing.T) {
 	ctx := context.Background()
 	test := newTest("ns", "t", func(test *v1alpha1.NodeTest) { test.Spec.DeferFirstRun = true })
@@ -68,7 +92,9 @@ func TestNodeTestIgnoresARunRefusedForAMissingTest(t *testing.T) {
 
 	// The orphan finishes after the run that passed, so that on a manager
 	// without the rule it is the last run of the node and decides its state.
-	base := time.Now()
+	// The times are whole seconds: a status write stores metav1.Time at
+	// second precision, and the assertions compare the stored values.
+	base := time.Now().Truncate(time.Second)
 	okAt := base.Add(-2 * time.Minute)
 	orphanAt := base.Add(-time.Minute)
 
@@ -76,7 +102,7 @@ func TestNodeTestIgnoresARunRefusedForAMissingTest(t *testing.T) {
 		name         string
 		runs         func() []*v1alpha1.CheckRun
 		viaReconcile bool
-		check        func(t *testing.T, states []v1alpha1.NodeState, summary *v1alpha1.NodeTestSummary)
+		check        func(t *testing.T, states []v1alpha1.NodeState, summary *v1alpha1.NodeTestSummary, health *v1alpha1.NodeCheckState)
 	}{
 		{
 			name: "next to a passed run the orphan is no history",
@@ -86,7 +112,7 @@ func TestNodeTestIgnoresARunRefusedForAMissingTest(t *testing.T) {
 					orphanRun("orphan", engine.ReasonTestNotFound, testNotFoundMessage, orphanAt),
 				}
 			},
-			check: func(t *testing.T, states []v1alpha1.NodeState, _ *v1alpha1.NodeTestSummary) {
+			check: func(t *testing.T, states []v1alpha1.NodeState, _ *v1alpha1.NodeTestSummary, _ *v1alpha1.NodeCheckState) {
 				state := wantOneState(t, states)
 				if state.Verdict != v1alpha1.VerdictPass || state.ConsecutiveSuccesses != 1 || state.Failing {
 					t.Errorf("verdict = %q, successes = %d, failing = %t, want one passed run: Pass, streak 1, not failing",
@@ -108,7 +134,8 @@ func TestNodeTestIgnoresARunRefusedForAMissingTest(t *testing.T) {
 					orphanRun("orphan", engine.ReasonTestNotFound, testNotFoundMessage, orphanAt),
 				}
 			},
-			check: func(t *testing.T, states []v1alpha1.NodeState, _ *v1alpha1.NodeTestSummary) {
+			viaReconcile: true,
+			check: func(t *testing.T, states []v1alpha1.NodeState, summary *v1alpha1.NodeTestSummary, health *v1alpha1.NodeCheckState) {
 				state := wantOneState(t, states)
 				if state.Verdict != "" || state.LastRunTime != nil || state.Failing {
 					t.Errorf("verdict = %q, lastRunTime = %v, failing = %t, want an empty state",
@@ -117,6 +144,18 @@ func TestNodeTestIgnoresARunRefusedForAMissingTest(t *testing.T) {
 				if state.LastRun != "" || state.Reason != "" || state.Summary != "" {
 					t.Errorf("lastRun = %q, reason = %q, summary = %q, want nothing of the orphan",
 						state.LastRun, state.Reason, state.Summary)
+				}
+				if summary == nil || summary.Error != 0 {
+					t.Errorf("summary = %+v, want error 0", summary)
+				}
+				// The same rule in the NodeHealth: the check of the test on the
+				// node carries no verdict of the orphan.
+				if health == nil {
+					t.Fatal("the NodeHealth carries no check for the test")
+				}
+				if health.Verdict != "" || health.LastRunTime != nil {
+					t.Errorf("the check of the NodeHealth = verdict %q, lastRunTime %v; want an empty verdict and no last run",
+						health.Verdict, health.LastRunTime)
 				}
 			},
 		},
@@ -129,7 +168,7 @@ func TestNodeTestIgnoresARunRefusedForAMissingTest(t *testing.T) {
 				}
 			},
 			viaReconcile: true,
-			check: func(t *testing.T, states []v1alpha1.NodeState, summary *v1alpha1.NodeTestSummary) {
+			check: func(t *testing.T, states []v1alpha1.NodeState, summary *v1alpha1.NodeTestSummary, health *v1alpha1.NodeCheckState) {
 				state := wantOneState(t, states)
 				if state.Verdict != v1alpha1.VerdictPass {
 					t.Errorf("verdict = %q, want Pass", state.Verdict)
@@ -140,6 +179,15 @@ func TestNodeTestIgnoresARunRefusedForAMissingTest(t *testing.T) {
 				if summary.Error != 0 || summary.Pass != 1 {
 					t.Errorf("summary = pass %d, error %d; want pass 1, error 0", summary.Pass, summary.Error)
 				}
+				// The NodeHealth derives the check from the same runs: the
+				// orphan decides nothing there either.
+				if health == nil {
+					t.Fatal("the NodeHealth carries no check for the test")
+				}
+				if health.Verdict != v1alpha1.VerdictPass || health.LastRunTime == nil || !health.LastRunTime.Time.Equal(okAt) {
+					t.Errorf("the check of the NodeHealth = verdict %q, lastRunTime %v; want the passed run, not the orphan",
+						health.Verdict, health.LastRunTime)
+				}
 			},
 		},
 		{
@@ -149,7 +197,7 @@ func TestNodeTestIgnoresARunRefusedForAMissingTest(t *testing.T) {
 					orphanRun("orphan", engine.ReasonPluginNotFound, pluginGoneMessage, orphanAt),
 				}
 			},
-			check: func(t *testing.T, states []v1alpha1.NodeState, _ *v1alpha1.NodeTestSummary) {
+			check: func(t *testing.T, states []v1alpha1.NodeState, _ *v1alpha1.NodeTestSummary, _ *v1alpha1.NodeCheckState) {
 				state := wantOneState(t, states)
 				if state.Verdict != v1alpha1.VerdictError || state.Reason != engine.ReasonPluginNotFound || state.LastRun != "orphan" {
 					t.Errorf("verdict = %q, reason = %q, lastRun = %q; want the run as history, verdict Error",
@@ -175,14 +223,14 @@ func TestNodeTestIgnoresARunRefusedForAMissingTest(t *testing.T) {
 				if err := c.Get(ctx, key, &updated); err != nil {
 					t.Fatal(err)
 				}
-				tc.check(t, updated.Status.Nodes, &updated.Status.Summary)
+				tc.check(t, updated.Status.Nodes, &updated.Status.Summary, nodeHealthCheckOf(t, ctx, c, "n1"))
 				return
 			}
 			runs := make([]v1alpha1.CheckRun, 0, len(fixtures))
 			for _, run := range fixtures {
 				runs = append(runs, *run)
 			}
-			tc.check(t, nodeStates([]string{"n1"}, runs, engine.SettingsOf(test)), nil)
+			tc.check(t, nodeStates([]string{"n1"}, runs, engine.SettingsOf(test)), nil, nil)
 		})
 	}
 }

@@ -136,8 +136,10 @@ func TestANodeTestCreatedLaterDoesNotInheritAnOrphanRun(t *testing.T) {
 			runName, fresh.Status.Phase, fresh.Status.Reason, engine.ReasonTestNotFound)
 	}
 
-	// The NodeHealth of the node aggregates the test through the entry the
-	// NodeTest status carries; the wait polls until that aggregation is in.
+	// The NodeHealth of the node derives the check of the test from the
+	// finished runs of the node through the same conversion (issue #90), so
+	// the orphan decides nothing there either; the wait polls until the
+	// aggregation has arrived.
 	healthKey := types.NamespacedName{Name: w1}
 	var health nodehealthv1alpha1.NodeHealth
 	desc := "NodeHealth " + w1 + " to carry the check of NodeTest " + test + " with an empty verdict"
