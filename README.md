@@ -730,6 +730,8 @@ Applies when the node already has an active (`Pending` or `Running`) run of *thi
 | `Replace` | The active run is deleted, a new one is created. |
 | `Allow` | One more run is created. |
 
+A trigger annotation that fires in the same reconcile that schedules a cron slot is judged against the run of that slot: `Forbid` skips the trigger (the nonce is consumed anyway), `Replace` deletes the run of the slot, `Allow` creates both.
+
 ### suspend
 
 `spec.suspend: true` stops scheduling: no new cron runs are created, `status.nextScheduleTime` is empty. Active runs continue, the node status and the actions do not change, and the trigger annotation still works. After it is lifted, one catch-up is made for the most recent missed slot (within `startingDeadlineSeconds`).
