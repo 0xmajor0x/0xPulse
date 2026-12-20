@@ -639,7 +639,7 @@ Fields with zero values (`unschedulable: false`, `errored: 0`, `failing: false`,
 | `nodehealth.io/check-run` | plugin Pod | Name of the `CheckRun` |
 | `nodehealth.io/trigger` (label) | plugin Pod | `Schedule` / `Trigger` / `Manual` |
 | `app.kubernetes.io/managed-by` | plugin Pod | `node-health-engine` |
-| `nodehealth.io/trigger` (annotation) | `NodeTest` | Nonce for an ad-hoc run; a new value ≠ `status.lastTrigger` starts the test |
+| `nodehealth.io/trigger` (annotation) | `NodeTest` | Nonce for an ad-hoc run; a new value ≠ `status.lastTrigger` starts the test. At most 128 bytes (`engine.MaxTriggerNonceBytes`, counted in bytes); a longer value is refused |
 
 The label value is validated as a label value (≤63 characters, valid characters). On the plugin Pod a label with an invalid value is not added at all, while on a `CheckRun` and a `NodeHealth` such a label stays with an empty value.
 
@@ -647,12 +647,12 @@ The label value is validated as a label value (≤63 characters, valid character
 
 | Object | Condition | `True` when | `False`, reason |
 |---|---|---|---|
-| `NodeTest` | `Ready` | runs are scheduled | `InvalidSchedule` (the schedule did not parse), `PluginNotFound`, `NoTargetNodes` |
+| `NodeTest` | `Ready` | runs are scheduled | `InvalidSchedule` (the schedule did not parse), `InvalidTrigger` (the `nodehealth.io/trigger` nonce is longer than 128 bytes), `PluginNotFound`, `NoTargetNodes` |
 | `NodeTest` | `Expectations` | every expectation uses a declared metric | `UndeclaredMetric` (`expect` names a metric that is absent from the plugin's `spec.outputs`; checked only if the plugin declares `outputs`) |
 | `Plugin` | `Ready` | reason `Accepted` - the plugin can be used by NodeTests | never set to `False` |
 | `NodeHealth` | - | the `conditions` field is reserved, the engine does not fill it | - |
 
-`Ready=False` on a `NodeTest` is a diagnostic signal, not a lock: with `PluginNotFound` runs are still created and fail at dispatch with `PluginNotFound` (`Error`), with `NoTargetNodes` there is nothing to create, and with `InvalidSchedule` the schedule does not work.
+`Ready=False` on a `NodeTest` is a diagnostic signal, not a lock: with `PluginNotFound` runs are still created and fail at dispatch with `PluginNotFound` (`Error`), with `NoTargetNodes` there is nothing to create, and with `InvalidSchedule` the schedule does not work. With `InvalidTrigger` only the trigger is refused: no run is created for the oversized nonce, `status.lastTrigger` stays as it was, and the test keeps scheduling its slots.
 
 ### Events
 
@@ -662,12 +662,13 @@ The label value is validated as a label value (≤63 characters, valid character
 | `NodeTest` | `NodeCheckFailed` | Warning | The node became `failing`. |
 | `NodeTest` | `NodeRecovered` | Normal | A `failing` node stopped being `failing`. |
 | `NodeTest` | `Triggered` | Normal | The `nodehealth.io/trigger` annotation fired. |
+| `NodeTest` | `TriggerRejected` | Warning | The `nodehealth.io/trigger` annotation is longer than 128 bytes; nothing was created and `status.lastTrigger` stays as it was. Suppressed by `spec.actions.disableEvents` like `Triggered`. |
 | `NodeHealth` | `NodeHealthy` | Normal | `status.health` became `Healthy`. |
 | `NodeHealth` | `NodeDegraded`, `NodeUnhealthy`, `NodeUnknown` | Warning | `status.health` became the corresponding value. The event is emitted only on a health *change*, not on the first evaluation. |
 | `NodeHealth` | `InvalidAction` | Warning | A test action was skipped because of an invalid label/taint value; the event repeats on every reconcile until the cause is fixed. |
 | `Plugin` | `PluginUpdated` | Normal | `spec.pod.image` changed; the next `CheckRun` runs with the new image. |
 
-`spec.actions.disableEvents: true` on a `NodeTest` suppresses `NodeCheckFailed`, `NodeRecovered` and `Triggered` of that test. It does not turn off the Warning for an unsuccessful `CheckRun`.
+`spec.actions.disableEvents: true` on a `NodeTest` suppresses `NodeCheckFailed`, `NodeRecovered`, `Triggered` and `TriggerRejected` of that test. It does not turn off the Warning for an unsuccessful `CheckRun`.
 
 The transition events only cover the nodes the status lists: a test with `nodesOmitted` above zero records no `NodeCheckFailed` and no `NodeRecovered` for the nodes it leaves out, in neither direction - their state shows in `status.summary` and in the `NodeHealth` of the node. The same holds for a target that joins while nodes are omitted: it is reported only once the status has room for it again.
 
@@ -693,7 +694,7 @@ The transition events only cover the nodes the status lists: a test with `nodesO
 | `PluginNotFound` | `Error` | The `Plugin` the test refers to does not exist. |
 | `InvalidParams` | `Error` | `spec.params` could not be parsed as an object. |
 | `NodeNotTargeted` | `Error` | Only with `--manual-runs-targets-only`: a manual `CheckRun` names a node its `NodeTest` does not target (`excludeNodes`, a control-plane node while `includeControlPlane` is `false`, a `nodeSelector` miss) or a node the engine does not know. |
-| `NotEngineMade` | `Error` | Only with `--manual-runs-targets-only`: the run claims `spec.trigger: Schedule` or `Trigger` but is not shaped like one the engine makes - a scheduled run without the name `<test>.<node>.<slot unix>` from its `spec.scheduledTime`, or a trigger run without the name `<test>.<node>.trg-<hash nonce>` for its `nodehealth.io/trigger` annotation. It takes no capacity and gets no Pod. |
+| `NotEngineMade` | `Error` | Only with `--manual-runs-targets-only`: the run claims `spec.trigger: Schedule` or `Trigger` but is not shaped like one the engine makes - a scheduled run without the name `<test>.<node>.<slot unix>` from its `spec.scheduledTime`, a trigger run without the name `<test>.<node>.trg-<hash nonce>` for its `nodehealth.io/trigger` annotation, or a trigger run whose nonce is longer than 128 bytes, which the engine refuses and fires no run of. It takes no capacity and gets no Pod. |
 | `ImagePullBackOff`, `InvalidImageName`, `ErrImageNeverPull`, `CreateContainerConfigError`, `CreateContainerError` | `Error` | The container is in one of these waiting states: they do not resolve on their own, so the run fails immediately instead of waiting for the timeout. |
 
 `TestNotFound`, `NodeNotTargeted`, `NotEngineMade`, `PluginNotFound` and `InvalidParams` are detected at dispatch - in these cases no Pod is created at all (the two target reasons only with `--manual-runs-targets-only`). `InvalidOutput` also occurs when the plugin returned more than 128 metrics or a metric name longer than 128 characters. Longer text is cut instead of rejected: `summary` to 512 bytes, `details` to the first 32 entries with every text field cut at 256 bytes. The explanation of the reasons and what to do is in [docs/runbook.md](docs/runbook.md).
@@ -754,7 +755,7 @@ The file has no namespace - specify the one where the `NodeTest` from `spec.test
 kubectl annotate nhtest <name> -n <namespace> nodehealth.io/trigger=<nonce> --overwrite
 ```
 
-The value is a nonce: every new value (≠ `status.lastTrigger`) creates one `CheckRun` per node with the deterministic name `<test>.<node>.trg-<hash nonce>`, so reprocessing the same value adds nothing. A caveat with `concurrencyPolicy: Forbid` (the default): on a node where the previous run of the test is still active the trigger is skipped, although the nonce value is already considered processed - wait for the previous run to finish or use a manual `CheckRun` on the specific node.
+The value is a nonce: every new value (≠ `status.lastTrigger`) creates one `CheckRun` per node with the deterministic name `<test>.<node>.trg-<hash nonce>`, so reprocessing the same value adds nothing. The nonce is a value that has to be new, not long: it is capped at 128 bytes (`engine.MaxTriggerNonceBytes`, counted in bytes, so multibyte values count by their UTF-8 encoding). A longer value is refused before anything is created: no run, `status.lastTrigger` stays as it was, the test keeps scheduling its slots, `Ready=False` with reason `InvalidTrigger` names the byte count, and one `TriggerRejected` event records the refusal (not sent when `spec.actions.disableEvents` is on). A caveat with `concurrencyPolicy: Forbid` (the default): on a node where the previous run of the test is still active the trigger is skipped, although the nonce value is already considered processed - wait for the previous run to finish or use a manual `CheckRun` on the specific node.
 
 Run names are always deterministic: the scheduled run of a slot is called `<test>.<node>.<slot unix time>` (for example `taints.nhe-worker.1797703200`), so a repeated reconcile of the same slot runs into `AlreadyExists` and duplicates nothing. The parts of the name are reduced to DNS labels (lowercase, letters, digits, hyphens), and if something was lost on the way, a hash suffix is added to the name, so `Node_1` and `Node-1` do not collide.
 
