@@ -1,0 +1,43 @@
+# Dependabot opens dependency pull requests: one ecosystem for the Go module,
+# one for the actions the workflows use, both weekly on Monday. Updates carry
+# the `dependencies` label and the commit prefix chore(deps).
+#
+# No `docker` ecosystem on purpose: the base images of the Dockerfiles
+# (gcr.io/distroless/static-debian12:nonroot) are tagged by variant, not by
+# version, so Dependabot has no version to bump.
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore(deps)"
+    labels:
+      - dependencies
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore(deps)"
+    labels:
+      - dependencies
+    groups:
+      # The actions of dependabot itself update on their own, ...
+      dependabot:
+        applies-to: version-updates
+        patterns:
+          - "dependabot/*"
+      # ... and every other action the workflows use lands in one pull
+      # request (a dependency is assigned to the first group that matches
+      # it, so this catch-all stays last).
+      workflows:
+        applies-to: version-updates
+        patterns:
+          - "*"

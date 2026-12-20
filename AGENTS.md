@@ -811,3 +811,9 @@ Re-read on 2026-12-20 by reading files only. What is marked "carried over" comes
   fixed), exporting the kind logs on failure. The workflows run on `pull_request` and
   on `push` to `main` only (issue #16). A push to the base branch or a retarget does
   not re-run the checks of a pull request; a rebase and push of its head branch does.
+  `dependabot.yml` opens dependency pull requests weekly on Monday (gomod and
+  github-actions, label `dependencies`, prefix `chore(deps)`, the action updates
+  grouped into one pull request), `test.yml` runs `govulncheck` after the unit tests
+  on every pull request, and `dependencies.yml` reports vulnerabilities and
+  `go mod tidy -diff` drift once a day as the issue
+  `Dependency report: vulnerabilities or drift`.

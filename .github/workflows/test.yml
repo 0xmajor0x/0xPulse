@@ -40,3 +40,15 @@ jobs:
       # build tag and need a kind cluster: they run in test-e2e.yml.
       - name: Run unit tests
         run: go test -race -count=1 ./...
+
+      # Fails the pull request whose code calls a function with a known
+      # vulnerability. govulncheck fetches its database from vuln.go.dev, so
+      # this step needs the network; CI has it. The binary is installed with
+      # GOBIN outside the module tree and the pinned @version form, so neither
+      # go.mod nor go.sum of this repository is touched.
+      - name: Vulnerable functions
+        env:
+          GOBIN: /tmp/nhe-govulncheck
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          /tmp/nhe-govulncheck/govulncheck ./...
