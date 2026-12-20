@@ -636,9 +636,18 @@ func (r *CheckRunReconciler) refreshActive(ctx context.Context) {
 }
 
 // record exports the outcome of a finalised run to Prometheus and Events.
+// Every path that makes a run final calls it once, after the status write
+// succeeded, so a run counts exactly once no matter how it ended: also a run
+// refused at dispatch, which never started and carries no duration (#29). A
+// second pass over a run the cache still lists as Pending counts nothing,
+// because its stale write ends in a conflict (T8).
 func (r *CheckRunReconciler) record(run *v1alpha1.CheckRun) {
 	if run.Status.Duration != nil {
 		engine.ObserveRun(run, string(run.Spec.Trigger), run.Status.Duration.Seconds())
+	} else {
+		// The run never started: it counts all the same, only the duration
+		// histogram is for runs that started.
+		engine.CountRun(run, string(run.Spec.Trigger))
 	}
 	if run.Status.Phase != v1alpha1.CheckRunSucceeded && r.Recorder != nil {
 		r.Recorder.Eventf(run, corev1.EventTypeWarning, run.Status.Reason, "%s", truncateUTF8(run.Status.Message, 1000))

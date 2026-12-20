@@ -27,14 +27,15 @@ const (
 	metricsPrefix  = "node_health_engine_"
 	labelNamespace = "namespace"
 	labelNode      = "node"
+	labelReason    = "reason"
 	labelTest      = "test"
 )
 
 var (
 	checkRunsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: metricsPrefix + "check_runs_total",
-		Help: "CheckRuns that reached a final phase, by phase.",
-	}, []string{labelNamespace, labelTest, labelNode, "trigger", "phase"})
+		Help: "CheckRuns that reached a final phase, by phase and reason.",
+	}, []string{labelNamespace, labelTest, labelNode, "trigger", "phase", labelReason})
 	checkRunDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    metricsPrefix + "check_run_duration_seconds",
 		Help:    "Time from dispatch to the final phase of a CheckRun.",
@@ -86,9 +87,17 @@ func ObserveDispatch(run *v1alpha1.CheckRun, waited float64) {
 	checkRunQueue.WithLabelValues(run.Namespace, run.Spec.Test).Observe(waited)
 }
 
-// ObserveRun records a run that reached its final phase.
+// CountRun counts a run that reached its final phase, by phase and reason.
+// Every final run goes through it exactly once, also a run refused at
+// dispatch that never started and carries no duration.
+func CountRun(run *v1alpha1.CheckRun, trigger string) {
+	checkRunsTotal.WithLabelValues(run.Namespace, run.Spec.Test, run.Spec.Node, trigger, string(run.Status.Phase), run.Status.Reason).Inc()
+}
+
+// ObserveRun records a run that started and reached its final phase: it
+// counts the run and observes how long it took.
 func ObserveRun(run *v1alpha1.CheckRun, trigger string, duration float64) {
-	checkRunsTotal.WithLabelValues(run.Namespace, run.Spec.Test, run.Spec.Node, trigger, string(run.Status.Phase)).Inc()
+	CountRun(run, trigger)
 	checkRunDuration.WithLabelValues(run.Namespace, run.Spec.Test, run.Spec.Node).Observe(duration)
 }
 
