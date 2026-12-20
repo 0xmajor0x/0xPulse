@@ -913,3 +913,21 @@ Re-read on 2026-12-20 by reading files only. What is marked "carried over" comes
   on every pull request, and `dependencies.yml` reports vulnerabilities and
   `go mod tidy -diff` drift once a day as the issue
   `Dependency report: vulnerabilities or drift`.
+- Kubernetes support matrix: `hack/k8s-versions.txt` holds one line per supported
+  minor (`<minor> <kind node image>`, oldest first), the rule being the three most
+  recent minors upstream maintains (version skew policy; stable is resolved from
+  `https://dl.k8s.io/release/stable.txt`). `hack/k8s-versions.sh image <minor>` and
+  `hack/k8s-versions.sh minors` read it. The e2e workflow runs one
+  `Run on kind (<minor>)` job per minor; locally `make e2e KIND_NODE_IMAGE=<image>`
+  picks one (`kind create cluster --image`; `hack/e2e.sh` logs
+  `==> Kubernetes <gitVersion> on cluster <name>` before the suite).
+- kind node images and binaries: `kindest/node` has no image for 1.38, so the file
+  lists `gcr.io/k8s-staging-kind/node:v1.38.0`, the staging image kind `main`
+  declares as its default since commit `e0225587c286c597798d06d9603b54597f07cc84`.
+  Every CI leg runs the same kind binary, the release v0.33.0: it created a Ready
+  three-node cluster from that staging image (server `v1.38.0`, verified locally on
+  2026-12-20), so no kind built from `main` is needed until a kind release ships a
+  `kindest/node` image for 1.38. The scheduled workflow `k8s-matrix-drift.yml`
+  (daily 03:17 UTC) compares the file with the minors derived from `stable.txt` and
+  opens or updates the issue `Kubernetes support matrix is behind upstream` on
+  drift; it never fails.

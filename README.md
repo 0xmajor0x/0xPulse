@@ -30,6 +30,7 @@ Documentation: [Architecture](docs/architecture.md) | [Plugin contract](docs/plu
 - [Built-in taints plugin](#built-in-taints-plugin)
 - [Observability and Prometheus metrics](#observability-and-prometheus-metrics)
 - [Writing your own plugin](#writing-your-own-plugin)
+- [Supported Kubernetes versions](#supported-kubernetes-versions)
 - [Development and testing](#development-and-testing)
 
 ## What it is
@@ -1145,6 +1146,22 @@ go run ./plugins/taints --node <node-name> --kubeconfig ~/.kube/config --params 
 ```
 
 The example above reads `/host/proc/uptime` - that path exists only inside the Pod (a hostPath volume), so locally it exits with code `2` as expected; to debug such plugins locally, make the path configurable or read the node through the API as `plugins/taints` does.
+
+## Supported Kubernetes versions
+
+Upstream Kubernetes maintains the three most recent minor releases ([version skew policy](https://kubernetes.io/docs/releases/version-skew-policy/)); the engine supports the same three, and the integration suite runs on every one of them. The list lives in `hack/k8s-versions.txt`, one line per minor, oldest first (`<minor> <kind node image>`); as of 2026-12-20 (upstream stable `v1.38.0`):
+
+```text
+1.36 kindest/node:v1.36.4
+1.37 kindest/node:v1.37.0
+1.38 gcr.io/k8s-staging-kind/node:v1.38.0
+```
+
+`kindest/node` has no image for 1.38 yet: the file lists the staging image that kind `main` declares as its default since commit `e0225587` (`gcr.io/k8s-staging-kind/node:v1.38.0`). Every leg of CI runs the same kind binary, the release v0.33.0: it created a Ready three-node cluster from that staging image (server `v1.38.0`) when this matrix was set up, so no kind built from `main` is needed until a kind release ships a `kindest/node` image for 1.38.
+
+Where it is tested: the e2e workflow (`.github/workflows/test-e2e.yml`) reads the file and runs one `Run on kind (<minor>)` job per minor - cluster, images, deploy and the full integration suite - on every pull request and every push to `main`; the log of each leg carries the server version (`hack/e2e.sh` prints `==> Kubernetes <gitVersion> on cluster <name>` before the suite). Locally, one minor is chosen with `make e2e KIND_NODE_IMAGE=<image>` (or `make kind-up KIND_NODE_IMAGE=<image>` for a cluster you keep); `hack/k8s-versions.sh image <minor>` prints the image of a minor, `hack/k8s-versions.sh minors` the minors.
+
+How the list is kept current: the scheduled workflow `k8s-matrix-drift.yml` (daily at 03:17 UTC, and on `workflow_dispatch`) resolves the stable version from `https://dl.k8s.io/release/stable.txt`, derives the three minors upstream supports, and when they differ from the file opens - or updates with a comment - the issue `Kubernetes support matrix is behind upstream` holding both lists and the fix. The workflow never fails: the issue is the signal.
 
 ## Development and testing
 

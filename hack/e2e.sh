@@ -127,6 +127,11 @@ fi
 echo "==> Waiting for controller manager rollout in $SYSTEM_NAMESPACE"
 kubectl -n "$SYSTEM_NAMESPACE" rollout status deploy/node-health-engine-controller-manager --timeout=120s
 
+# Name the API server this run targets: one line that the log of every e2e
+# and matrix run carries, so a scenario that fails names the version it ran on.
+server_version="$(kubectl version -o json 2>/dev/null | jq -r '.serverVersion.gitVersion // "unknown"' 2>/dev/null || true)"
+echo "==> Kubernetes ${server_version:-unknown} on cluster $KIND_CLUSTER"
+
 echo "==> Running integration test suite"
 set +e
 INTEGRATION_NAMESPACE="$INTEGRATION_NAMESPACE" \
