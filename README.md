@@ -417,7 +417,7 @@ The `value` of a taint and of a label must match the pattern of a valid label va
 
 Each element of `status.nodes[]`: `name`, `verdict` (`Pass` / `Fail` / `Error`, empty - there were no runs yet), `failing`, `consecutiveFailures`, `consecutiveSuccesses`, `since` (when the current verdict streak began), `lastRunTime`, `lastRun`, `reason`, `summary`, `metrics` (the values of the latest run).
 
-On a large cluster a NodeTest keeps `nodes[]` at 1000 entries - the failing nodes first, then the rest by name - because a bigger status stops fitting into one API request; `summary` still counts every target, `nodesListed` and `nodesOmitted` say how the list is cut. For a node without an entry, its `CheckRun`s (label `nodehealth.io/node=<name>`) carry its runs; the `NodeHealth` of the node reports only the tests that list it.
+On a large cluster a NodeTest keeps `nodes[]` at 1000 entries - the failing nodes first, then the rest by name - because a bigger status stops fitting into one API request; `summary` still counts every target, `nodesListed` and `nodesOmitted` say how the list is cut. The report is only a report: the `NodeHealth` of every node carries every test that targets it, listed or not, derived from the finished runs of the node; a node without an entry reads its runs from its `CheckRun`s (label `nodehealth.io/node=<name>`).
 
 After a change to a `Plugin`, wait for `observedPluginResourceVersion` to equal the `resourceVersion` the `Plugin` has at that moment, not the one the update returned: right after a change of the spec the Plugin controller writes the status of the `Plugin`, which moves its `resourceVersion` on.
 
