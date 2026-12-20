@@ -1139,6 +1139,9 @@ func TestManualRunTriggerIdempotencyHistoryGCAndPluginHotSwap(t *testing.T) {
 	// it, the NodeTest becomes its controller owner, so deleting the NodeTest
 	// takes the manual run with it like a scheduled one: no run outlives its
 	// test to feed the history of a test created later under the same name.
+	// The ownership is asserted on a fresh read with a deadline, not on the
+	// snapshot waitForRunFinal returned.
+	rManual = waitForRunOwner(t, rManual, defaultWaitTimeout)
 	var hotswap nodehealthv1alpha1.NodeTest
 	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: "hotswap"}, &hotswap); err != nil {
 		t.Fatal(err)

@@ -231,7 +231,10 @@ func TestManualRunTargetsOnly(t *testing.T) {
 	requireNoPluginPod(t, refused)
 	requireRunEvent(t, refused, engine.ReasonNodeNotTargeted)
 	// A refused run is a record of its NodeTest all the same: it goes when
-	// the test goes.
+	// the test goes. The ownership is asserted on a fresh read, not on the
+	// snapshot waitForRunFinal returned: that snapshot can fall between the
+	// refusal write and the owner patch that follows it.
+	refused = waitForRunOwner(t, refused, defaultWaitTimeout)
 	var nt nodehealthv1alpha1.NodeTest
 	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: test}, &nt); err != nil {
 		t.Fatalf("getting NodeTest %s: %v", test, err)
@@ -292,6 +295,11 @@ func TestManualRunTargetsOnly(t *testing.T) {
 	}
 	requireNoPluginPod(t, forgedScheduled)
 	requireRunEvent(t, forgedScheduled, engine.ReasonNotEngineMade)
+	forgedScheduled = waitForRunOwner(t, forgedScheduled, defaultWaitTimeout)
+	if !metav1.IsControlledBy(forgedScheduled, &nt) {
+		t.Errorf("ownerReferences of the forged scheduled run = %+v, want the NodeTest as controller",
+			forgedScheduled.OwnerReferences)
+	}
 
 	// The same for a run that claims a trigger without carrying the nonce and
 	// the name of one.
@@ -308,6 +316,11 @@ func TestManualRunTargetsOnly(t *testing.T) {
 	}
 	requireNoPluginPod(t, forgedTrigger)
 	requireRunEvent(t, forgedTrigger, engine.ReasonNotEngineMade)
+	forgedTrigger = waitForRunOwner(t, forgedTrigger, defaultWaitTimeout)
+	if !metav1.IsControlledBy(forgedTrigger, &nt) {
+		t.Errorf("ownerReferences of the forged trigger run = %+v, want the NodeTest as controller",
+			forgedTrigger.OwnerReferences)
+	}
 
 	// The run the engine fires itself through a fresh nonce passes the
 	// identity check: it carries the nonce and the name the engine gives it.
@@ -331,6 +344,80 @@ func TestManualRunTargetsOnly(t *testing.T) {
 	// thing the scenario does; the cleanup repeats it only when an
 	// assertion above failed.
 	restore(false)
+}
+
+// TestAFinalRunWithoutOwnerIsAdoptedAgain proves on the real API server what
+// the unit tests pin on the fake client: a run that is already final and has
+// lost its controller owner gets it back. The owner patch that follows a
+// refusal is best effort, and a final run is never active, so the executor
+// would never repeat it; the reconcile that the writes woke adopts the run
+// once more as long as its NodeTest exists. Against a manager without that
+// path the owner never comes back and the last wait ends at its deadline.
+func TestAFinalRunWithoutOwnerIsAdoptedAgain(t *testing.T) {
+	ctx := context.Background()
+	w1 := readyWorkerNodes(t)[0]
+	const test = "adopt-final"
+
+	createPlugin(t, &nodehealthv1alpha1.Plugin{
+		ObjectMeta: metav1.ObjectMeta{Name: test},
+		Spec: nodehealthv1alpha1.PluginSpec{
+			Pod: nodehealthv1alpha1.PluginPod{
+				Image:   busyboxImage,
+				Command: []string{"sh", "-c"},
+				Args:    []string{`echo '{"status":"Pass","summary":"ok","metrics":{"up":1}}'`},
+			},
+		},
+	})
+	createNodeTest(t, &nodehealthv1alpha1.NodeTest{
+		ObjectMeta: metav1.ObjectMeta{Name: test},
+		Spec: nodehealthv1alpha1.NodeTestSpec{
+			Plugin:              test,
+			Schedule:            "@every 1h",
+			DeferFirstRun:       true,
+			IncludeControlPlane: boolPtr(false),
+		},
+	})
+
+	const name = test + "-manual"
+	createCheckRun(t, &nodehealthv1alpha1.CheckRun{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec: nodehealthv1alpha1.CheckRunSpec{
+			Test:    test,
+			Node:    w1,
+			Trigger: nodehealthv1alpha1.TriggerManual,
+		},
+	})
+	run := waitForRunFinal(t, name, defaultWaitTimeout)
+	if run.Status.Phase != nodehealthv1alpha1.CheckRunSucceeded {
+		t.Fatalf("the manual run on %s: %s/%s (message %q), want Succeeded",
+			w1, run.Status.Phase, run.Status.Reason, run.Status.Message)
+	}
+	run = waitForRunOwner(t, run, defaultWaitTimeout)
+
+	// The owner references go away: what is left is a final run without a
+	// controller. The update wakes the reconcile of the run, and that is
+	// where the adoption happens again.
+	key := types.NamespacedName{Namespace: testNamespace, Name: name}
+	err := retryOnConflict(ctx, func() error {
+		var stripped nodehealthv1alpha1.CheckRun
+		if err := k8sClient.Get(ctx, key, &stripped); err != nil {
+			return err
+		}
+		stripped.OwnerReferences = nil
+		return k8sClient.Update(ctx, &stripped)
+	})
+	if err != nil {
+		t.Fatalf("removing the owner references of CheckRun %s: %v", name, err)
+	}
+	adopted := waitForRunOwner(t, run, defaultWaitTimeout)
+	var nt nodehealthv1alpha1.NodeTest
+	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: test}, &nt); err != nil {
+		t.Fatalf("getting NodeTest %s: %v", test, err)
+	}
+	if !metav1.IsControlledBy(adopted, &nt) {
+		t.Fatalf("after the owner references were removed: ownerReferences of CheckRun %s = %+v,"+
+			" want the NodeTest as controller again", name, adopted.OwnerReferences)
+	}
 }
 
 // managerArgs returns the args of the manager container in the Pod template
