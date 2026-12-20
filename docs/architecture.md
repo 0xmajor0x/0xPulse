@@ -205,7 +205,7 @@ A change of `status.tests` emits no event of its own: `PluginUpdated` announces 
 | `NodeCheckFailed` | Warning | The node became `failing` (it was absent in `before` or was not `failing`); nodes the status omits record nothing (#97) |
 | `NodeRecovered` | Normal | It was `failing` in `before` and no longer is; nodes the status omits record nothing (#97) |
 
-All three are suppressed by `spec.actions.disableEvents: true`.
+All three are suppressed by `spec.actions.disableEvents: true`. They are recorded after the status write that makes their cause durable: a write that conflicts is a requeue, the retry recomputes the events and records them once, so a conflict never repeats an event (#118).
 
 **GC.** Finished runs are sorted by `finishedTime` (newest first), then by name; `keep` runs are retained per node, the rest are deleted. Their Pods go away with them through the owner reference. The list is taken by `spec.test`, so manual runs are also subject to GC, as long as the test exists.
 
