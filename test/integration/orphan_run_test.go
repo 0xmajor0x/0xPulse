@@ -159,7 +159,8 @@ func TestANodeTestCreatedLaterDoesNotInheritAnOrphanRun(t *testing.T) {
 			continue
 		}
 		if check.Verdict != "" || check.LastRunTime != nil {
-			t.Errorf("NodeHealth %s carries the check of %s with verdict %q (lastRunTime %v), want an empty verdict and no last run",
+			t.Errorf("NodeHealth %s carries the check of %s with verdict %q (lastRunTime %v), "+
+				"want an empty verdict and no last run",
 				w1, test, check.Verdict, check.LastRunTime)
 		}
 	}
