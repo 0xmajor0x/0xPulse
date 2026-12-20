@@ -51,6 +51,30 @@ func paramsSizeOf(total int) *runtime.RawExtension {
 	return &runtime.RawExtension{Raw: []byte(`{"pad":"` + strings.Repeat("a", total-10) + `"}`)}
 }
 
+// waitForTestReady waits until the NodeTest controller has reconciled the test
+// and reports it Ready. The dispatcher reads NodeTests and Plugins from the
+// same manager cache as the controller (T8), so a CheckRun created in the
+// window before the objects reach that cache is refused as TestNotFound or
+// PluginNotFound - a refusal that never adopts the run, which then outlives
+// its NodeTest. The wait keeps every run of the scenario out of that window.
+func waitForTestReady(t *testing.T, name string) {
+	t.Helper()
+	key := types.NamespacedName{Namespace: testNamespace, Name: name}
+	waitUntil(t, defaultWaitTimeout, fmt.Sprintf("NodeTest %s to be reconciled and Ready", name), func() (bool, error) {
+		var nt nodehealthv1alpha1.NodeTest
+		if err := k8sClient.Get(context.Background(), key, &nt); err != nil {
+			return false, err
+		}
+		for i := range nt.Status.Conditions {
+			// The type of the Ready condition of the NodeTest controller.
+			if nt.Status.Conditions[i].Type == "Ready" && nt.Status.Conditions[i].Status == metav1.ConditionTrue {
+				return true, nil
+			}
+		}
+		return false, nil
+	})
+}
+
 // TestParamsOverTheLimitAreRefusedAtDispatch pins the size cap of the Input
 // (#78). The whole params object travels in NHE_INPUT, one environment string
 // of the plugin container, and Linux starts no process with an environment
@@ -132,6 +156,7 @@ func TestParamsOverTheLimitAreRefusedAtDispatch(t *testing.T) {
 				Params:        size.params,
 			},
 		})
+		waitForTestReady(t, size.name)
 	}
 	t.Cleanup(func() {
 		for _, name := range []string{paramsSmallTest, paramsBoundaryTest, paramsHugeTest} {
