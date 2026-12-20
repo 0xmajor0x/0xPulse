@@ -550,6 +550,7 @@ The counters of `NodeHealth.status` for each (test, node) pair fall into exactly
 | `MaxDetailBytes` | 256 | `result.go` | Length every text field of a `details` entry is cut to |
 | `MaxStatusNodes` | 1000 | `nodestate.go` | Maximum number of entries `status.nodes[]` carries; the failing nodes are kept first and `status.nodesOmitted` says how the list is cut |
 | `MaxStatusNodesBytes` | 1 MiB | `nodestate.go` | Byte budget of `status.nodes[]` as JSON; the trim stops at whichever cap is reached first |
+| `MaxStatusChecks` | 1000 | `nodestate.go` | How many checks `status.checks[]` of a NodeHealth carries; the failing ones are kept first and `checksOmitted` says how the list is cut; the same byte budget `MaxStatusNodesBytes` applies |
 | `MaxParamsBytes` | 64 KiB | `pod.go` | Bound on the whole Input of a plugin as JSON in `NHE_INPUT`; params beyond it are refused at dispatch, because one environment string of a Linux process is at most 128 KiB (`MAX_ARG_STRLEN`) and the Input carries more than the params |
 | `maxParamsFileSize` | 4 MiB | `pkg/sdk/sdk.go` | Size limit of the `--params-file` file |
 | `deadlineGrace` | 5 s | `pkg/sdk/run.go` | How long `sdk.Main` waits for the check after the deadline |
