@@ -2179,17 +2179,19 @@ func TestCheckRunRetriesTheLogsUntilTheGracePeriodEnds(t *testing.T) {
 		startedAgo  time.Duration
 		content     string
 		over        bool // the grace period is over, so the run fails
+		keep        bool // failed Pods are kept for debugging
 		wantMessage string
 	}{
-		{"the kubelet does not answer yet", 10 * time.Second, "", false, ""},
-		{"the stream breaks midway", 10 * time.Second, "partial output", false, ""},
-		{"after the grace period the run fails with the read error", 2 * time.Minute, "", true, boom.Error()},
-		{"after the grace period a broken stream fails the run too", 2 * time.Minute, "partial output", true, "reading Pod logs: " + boom.Error()},
+		{"the kubelet does not answer yet", 10 * time.Second, "", false, false, ""},
+		{"the stream breaks midway", 10 * time.Second, "partial output", false, false, ""},
+		{"after the grace period the run fails with the read error", 2 * time.Minute, "", true, false, boom.Error()},
+		{"after the grace period a broken stream fails the run too", 2 * time.Minute, "partial output", true, false, "reading Pod logs: " + boom.Error()},
+		{"after the grace period a kept Pod stays", 2 * time.Minute, "", true, true, boom.Error()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			run := started("ns", "r1", "t", "w1", tc.startedAgo, 1)
 			c := newClient(t, node("w1", nil), echoPlugin("ns"), newTest("ns", "t", nil), run, pluginPod(run, succeeded))
-			r := newRunReconciler(c, "", nil)
+			r := newRunReconciler(c, "", func(r *CheckRunReconciler) { r.KeepFailedPods = tc.keep })
 			if tc.content == "" {
 				r.LogReader = func(context.Context, string, string, *corev1.PodLogOptions) (io.ReadCloser, error) {
 					return nil, boom
@@ -2206,15 +2208,23 @@ func TestCheckRunRetriesTheLogsUntilTheGracePeriodEnds(t *testing.T) {
 					t.Errorf("message = %q, want %q", got.Status.Message, tc.wantMessage)
 				}
 				requireEvents(t, r.Recorder, "Warning LogsUnavailable "+tc.wantMessage)
+				// The Pod of the finished run goes on the next look, the net
+				// under the immediate cleanup; a kept Pod stays.
+				expectReconcile(t, ctx, r, req("ns", "r1"), ctrl.Result{}, nil)
+				wantPods := 0
+				if tc.keep {
+					wantPods = 1
+				}
+				requirePods(t, ctx, c, "ns", wantPods)
 			} else {
 				// The kubelet may not have the logs ready yet: the error
-				// goes back to the queue and the run stays open.
+				// goes back to the queue and the run stays open, Pod and
+				// all.
 				expectReconcile(t, ctx, r, req("ns", "r1"), ctrl.Result{}, boom)
 				requirePhase(t, ctx, c, key, v1alpha1.CheckRunRunning, "")
 				requireEvents(t, r.Recorder)
+				requirePods(t, ctx, c, "ns", 1)
 			}
-			// Either way the Pod stays where it is.
-			requirePods(t, ctx, c, "ns", 1)
 		})
 	}
 

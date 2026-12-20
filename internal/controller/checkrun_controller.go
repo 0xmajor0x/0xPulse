@@ -145,6 +145,12 @@ func (r *CheckRunReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 		if err := r.adoptFinal(ctx, &run); err != nil {
 			return ctrl.Result{}, err
 		}
+		// The same pass is the net under the immediate cleanup: a run that
+		// was finished by a path that never looked at its Pod loses the Pod
+		// here.
+		if err := r.cleanupFinalPod(ctx, &run); err != nil {
+			return ctrl.Result{}, err
+		}
 		return ctrl.Result{}, nil
 	}
 
@@ -475,6 +481,39 @@ func (r *CheckRunReconciler) adoptFinal(ctx context.Context, run *v1alpha1.Check
 		return err
 	}
 	return r.setOwner(ctx, run, test)
+}
+
+// cleanupFinalPod is the net under the immediate Pod cleanup of the executor:
+// every status write that makes a run final wakes this reconcile once more,
+// and a run that was finished by a path that never looked at its Pod — a
+// refusal at dispatch, PluginNotFound, TestNotFound, LogsUnavailable, a delete
+// that failed — loses the Pod here. For a final run that is not being deleted,
+// when the run succeeded or failed Pods are not kept, the Pod is read by its
+// deterministic name; one that exists and is not already going away is
+// deleted. A read or a delete that failed with anything but NotFound is
+// returned, so the reconcile is retried with the backoff of the controller —
+// that is the retry of a failed delete. A kept Pod (KeepFailedPods with a run
+// that did not succeed) is never read and never touched. The status of the run
+// is never written here.
+func (r *CheckRunReconciler) cleanupFinalPod(ctx context.Context, run *v1alpha1.CheckRun) error {
+	if !run.DeletionTimestamp.IsZero() {
+		return nil
+	}
+	if run.Status.Phase != v1alpha1.CheckRunSucceeded && r.KeepFailedPods {
+		return nil
+	}
+	pod := &corev1.Pod{}
+	key := client.ObjectKey{Namespace: run.Namespace, Name: engine.PodName(run.UID, run.Namespace, run.Name)}
+	if err := r.Get(ctx, key, pod); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	if !pod.DeletionTimestamp.IsZero() {
+		return nil
+	}
+	return client.IgnoreNotFound(r.Delete(ctx, pod))
 }
 
 // setOwner patches the NodeTest in as the controller owner of the run.
