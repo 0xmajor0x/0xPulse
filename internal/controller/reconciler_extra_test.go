@@ -755,9 +755,10 @@ func TestNodeTestConcurrencyPolicy(t *testing.T) {
 			}
 			requireEvents(t, r.Recorder, events...)
 
-			// status.active counts the runs that existed when the reconcile
-			// began: a run it created shows up on the next look, which the
-			// watch on the runs asks for.
+			// status.active counts the runs this reconcile created too: the
+			// runs createRuns returned are appended to the list of the same
+			// pass (issue #106), so the first pass already wrote the count
+			// and a second pass changes nothing.
 			reconcileOK(t, ctx, r, req("ns", "t"))
 			requireEvents(t, r.Recorder)
 			got = fetch(t, ctx, c, client.ObjectKey{Namespace: "ns", Name: "t"}, &v1alpha1.NodeTest{})

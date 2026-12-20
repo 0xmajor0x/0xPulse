@@ -82,9 +82,12 @@ type CheckRunReconciler struct {
 	// cache. The dispatcher uses it to confirm a miss of the cache before the
 	// miss counts as a deletion: a run is refused as TestNotFound,
 	// PluginNotFound or NodeNotTargeted only when the API server does not
-	// have the object either. A nil reader behaves as before (the cache
-	// decides), so a reconciler built without one keeps working and does not
-	// panic.
+	// have the object either. The executor uses the same confirming read
+	// (getConfirmed) for the NodeTest and the Plugin of a Running run (#137):
+	// the dispatch that made the run Running may have confirmed the object
+	// with the API server alone, and the cache can still miss it. A nil
+	// reader behaves as before (the cache decides), so a reconciler built
+	// without one keeps working and does not panic.
 	APIReader client.Reader
 
 	// MaxConcurrentRuns limits the runs that are Running at the same time
