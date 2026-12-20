@@ -141,8 +141,14 @@ func (r *NodeHealthReconciler) reconcile(ctx context.Context, req ctrl.Request) 
 			status.LastEvaluatedTime = state.LastRunTime
 		}
 	}
-	// status.Checks is already in the order of the sorted tests: namespace,
-	// then name.
+	// The listed checks come out failing first, then by namespace and name
+	// (the order of the sorted tests within each group), capped by count and
+	// by bytes; what does not fit is counted, and the counters above stay
+	// the numbers of the full set (issue #115).
+	listed, omitted := engine.TrimCheckStates(status.Checks)
+	status.Checks = listed
+	status.ChecksListed = int32(len(listed))
+	status.ChecksOmitted = int32(omitted)
 
 	status.Kubelet = engine.KubeletState(&node)
 	status.Health, status.Reason, status.Message = engine.AssessHealth(
