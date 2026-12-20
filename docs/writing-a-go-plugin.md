@@ -26,7 +26,7 @@ nhe-plugin-params/
   Dockerfile      a static binary on distroless
 ```
 
-The SDK lives in this repository (`pkg/sdk`), and the module path `github.com/nodehealth-io/node-health-engine` is not published yet, so the plugin's `go.mod` points at a local checkout of the repository. The `go` directive matches the repository's `go.mod`:
+The SDK lives in this repository (`pkg/sdk`), and the module path `github.com/nodehealth-io/node-health-engine` is not published yet, so the plugin's `go.mod` points at a checkout of the repository through a `replace` directive: put the path of your own checkout there. The `go` directive matches the repository's `go.mod`:
 
 ```go
 module example.com/nhe-plugin-params
@@ -35,7 +35,7 @@ go 1.26.0
 
 require github.com/nodehealth-io/node-health-engine v0.0.0
 
-replace github.com/nodehealth-io/node-health-engine => /home/danil/projects/node-health-engine
+replace github.com/nodehealth-io/node-health-engine => ../node-health-engine
 ```
 
 ## 1. What a plugin is
