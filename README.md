@@ -399,7 +399,7 @@ Namespaced, shortName `nhtest`. Columns: `Schedule`, `Plugin`, `Nodes`, `Pass`, 
 | `spec.deferFirstRun` | bool | `false` | Do not run right after creation; wait for the first cron slot. |
 | `spec.suspend` | bool | `false` | Do not schedule new runs; active ones are left alone. |
 | `spec.startingDeadlineSeconds` | *int64, 0-86400 | `0` | For how many seconds after the slot a missed run can still start. `0` - no limit. |
-| `spec.concurrencyPolicy` | `Allow` \| `Forbid` \| `Replace` | `Forbid` | What to do if the node already has an active run of this test. |
+| `spec.concurrencyPolicy` | `Allow` \| `Forbid` \| `Replace` | `Forbid` | What to do if the node already has an active run of this test. An empty value behaves as `Forbid` in the engine too, for a `NodeTest` that reaches it through a client that applies no defaulting. |
 | `spec.maxConcurrentRuns` | *int32, 0-10000 | `0` (no limit) | How many runs of the test may be `Running` at the same time. |
 | `spec.priority` | *int32, -100..100 | `0` | Priority in the queue: higher goes first. |
 | `spec.timeoutSeconds` | *int32, 1-3600 | `60` | Limit of one run: the plugin Pod is killed `timeoutSeconds` after start, and a run that has not finished within `timeoutSeconds` + 15 s after dispatch gets `TimedOut`. |
@@ -498,7 +498,7 @@ Namespaced, shortName `nhrun`. Columns: `Test`, `Node`, `Phase`, `Summary`, `Age
 |---|---|---|---|
 | `spec.test` | string, 1-253, **required** | - | Name of the `NodeTest` in the same namespace. |
 | `spec.node` | string, 1-253, **required** | - | Name of the node. It does not have to be a target of the `NodeTest`: a manual `CheckRun` is a way to check any node on demand. With the flag `--manual-runs-targets-only` a manual `CheckRun` on a node that is not a target ends as `Error`/`NodeNotTargeted`. |
-| `spec.trigger` | `Schedule` \| `Trigger` \| `Manual` | `Manual` | How the run came to be. |
+| `spec.trigger` | `Schedule` \| `Trigger` \| `Manual` | `Manual` | How the run came to be. An empty value behaves as `Manual` in the engine too: it is judged by the manual-run checks of dispatch and lands in the metrics, the Pod label and `NHE_TRIGGER` as `Manual`. |
 | `spec.scheduledTime` | time | - | Cron slot the run belongs to; filled only for scheduled runs (`trigger: Schedule`). |
 
 `spec` is immutable (CEL rule `self == oldSelf`).
