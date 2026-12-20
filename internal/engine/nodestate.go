@@ -193,15 +193,6 @@ func sizeOfState(state *v1alpha1.NodeState) int {
 	return len(wire)
 }
 
-// MaxStatusNodesBytes is the byte budget of a status list: a status that
-// carries more than about 1.5 MiB is refused by the API server with "Request
-// entity too large" - an error, not a conflict - and the status of the object
-// is retried with backoff forever and never moves again (issue #80 for
-// status.nodes[], issue #115 for status.checks[]). The budget stays well
-// under that limit. It is the budget issue #114 puts status.nodes[] under as
-// well; TrimCheckStates introduces it here because the checks need it first.
-const MaxStatusNodesBytes = 1 << 20
-
 // MaxStatusChecks caps how many checks the status of a NodeHealth carries in
 // status.checks[]. An ordinary entry is a few hundred bytes of JSON (a short
 // summary, a handful of metrics), but an entry can carry 128 metrics of
