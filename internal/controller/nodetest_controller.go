@@ -533,7 +533,8 @@ func (r *NodeTestReconciler) SetupWithManager(mgr ctrl.Manager, concurrency int)
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.NodeTest{}).
 		Named("nodetest").
-		Watches(&v1alpha1.CheckRun{}, handler.EnqueueRequestsFromMapFunc(runToTest)).
+		Watches(&v1alpha1.CheckRun{}, handler.EnqueueRequestsFromMapFunc(runToTest),
+			builder.WithPredicates(checkRunPhaseChanged())).
 		Watches(&v1alpha1.Plugin{}, handler.EnqueueRequestsFromMapFunc(r.testsUsingPlugin),
 			builder.WithPredicates(predicate.ResourceVersionChangedPredicate{})).
 		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(r.allTests),
@@ -548,6 +549,38 @@ func runToTest(_ context.Context, obj client.Object) []reconcile.Request {
 		return nil
 	}
 	return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.Test}}}
+}
+
+// checkRunPhaseChanged lets through the CheckRun events that can change what
+// the NodeTest status derives from its runs, and drops the rest. Everything
+// the status takes from a run moves with its phase or with the run itself:
+//
+//   - nodeStates (and the transitions built from it) read only finished runs,
+//     whose phase, verdict, summary and metrics are written in the same status
+//     update that gave them their final phase; the engine never touches a
+//     final run again, so a run that leaves no phase change behind changes
+//     nothing here;
+//   - status.active counts the active phases ("" , Pending, Running), which
+//     only a phase change or a deletion moves;
+//   - prune deletes finished runs, and deletions pass because UpdateFunc is
+//     the only function set.
+//
+// A status write that leaves the phase alone happens inside the engine (the
+// attempts counter of a running run grows when its Pod is recreated) and
+// changes none of these. Under load this is the difference between every
+// dispatch-related write of a queue of waiting runs reconciling all the tests
+// and only the real transitions doing it.
+func checkRunPhaseChanged() predicate.Predicate {
+	return predicate.Funcs{
+		UpdateFunc: func(e event.TypedUpdateEvent[client.Object]) bool {
+			oldRun, oldOK := e.ObjectOld.(*v1alpha1.CheckRun)
+			newRun, newOK := e.ObjectNew.(*v1alpha1.CheckRun)
+			if !oldOK || !newOK {
+				return true
+			}
+			return oldRun.Status.Phase != newRun.Status.Phase
+		},
+	}
 }
 
 func (r *NodeTestReconciler) testsUsingPlugin(ctx context.Context, plugin client.Object) []reconcile.Request {

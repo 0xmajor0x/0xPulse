@@ -361,7 +361,7 @@ TOKEN=$(kubectl -n node-health-engine-system create token node-health-engine-con
 curl -sk -H "Authorization: Bearer $TOKEN" https://localhost:8443/metrics | grep node_health_engine
 ```
 
-### 4.1 The eight engine metrics
+### 4.1 The ten engine metrics
 
 | Metric | Type | Labels | Meaning |
 |---------|-----|--------|-------|
@@ -373,6 +373,8 @@ curl -sk -H "Authorization: Bearer $TOKEN" https://localhost:8443/metrics | grep
 | `node_health_engine_plugin_metric` | Gauge | `namespace, test, node, plugin, metric` | Values of plugin metrics (stale series are cleaned up when a NodeTest is deleted) |
 | `node_health_engine_node_health` | Gauge (=1) | `node, health` | One series per node with its `Healthy/Degraded/Unhealthy/Unknown` |
 | `node_health_engine_dispatch_capacity` | Gauge | `limit=global\|per_node` | Effective queue limits; `0` = no limit |
+| `node_health_engine_dispatch_passes_total` | Counter | - | Dispatcher passes that ran. The cooldown of the dispatcher keeps this at about two a second, whatever the number of waiting runs; more means the queue cannot be drained in two passes a second or the manager is thrashing |
+| `node_health_engine_dispatch_duration_seconds` | Histogram | - | How long one dispatcher pass took (buckets from 1 ms to 10 s); `sum/count` is the mean cost of a pass |
 
 ### 4.2 Ready-made queries for a Grafana dashboard
 
