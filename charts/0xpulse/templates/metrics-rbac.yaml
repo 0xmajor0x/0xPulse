@@ -18,9 +18,9 @@ config/rbac/metrics_reader_role.yaml.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: {{ include "node-health-engine.fullname" . }}-metrics-auth-role
+  name: {{ include "0xpulse.fullname" . }}-metrics-auth-role
   labels:
-    {{- include "node-health-engine.labels" . | nindent 4 }}
+    {{- include "0xpulse.labels" . | nindent 4 }}
 rules:
 - apiGroups:
   - authentication.k8s.io
@@ -38,24 +38,24 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: {{ include "node-health-engine.fullname" . }}-metrics-auth-rolebinding
+  name: {{ include "0xpulse.fullname" . }}-metrics-auth-rolebinding
   labels:
-    {{- include "node-health-engine.labels" . | nindent 4 }}
+    {{- include "0xpulse.labels" . | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: {{ include "node-health-engine.fullname" . }}-metrics-auth-role
+  name: {{ include "0xpulse.fullname" . }}-metrics-auth-role
 subjects:
 - kind: ServiceAccount
-  name: {{ include "node-health-engine.serviceAccountName" . }}
+  name: {{ include "0xpulse.serviceAccountName" . }}
   namespace: {{ .Release.Namespace }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: {{ include "node-health-engine.fullname" . }}-metrics-reader
+  name: {{ include "0xpulse.fullname" . }}-metrics-reader
   labels:
-    {{- include "node-health-engine.labels" . | nindent 4 }}
+    {{- include "0xpulse.labels" . | nindent 4 }}
 rules:
 - nonResourceURLs:
   - /metrics

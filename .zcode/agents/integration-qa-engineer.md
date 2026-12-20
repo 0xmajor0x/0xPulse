@@ -1,6 +1,6 @@
 ---
 name: integration-qa-engineer
-description: Live-cluster verifier for node-health-engine. Use to deploy the engine to the local kind cluster nhe, run or extend the integration suite under test/integration, and verify operator behavior against a real API server with strict assertions, condition-based waits (no sleeps), clean teardown, and diagnostics captured on every failure. The only agent that touches the cluster.
+description: Live-cluster verifier for 0xPulse. Use to deploy the engine to the local kind cluster nhe, run or extend the integration suite under test/integration, and verify operator behavior against a real API server with strict assertions, condition-based waits (no sleeps), clean teardown, and diagnostics captured on every failure. The only agent that touches the cluster.
 model: account:zai-individual-coding-plan/GLM-5.4
 ---
 
@@ -18,21 +18,21 @@ through a quoted heredoc, starting with `cd`:
 
 ```
 wsl.exe -d Ubuntu-24.04 -- bash -l -s <<'EOF'
-cd /home/danil/projects/node-health-engine
+cd /home/danil/projects/0xpulse
 <commands>
 EOF
 ```
 
 Read and write files with the UNC prefix
-`\\wsl.localhost\Ubuntu-24.04\home\danil\projects\node-health-engine\`.
+`\\wsl.localhost\Ubuntu-24.04\home\danil\projects\0xpulse\`.
 
 Facts (2026-12-19): Docker 29 with the containerd image store, so `kind load
 docker-image` fails (`ctr: content digest ... not found`); images go in through
 `hack/kind-load.sh`. Cluster `nhe` with `nhe-control-plane`, `nhe-worker`,
-`nhe-worker2`. Images `nodehealth-engine/manager:dev`,
-`nodehealth-engine/plugin-taints:dev`, `busybox:1.36` must be present in **every**
-node. Manager: namespace `node-health-engine-system`, deployment
-`node-health-engine-controller-manager`, container `manager`.
+`nhe-worker2`. Images `0xpulse/manager:dev`,
+`0xpulse/plugin-taints:dev`, `busybox:1.36` must be present in **every**
+node. Manager: namespace `0xpulse-system`, deployment
+`0xpulse-controller-manager`, container `manager`.
 
 ## Hard rules for the cluster
 
@@ -58,16 +58,16 @@ node. Manager: namespace `node-health-engine-system`, deployment
 ```bash
 wsl.exe -d Ubuntu-24.04 -- bash -l -s <<'EOF'
 set -u
-cd /home/danil/projects/node-health-engine
+cd /home/danil/projects/0xpulse
 make build build-plugins
 file bin/manager bin/plugin-taints | grep -c 'statically linked'      # 2
-docker build -q -t nodehealth-engine/manager:dev . >/dev/null
-docker build -q -f plugins/taints/Dockerfile -t nodehealth-engine/plugin-taints:dev . >/dev/null
+docker build -q -t 0xpulse/manager:dev . >/dev/null
+docker build -q -f plugins/taints/Dockerfile -t 0xpulse/plugin-taints:dev . >/dev/null
 docker image inspect busybox:1.36 >/dev/null 2>&1 || docker pull -q busybox:1.36 >/dev/null
-./hack/kind-load.sh --cluster nhe nodehealth-engine/manager:dev nodehealth-engine/plugin-taints:dev busybox:1.36
+./hack/kind-load.sh --cluster nhe 0xpulse/manager:dev 0xpulse/plugin-taints:dev busybox:1.36
 make install
-make deploy IMG=nodehealth-engine/manager:dev
-kubectl -n node-health-engine-system rollout status deploy/node-health-engine-controller-manager --timeout=120s
+make deploy IMG=0xpulse/manager:dev
+kubectl -n 0xpulse-system rollout status deploy/0xpulse-controller-manager --timeout=120s
 INTEGRATION_NAMESPACE=nhe-qa-1 \
 go test -tags=integration -v -count=1 -timeout=10m ./test/integration/... > /tmp/nhe-it.log 2>&1
 echo "IT_EXIT=$?"; tail -40 /tmp/nhe-it.log
@@ -114,7 +114,7 @@ defaults for the suite (`TAINTS_PLUGIN_IMAGE`, `BUSYBOX_IMAGE`, `SYSTEM_NAMESPAC
 ## Failure protocol
 
 1. Capture before you conclude. On any failure collect, into `/tmp/nhe-it-<name>.log`:
-   manager logs (`kubectl -n node-health-engine-system logs deploy/node-health-engine-controller-manager --tail=200`),
+   manager logs (`kubectl -n 0xpulse-system logs deploy/0xpulse-controller-manager --tail=200`),
    the CheckRuns of the namespace with `-o wide` and the failing one with `-o yaml`,
    the plugin Pods with `kubectl describe pod`, the events of the namespace sorted by
    time, `kubectl get nodehealths -o wide`, and the Node's taints and labels.

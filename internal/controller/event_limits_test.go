@@ -28,7 +28,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 
-	"github.com/nodehealth-io/node-health-engine/api/v1alpha1"
+	"github.com/0xmajor0x/0xPulse/api/v1alpha1"
 )
 
 // onlyEventMessage returns the message of the single event waiting on the

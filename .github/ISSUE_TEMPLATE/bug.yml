@@ -1,5 +1,5 @@
 name: Bug report
-description: Report a defect in node-health-engine. Security issues go through private vulnerability reporting instead.
+description: Report a defect in 0xPulse. Security issues go through private vulnerability reporting instead.
 labels:
   - bug
 body:

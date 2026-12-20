@@ -1,6 +1,8 @@
-# node-health-engine
+# 0xPulse
 
-**node-health-engine** is a Kubernetes Operator built with Kubebuilder for checking the health of nodes. Checks here are plugins: ordinary OCI images that the engine runs as short-lived Pods right on the nodes under test. A plugin is described by the YAML resource `Plugin` and is plugged in at runtime - without rebuilding or restarting the controller. If a check can be expressed as "a container that prints one JSON line and exits", the engine takes care of everything else:
+**0xPulse** is a Kubernetes Operator built with Kubebuilder for checking the health of nodes. Checks here are plugins: ordinary OCI images that the engine runs as short-lived Pods right on the nodes under test. A plugin is described by the YAML resource `Plugin` and is plugged in at runtime - without rebuilding or restarting the controller. If a check can be expressed as "a container that prints one JSON line and exits", the engine takes care of everything else:
+
+The project was formerly called `node-health-engine`; the API group `nodehealth.io`, the `NHE_*` environment variables and the `node_health_engine_*` metrics keep the old name on purpose.
 
 - **scheduling** - cron (`robfig/cron/v3`), catch-up after downtime, `suspend`, manual runs;
 - **queue** - a priority queue `Pending → Running` with limits per cluster, per node and per test;
@@ -17,7 +19,7 @@
 
 All four belong to the `nodehealth` category; in commands the short names are more convenient: `kubectl get nhplug`, `kubectl get nhtest`, `kubectl get nhrun`, `kubectl get nhnode`.
 
-Documentation: [Architecture](docs/architecture.md) | [Plugin contract](docs/plugin-contract.md) | [SRE runbook](docs/runbook.md) | [Helm chart](charts/node-health-engine/README.md) | [Taints plugin](plugins/taints/README.md).
+Documentation: [Architecture](docs/architecture.md) | [Plugin contract](docs/plugin-contract.md) | [SRE runbook](docs/runbook.md) | [Dependencies](docs/dependencies.md) | [Helm chart](charts/0xpulse/README.md) | [Taints plugin](plugins/taints/README.md).
 
 - [What it is](#what-it-is)
 - [How it works](#how-it-works)
@@ -35,7 +37,7 @@ Documentation: [Architecture](docs/architecture.md) | [Plugin contract](docs/plu
 
 ## What it is
 
-`node-health-engine` answers the question "are my nodes okay?" not with a static set of checks but with a **pipeline** to which you plug in the checks yourself:
+`0xPulse` answers the question "are my nodes okay?" not with a static set of checks but with a **pipeline** to which you plug in the checks yourself:
 
 1. **`Plugin`** says *how* the check looks: an OCI image, a command, resources, volumes, a ServiceAccount. A plugin can be anything - a Go binary on `pkg/sdk`, a shell script in `busybox`, Python, a `kubectl` wrapper. The engine recomputes the usage of a plugin in its status (`status.tests`) whenever the plugin changes and whenever a NodeTest that uses it is created, repointed or deleted.
 2. **`NodeTest`** binds the plugin to nodes (`nodeSelector`, `excludeNodes`, `includeControlPlane`) and sets the schedule, the `params` parameters, the expectations on metrics `expect`, thresholds and actions.
@@ -162,8 +164,8 @@ make e2e
 This is `kind-up` → `kind-load` → `test-integration`:
 
 1. `kind-up` creates the kind cluster `nhe` if it does not exist yet.
-2. `kind-load` builds the three images - `nodehealth-engine/manager:dev`, `nodehealth-engine/plugin-taints:dev`, `nodehealth-engine/plugin-params:dev` - pulls `busybox:1.36` when it is missing, and loads all of them into the kind nodes (`hack/kind-load.sh`). The images are built once, here.
-3. `hack/e2e.sh` creates no cluster and reads its settings from the environment (`IMG`, `PLUGIN_TAINTS_IMG`, `PLUGIN_PARAMS_IMG`, `BUSYBOX_IMG`, `KIND_CLUSTER`, `INTEGRATION_NAMESPACE`, `SYSTEM_NAMESPACE`, `SKIP_BUILD`), never from arguments. It deploys on every invocation - `make install` and `make deploy`, a rollout restart (so that the mutable `:dev` tag picks up the loaded image), the rollout wait in `node-health-engine-system` -, validates the rendered Helm chart (when `helm` is on the host) and every manifest of `examples/` and `config/samples/` against the API server (server-side dry run with strict field validation), prints the server version and starts the integration tests: `go test -tags=integration -v -count=1 -timeout=10m ./test/integration/...` in the namespace `nhe-it`.
+2. `kind-load` builds the three images - `0xpulse/manager:dev`, `0xpulse/plugin-taints:dev`, `0xpulse/plugin-params:dev` - pulls `busybox:1.36` when it is missing, and loads all of them into the kind nodes (`hack/kind-load.sh`). The images are built once, here.
+3. `hack/e2e.sh` creates no cluster and reads its settings from the environment (`IMG`, `PLUGIN_TAINTS_IMG`, `PLUGIN_PARAMS_IMG`, `BUSYBOX_IMG`, `KIND_CLUSTER`, `INTEGRATION_NAMESPACE`, `SYSTEM_NAMESPACE`, `SKIP_BUILD`), never from arguments. It deploys on every invocation - `make install` and `make deploy`, a rollout restart (so that the mutable `:dev` tag picks up the loaded image), the rollout wait in `0xpulse-system` -, validates the rendered Helm chart (when `helm` is on the host) and every manifest of `examples/` and `config/samples/` against the API server (server-side dry run with strict field validation), prints the server version and starts the integration tests: `go test -tags=integration -v -count=1 -timeout=10m ./test/integration/...` in the namespace `nhe-it`.
 
 `make e2e` exports `SKIP_BUILD=true`: the script skips its build-and-load block only, because `kind-load` has just built the images and put them into the nodes. After a `make kind-load`, the suite alone is therefore:
 
@@ -185,11 +187,11 @@ kubectl get nhnode
 
 ```sh
 make kind-up kind-load deploy
-kubectl -n node-health-engine-system rollout status deploy/node-health-engine-controller-manager
+kubectl -n 0xpulse-system rollout status deploy/0xpulse-controller-manager
 kubectl apply -k config/samples
 ```
 
-`make deploy` applies `config/default`: CRDs, RBAC, ServiceAccount, the Deployment `node-health-engine-controller-manager` in the namespace `node-health-engine-system`, a Service for the metrics. The default image is `nodehealth-engine/manager:dev` (`IMG` in `Makefile`), the queue is `--max-concurrent-runs=20 --max-concurrent-per-node=2`, leader election is on (`--leader-elect`).
+`make deploy` applies `config/default`: CRDs, RBAC, ServiceAccount, the Deployment `0xpulse-controller-manager` in the namespace `0xpulse-system`, a Service for the metrics. The default image is `0xpulse/manager:dev` (`IMG` in `Makefile`), the queue is `--max-concurrent-runs=20 --max-concurrent-per-node=2`, leader election is on (`--leader-elect`).
 
 `config/samples` creates two `Plugin`s in the namespace `node-health` (`taints` in Go and `uptime` on `busybox:1.36`), RBAC for `taints`, and one `NodeTest` for each.
 
@@ -198,19 +200,19 @@ kubectl apply -k config/samples
 ```sh
 make kind-up kind-load                     # the chart does not build images: load them into kind beforehand
 kubectl create namespace node-health       # namespace of the samples (Plugin and NodeTest)
-helm install node-health-engine ./charts/node-health-engine \
-  --namespace node-health-engine-system --create-namespace
-kubectl -n node-health-engine-system rollout status deploy/node-health-engine
+helm install 0xpulse ./charts/0xpulse \
+  --namespace 0xpulse-system --create-namespace
+kubectl -n 0xpulse-system rollout status deploy/0xpulse
 kubectl apply -k config/samples
 ```
 
-The chart installs the CRDs from `charts/node-health-engine/crds/`, RBAC, the Deployment and a Service for the metrics; optionally a `ServiceMonitor`, a `PrometheusRule` with alerts (`metrics.prometheusRule.enabled`) and RBAC for the `taints` plugin. The release name `node-health-engine` is the same as the chart name, so the resources are called `node-health-engine`, `node-health-engine-metrics-service`, `node-health-engine-metrics-reader` and so on. With a different release name, `-node-health-engine` is appended to it (example: `nhe` → `nhe-node-health-engine`).
+The chart installs the CRDs from `charts/0xpulse/crds/`, RBAC, the Deployment and a Service for the metrics; optionally a `ServiceMonitor`, a `PrometheusRule` with alerts (`metrics.prometheusRule.enabled`) and RBAC for the `taints` plugin. The release name `0xpulse` is the same as the chart name, so the resources are called `0xpulse`, `0xpulse-metrics-service`, `0xpulse-metrics-reader` and so on. With a different release name, `-0xpulse` is appended to it (example: `nhe` → `nhe-0xpulse`).
 
 Useful values (`helm install ... --set key=value`):
 
 | Key | Default | What it sets |
 |---|---|---|
-| `image.repository`, `image.tag` | `nodehealth-engine/manager`, `dev` | Manager image |
+| `image.repository`, `image.tag` | `0xpulse/manager`, `dev` | Manager image |
 | `replicaCount` | `1` | Replicas; more than one makes sense only with `leaderElection.enabled` (it is on by default) |
 | `queue.maxConcurrentRuns` | `20` | `--max-concurrent-runs` |
 | `queue.maxConcurrentPerNode` | `2` | `--max-concurrent-per-node` |
@@ -227,7 +229,7 @@ Useful values (`helm install ... --set key=value`):
 | `taintsPlugin.enabled` | `false` | ServiceAccount `plugin-taints`, a ClusterRole with `get` on `nodes` and a binding (the namespace comes from `taintsPlugin.namespace`, `node-health` by default) |
 | `extraArgs` | `[]` | Extra manager flags; a flag set twice takes its value from the last occurrence |
 
-The full list is in `charts/node-health-engine/values.yaml`.
+The full list is in `charts/0xpulse/values.yaml`.
 
 ### Looking at the result
 
@@ -311,9 +313,9 @@ The examples partly overlap in names with `config/samples` (for example, the `Pl
 ### Another cluster (not kind)
 
 ```sh
-make docker-build docker-push IMG=<registry>/node-health-engine:<tag>
-make docker-build-plugins && docker push nodehealth-engine/plugin-taints:dev
-make deploy IMG=<registry>/node-health-engine:<tag>
+make docker-build docker-push IMG=<registry>/0xpulse:<tag>
+make docker-build-plugins && docker push 0xpulse/plugin-taints:dev
+make deploy IMG=<registry>/0xpulse:<tag>
 ```
 
 In `config/samples/plugin-taints.yaml` set your own plugin image (or `PLUGIN_TAINTS_IMG` at build time), then `kubectl apply -k config/samples`. For a single-file installation: `make build-installer IMG=...` puts the CRDs and the Deployment into `dist/install.yaml`.
@@ -323,7 +325,7 @@ In `config/samples/plugin-taints.yaml` set your own plugin image (or `PLUGIN_TAI
 ```sh
 kubectl delete -k config/samples
 # Helm:
-helm uninstall node-health-engine --namespace node-health-engine-system
+helm uninstall 0xpulse --namespace 0xpulse-system
 # Kustomize:
 make undeploy && make uninstall
 make kind-down        # delete the kind cluster entirely
@@ -372,7 +374,7 @@ spec:
   displayName: Taints
   description: Counts the taints of a node and reports them as metrics.
   pod:
-    image: nodehealth-engine/plugin-taints:dev
+    image: 0xpulse/plugin-taints:dev
     # The plugin reads the Node through the API: it needs a ServiceAccount with RBAC
     # (config/samples/rbac-plugin-taints.yaml) and a token for it.
     serviceAccountName: plugin-taints
@@ -527,7 +529,7 @@ Example `status` of a run that ended `Failed` (the plugin reported `Pass`, but `
 status:
   phase: Failed
   plugin: taints
-  image: nodehealth-engine/plugin-taints:dev
+  image: 0xpulse/plugin-taints:dev
   priority: 0
   startedTime: "2026-12-19T18:00:01Z"
   finishedTime: "2026-12-19T18:00:05Z"
@@ -644,7 +646,7 @@ Fields with zero values (`unschedulable: false`, `errored: 0`, `failing: false`,
 | `nodehealth.io/plugin` | plugin Pod | Name of the `Plugin` |
 | `nodehealth.io/check-run` | plugin Pod | Name of the `CheckRun` |
 | `nodehealth.io/trigger` (label) | plugin Pod | `Schedule` / `Trigger` / `Manual` |
-| `app.kubernetes.io/managed-by` | plugin Pod | `node-health-engine` |
+| `app.kubernetes.io/managed-by` | plugin Pod | `0xpulse` |
 | `nodehealth.io/trigger` (annotation) | `NodeTest` | Nonce for an ad-hoc run; a new value ≠ `status.lastTrigger` starts the test. At most 128 bytes (`engine.MaxTriggerNonceBytes`, counted in bytes); a longer value is refused |
 
 The label value is validated as a label value (≤63 characters, valid characters). On the plugin Pod a label with an invalid value is not added at all, while on a `CheckRun` and a `NodeHealth` such a label stays with an empty value.
@@ -931,7 +933,7 @@ Every counted taint gets into `details[]`: `name` is the key, `value` is the eff
 ```sh
 go run ./plugins/taints --node <node-name> --kubeconfig ~/.kube/config --params '{"maxTaints":1}'
 make build-plugins                                   # bin/plugin-taints
-make docker-build-plugins                            # nodehealth-engine/plugin-taints:dev
+make docker-build-plugins                            # 0xpulse/plugin-taints:dev
 ```
 
 ## Observability and Prometheus metrics
@@ -1015,11 +1017,11 @@ In the Kustomize deployment and in the Helm chart the metrics are served over HT
 ```sh
 # Bind the manager ServiceAccount to the right for /metrics (once)
 kubectl create clusterrolebinding nhe-metrics-reader \
-  --clusterrole=node-health-engine-metrics-reader \
-  --serviceaccount=node-health-engine-system:node-health-engine-controller-manager
+  --clusterrole=0xpulse-metrics-reader \
+  --serviceaccount=0xpulse-system:0xpulse-controller-manager
 
-kubectl -n node-health-engine-system port-forward svc/node-health-engine-controller-manager-metrics-service 8443:8443 &
-TOKEN=$(kubectl -n node-health-engine-system create token node-health-engine-controller-manager)
+kubectl -n 0xpulse-system port-forward svc/0xpulse-controller-manager-metrics-service 8443:8443 &
+TOKEN=$(kubectl -n 0xpulse-system create token 0xpulse-controller-manager)
 curl -sk -H "Authorization: Bearer $TOKEN" https://localhost:8443/metrics | grep node_health_engine_
 ```
 
@@ -1028,17 +1030,17 @@ If the response is 403 - retry in a few seconds: the RBAC binding is not applied
 ### ServiceMonitor
 
 - **Helm:** `--set metrics.serviceMonitor.enabled=true` and the labels by which your Prometheus selects ServiceMonitors, for example `--set metrics.serviceMonitor.labels.release=kube-prometheus-stack`. The interval is `metrics.serviceMonitor.interval` (`30s`). The `monitoring.coreos.com` CRD is required. With `metrics.secure: true` Prometheus sends the token of its own ServiceAccount - bind it to `<fullname>-metrics-reader`.
-- **Kustomize:** uncomment `- ../prometheus` in `config/default/kustomization.yaml` - the ServiceMonitor `node-health-engine-controller-manager-metrics-monitor` (`config/prometheus/monitor.yaml`) and the `PrometheusRule` `node-health-engine-alerts` with the same alerts (`config/prometheus/alerts.yaml`) are added.
+- **Kustomize:** uncomment `- ../prometheus` in `config/default/kustomization.yaml` - the ServiceMonitor `0xpulse-controller-manager-metrics-monitor` (`config/prometheus/monitor.yaml`) and the `PrometheusRule` `0xpulse-alerts` with the same alerts (`config/prometheus/alerts.yaml`) are added.
 
 ### pprof and logs
 
 ```sh
 # pprof: enabled with the flag --pprof-bind-address=:6060 (Helm: --set pprof.enabled=true)
-kubectl -n node-health-engine-system port-forward deploy/node-health-engine-controller-manager 6060:6060
+kubectl -n 0xpulse-system port-forward deploy/0xpulse-controller-manager 6060:6060
 go tool pprof http://localhost:6060/debug/pprof/profile
 
 # Manager logs (the manager container)
-kubectl -n node-health-engine-system logs deploy/node-health-engine-controller-manager -c manager -f
+kubectl -n 0xpulse-system logs deploy/0xpulse-controller-manager -c manager -f
 
 # Output log tail of the plugin for an unsuccessful run
 kubectl get nhrun <name> -n <namespace> -o jsonpath='{.status.log}'
@@ -1061,7 +1063,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/nodehealth-io/node-health-engine/pkg/sdk"
+	"github.com/0xmajor0x/0xPulse/pkg/sdk"
 )
 
 func main() {
@@ -1220,7 +1222,7 @@ Before you change anything, read [CONTRIBUTING.md](CONTRIBUTING.md): how a defec
 ### Tests
 
 - **Unit** - `go test -race -count=1 ./...` (what CI runs; `make test` wraps it with the generated files and a coverage profile). No cluster needed. The core logic is covered in `internal/engine/*_test.go`, the controllers are tested through the controller-runtime fake client (`internal/controller/reconciler_test.go`, `reconciler_extra_test.go`).
-- **Integration** - `test/integration/`, behind the `integration` build tag. Needs an existing kind cluster with the engine deployed and the images `nodehealth-engine/plugin-taints:dev`, `nodehealth-engine/plugin-params:dev` and `busybox:1.36` loaded into its nodes - `make e2e` does all of it, or `make kind-up kind-load` first and then `make test-integration`.
+- **Integration** - `test/integration/`, behind the `integration` build tag. Needs an existing kind cluster with the engine deployed and the images `0xpulse/plugin-taints:dev`, `0xpulse/plugin-params:dev` and `busybox:1.36` loaded into its nodes - `make e2e` does all of it, or `make kind-up kind-load` first and then `make test-integration`.
 
 ```sh
 make e2e                                    # everything at once
@@ -1230,15 +1232,15 @@ go test -tags=integration -v -count=1 -timeout=10m ./test/integration/...
 
 `hack/e2e.sh` (what `make test-integration` runs) creates no cluster: `KIND_CLUSTER` (default `nhe`) must name one, and the kubeconfig of that cluster is exported into a private file for the duration of the run - the kubeconfig of the user is neither read nor changed. `SKIP_BUILD=true` skips the build and the image load; the CRDs and the manager are (re)deployed on every invocation.
 
-Integration test variables (read by `TestMain` in `test/integration/helpers_test.go`): `INTEGRATION_NAMESPACE` (`nhe-it`), `TAINTS_PLUGIN_IMAGE` (`nodehealth-engine/plugin-taints:dev`), `PARAMS_PLUGIN_IMAGE` (`nodehealth-engine/plugin-params:dev`), `BUSYBOX_IMAGE` (`busybox:1.36`), `SYSTEM_NAMESPACE` (`node-health-engine-system`), `KUBECONFIG`. `HELM_CHART_DIR` points at the Helm chart and switches the Helm scenario on (`hack/e2e.sh` sets it when `helm` is on the host). The load scenario is opt-in: `LOAD_TEST=true` enables it and `LOAD_TESTS` sets how many NodeTests it creates (300 by default); it loads the cluster on purpose, so `make e2e` never sets either variable.
+Integration test variables (read by `TestMain` in `test/integration/helpers_test.go`): `INTEGRATION_NAMESPACE` (`nhe-it`), `TAINTS_PLUGIN_IMAGE` (`0xpulse/plugin-taints:dev`), `PARAMS_PLUGIN_IMAGE` (`0xpulse/plugin-params:dev`), `BUSYBOX_IMAGE` (`busybox:1.36`), `SYSTEM_NAMESPACE` (`0xpulse-system`), `KUBECONFIG`. `HELM_CHART_DIR` points at the Helm chart and switches the Helm scenario on (`hack/e2e.sh` sets it when `helm` is on the host). The load scenario is opt-in: `LOAD_TEST=true` enables it and `LOAD_TESTS` sets how many NodeTests it creates (300 by default); it loads the cluster on purpose, so `make e2e` never sets either variable.
 
 At the start of every run `TestMain` also removes what a killed earlier run left behind: every Node that carries the marker of the suite, the label key `nhe.io/scenario` (`scenarioLabel`; the fake Nodes are created with `nhe.io/scenario=omitted`), is deleted and waited for (60 s), the log names the count (`removed 0 stale scenario Node(s)` on a clean cluster), and the run fails when some survive the deadline.
 
-CI (`.github/workflows/`): `test.yml` - `go test -race -count=1 ./...`, then `govulncheck`; `lint.yml` - building golangci-lint, `make lint-config`, `make lint`, `helm lint charts/node-health-engine`, `shellcheck hack/*.sh` and `make verify-generated`; `test-e2e.yml` - one `Run on kind (<minor>)` job per minor of `hack/k8s-versions.txt` (see [Supported Kubernetes versions](#supported-kubernetes-versions)); `dependencies.yml` - the daily report issue `Dependency report: vulnerabilities or drift`, whose body carries the outputs of govulncheck and `go mod tidy -diff` and the state of `sigs.k8s.io/controller-runtime` under one budget of 65000 bytes (the logs share it and are cut at a line boundary when they exceed their share, and the body says so), with the step failing loudly when the create or the edit fails; a newer minor of controller-runtime than the one `go.mod` requires, or a minor check that cannot run, keeps the issue open and names both versions - the upgrade is one pull request made from [docs/dependencies.md](docs/dependencies.md). Dependabot opens dependency pull requests weekly, one ecosystem for the Go module and one for the actions (`.github/dependabot.yml`).
+CI (`.github/workflows/`): `test.yml` - `go test -race -count=1 ./...`, then `govulncheck`; `lint.yml` - building golangci-lint, `make lint-config`, `make lint`, `helm lint charts/0xpulse`, `shellcheck hack/*.sh` and `make verify-generated`; `test-e2e.yml` - one `Run on kind (<minor>)` job per minor of `hack/k8s-versions.txt` (see [Supported Kubernetes versions](#supported-kubernetes-versions)); `dependencies.yml` - the daily report issue `Dependency report: vulnerabilities or drift`, whose body carries the outputs of govulncheck and `go mod tidy -diff` and the state of `sigs.k8s.io/controller-runtime` under one budget of 65000 bytes (the logs share it and are cut at a line boundary when they exceed their share, and the body says so), with the step failing loudly when the create or the edit fails; a newer minor of controller-runtime than the one `go.mod` requires, or a minor check that cannot run, keeps the issue open and names both versions - the upgrade is one pull request made from [docs/dependencies.md](docs/dependencies.md). Dependabot opens dependency pull requests weekly, one ecosystem for the Go module and one for the actions (`.github/dependabot.yml`).
 
 ### Code generation
 
-After editing `api/v1alpha1/*_types.go` or the RBAC markers in the controllers - `make manifests generate`. Generated files are not edited by hand: `config/crd/bases/`, `config/rbac/role.yaml`, `zz_generated.deepcopy.go`, `PROJECT`. The CRD copies in `charts/node-health-engine/crds/` and the manager rules in `charts/node-health-engine/templates/clusterrole.yaml` are synced with `config/` by hand; `make verify-generated` compares all of them with what the markers produce, and CI runs it on every pull request.
+After editing `api/v1alpha1/*_types.go` or the RBAC markers in the controllers - `make manifests generate`. Generated files are not edited by hand: `config/crd/bases/`, `config/rbac/role.yaml`, `zz_generated.deepcopy.go`, `PROJECT`. The CRD copies in `charts/0xpulse/crds/` and the manager rules in `charts/0xpulse/templates/clusterrole.yaml` are synced with `config/` by hand; `make verify-generated` compares all of them with what the markers produce, and CI runs it on every pull request.
 ## Repository layout
 
 ```text
@@ -1251,7 +1253,7 @@ pkg/sdk/                      Go SDK for plugin authors
 plugins/taints/               the built-in taints plugin and its Dockerfile
 examples/                     commented walkthroughs: manual runs, priorities, schedules, actions, shell plugin
 config/                       Kustomize: crd/, rbac/, manager/, default/, prometheus/, network-policy/, samples/
-charts/node-health-engine/    Helm chart: crds/, templates/, files/, values.yaml
+charts/0xpulse/    Helm chart: crds/, templates/, files/, values.yaml
 test/integration/             integration suite (build tag `integration`)
 test/plugins/params/          params plugin (`package main`): reports every param with the Go type it was read as
 hack/                         e2e.sh, kind-load.sh, k8s-versions.sh, kind/cluster.yaml

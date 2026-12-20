@@ -21,7 +21,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
-	"github.com/nodehealth-io/node-health-engine/api/v1alpha1"
+	"github.com/0xmajor0x/0xPulse/api/v1alpha1"
 )
 
 // Control-plane markers of a node.

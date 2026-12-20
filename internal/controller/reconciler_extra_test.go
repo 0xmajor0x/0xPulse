@@ -49,9 +49,9 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	"github.com/nodehealth-io/node-health-engine/api/v1alpha1"
-	"github.com/nodehealth-io/node-health-engine/internal/engine"
-	"github.com/nodehealth-io/node-health-engine/pkg/sdk"
+	"github.com/0xmajor0x/0xPulse/api/v1alpha1"
+	"github.com/0xmajor0x/0xPulse/internal/engine"
+	"github.com/0xmajor0x/0xPulse/pkg/sdk"
 )
 
 // errAPIDown stands in for a call to the API server that did not succeed.

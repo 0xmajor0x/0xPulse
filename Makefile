@@ -1,9 +1,9 @@
 # Image URL to use all building/pushing image targets
-IMG ?= nodehealth-engine/manager:dev
+IMG ?= 0xpulse/manager:dev
 # Image of the plugins under plugins/; one variable per plugin.
-PLUGIN_TAINTS_IMG ?= nodehealth-engine/plugin-taints:dev
+PLUGIN_TAINTS_IMG ?= 0xpulse/plugin-taints:dev
 # Image of the params test plugin (test/plugins/params), used by the integration tests.
-PLUGIN_PARAMS_IMG ?= nodehealth-engine/plugin-params:dev
+PLUGIN_PARAMS_IMG ?= 0xpulse/plugin-params:dev
 # BUSYBOX_IMG is the image the integration suite runs as a shell plugin. It is
 # not built here: kind-load pulls it when the host does not have it.
 BUSYBOX_IMG ?= busybox:1.36

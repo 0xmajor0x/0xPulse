@@ -61,7 +61,7 @@ func rulesBlock(t *testing.T, path string) []string {
 // and it needs no tool to run.
 func TestChartClusterRoleMirrorsRoleYaml(t *testing.T) {
 	rolePath := filepath.Join("..", "config", "rbac", "role.yaml")
-	chartPath := filepath.Join("..", "charts", "node-health-engine", "templates", "clusterrole.yaml")
+	chartPath := filepath.Join("..", "charts", "0xpulse", "templates", "clusterrole.yaml")
 	want := rulesBlock(t, rolePath)
 	got := rulesBlock(t, chartPath)
 	if slices.Equal(want, got) {

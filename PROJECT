@@ -6,8 +6,8 @@ cliVersion: 4.16.0
 domain: io
 layout:
 - go.kubebuilder.io/v4
-projectName: node-health-engine
-repo: github.com/nodehealth-io/node-health-engine
+projectName: 0xpulse
+repo: github.com/0xmajor0x/0xPulse
 resources:
 - api:
     crdVersion: v1
@@ -16,7 +16,7 @@ resources:
   domain: io
   group: nodehealth
   kind: Plugin
-  path: github.com/nodehealth-io/node-health-engine/api/v1alpha1
+  path: github.com/0xmajor0x/0xPulse/api/v1alpha1
   version: v1alpha1
 - api:
     crdVersion: v1
@@ -25,7 +25,7 @@ resources:
   domain: io
   group: nodehealth
   kind: NodeTest
-  path: github.com/nodehealth-io/node-health-engine/api/v1alpha1
+  path: github.com/0xmajor0x/0xPulse/api/v1alpha1
   version: v1alpha1
 - api:
     crdVersion: v1
@@ -34,7 +34,7 @@ resources:
   domain: io
   group: nodehealth
   kind: CheckRun
-  path: github.com/nodehealth-io/node-health-engine/api/v1alpha1
+  path: github.com/0xmajor0x/0xPulse/api/v1alpha1
   version: v1alpha1
 - api:
     crdVersion: v1
@@ -42,6 +42,6 @@ resources:
   domain: io
   group: nodehealth
   kind: NodeHealth
-  path: github.com/nodehealth-io/node-health-engine/api/v1alpha1
+  path: github.com/0xmajor0x/0xPulse/api/v1alpha1
   version: v1alpha1
 version: "3"

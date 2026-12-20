@@ -1,4 +1,4 @@
-# node-health-engine runbook
+# 0xPulse runbook
 
 A practical Day-2 guide for SREs: quick node diagnosis, a walkthrough of all the
 `status.reason` codes, operations on the run queue, PromQL for a dashboard and
@@ -13,8 +13,8 @@ emergency operations on the taints/labels that the engine puts on nodes.
 | `nhtest`  | `NodeTest` | Namespaced | Binding of a plugin to a set of nodes + cron schedule |
 | `nhrun`   | `CheckRun` | Namespaced | One run of a plugin on one node |
 
-**Where the controller lives:** namespace `node-health-engine-system`, Deployment
-`node-health-engine-controller-manager`, container `manager`. Health probes `:8081`
+**Where the controller lives:** namespace `0xpulse-system`, Deployment
+`0xpulse-controller-manager`, container `manager`. Health probes `:8081`
 (`/healthz`, `/readyz`), metrics - HTTPS `:8443` with authn/authz.
 
 **Triage in three steps:**
@@ -143,19 +143,19 @@ kubectl describe pod -n <ns> -l nodehealth.io/check-run=<run>   # pod events
 kubectl get events -A --field-selector type=Warning --sort-by=.lastTimestamp | grep -E 'CheckRun|NodeTest|NodeHealth|nodehealth'
 
 # Controller logs
-kubectl -n node-health-engine-system logs deploy/node-health-engine-controller-manager -c manager --tail=100 -f
+kubectl -n 0xpulse-system logs deploy/0xpulse-controller-manager -c manager --tail=100 -f
 ```
 
 The manager logs JSON at `Info` with stack traces from `Error`: the production settings of controller-runtime's zap logger are the default of the binary, and only `--zap-devel` turns development mode on. For a live debugging session append `--zap-devel` to the args of the Deployment to get the console encoder at `Debug` (stack traces from `Warn`):
 
 ```sh
-kubectl -n node-health-engine-system patch deploy/node-health-engine-controller-manager \
+kubectl -n 0xpulse-system patch deploy/0xpulse-controller-manager \
   --type=json -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--zap-devel"}]'
 ```
 
 `hack/e2e.sh` does exactly that before the integration suite runs, so a failed scenario still prints the debug lines.
 
-- After a cluster upgrade, check that the manager still supports the minor it runs on: it reads the server version once at startup, and its log carries `Kubernetes server version` with the minors of `hack/k8s-versions.txt` - or the warning `is outside the supported minors` when the upgrade moved the cluster outside the range (the manager keeps running; the list is a statement of support, not a gate). Find the line with `kubectl -n node-health-engine-system logs deploy/node-health-engine-controller-manager -c manager | grep -m1 'Kubernetes server version'`.
+- After a cluster upgrade, check that the manager still supports the minor it runs on: it reads the server version once at startup, and its log carries `Kubernetes server version` with the minors of `hack/k8s-versions.txt` - or the warning `is outside the supported minors` when the upgrade moved the cluster outside the range (the manager keeps running; the list is a statement of support, not a gate). Find the line with `kubectl -n 0xpulse-system logs deploy/0xpulse-controller-manager -c manager | grep -m1 'Kubernetes server version'`.
 
 | Source | Reason | Meaning |
 |----------|--------|-------|
@@ -247,12 +247,12 @@ the global limits.
 
 ```sh
 # Current manager arguments
-kubectl -n node-health-engine-system get deployment node-health-engine-controller-manager \
+kubectl -n 0xpulse-system get deployment 0xpulse-controller-manager \
   -o jsonpath='{.spec.template.spec.containers[0].args}'; echo
 
 # Edit the args (--max-concurrent-runs, --max-concurrent-per-node);
 # editing the pod template itself triggers a rolling update, no separate restart is needed
-kubectl -n node-health-engine-system edit deployment node-health-engine-controller-manager
+kubectl -n 0xpulse-system edit deployment 0xpulse-controller-manager
 ```
 
 The manager also accepts: `--pod-start-timeout` (default 30s - the
@@ -266,8 +266,8 @@ of a trigger ends as `Error`/`NotEngineMade`, §2.1), `--pprof-bind-address` (pr
 Check after the change:
 
 ```sh
-kubectl -n node-health-engine-system rollout status deployment/node-health-engine-controller-manager
-kubectl -n node-health-engine-system logs deploy/node-health-engine-controller-manager -c manager | grep 'Starting manager'
+kubectl -n 0xpulse-system rollout status deployment/0xpulse-controller-manager
+kubectl -n 0xpulse-system logs deploy/0xpulse-controller-manager -c manager | grep 'Starting manager'
 ```
 
 ### 3.3 Suspend a NodeTest
@@ -311,15 +311,15 @@ the actions (taint/label) are recomputed.
 
 ```sh
 # Restart (rolling update)
-kubectl -n node-health-engine-system rollout restart deployment/node-health-engine-controller-manager
-kubectl -n node-health-engine-system rollout status deployment/node-health-engine-controller-manager
+kubectl -n 0xpulse-system rollout restart deployment/0xpulse-controller-manager
+kubectl -n 0xpulse-system rollout status deployment/0xpulse-controller-manager
 
 # Readiness and liveness
-kubectl -n node-health-engine-system get pods -l app.kubernetes.io/name=node-health-engine
-kubectl -n node-health-engine-system logs deploy/node-health-engine-controller-manager -c manager --tail=20
+kubectl -n 0xpulse-system get pods -l app.kubernetes.io/name=0xpulse
+kubectl -n 0xpulse-system logs deploy/0xpulse-controller-manager -c manager --tail=20
 
 # Full stop of the engine (the queue freezes; the taint/label on the nodes REMAIN - see §5)
-kubectl -n node-health-engine-system scale deployment/node-health-engine-controller-manager --replicas=0
+kubectl -n 0xpulse-system scale deployment/0xpulse-controller-manager --replicas=0
 ```
 
 Handover of the leader lease: on `SIGTERM` the old manager releases its lease
@@ -334,11 +334,11 @@ one:
 
 ```sh
 # SIGTERM time of the old Pod (the Killing event of the kubelet)
-kubectl -n node-health-engine-system get events --field-selector reason=Killing \
+kubectl -n 0xpulse-system get events --field-selector reason=Killing \
   -o custom-columns='TIME:.firstTimestamp,POD:.involvedObject.name'
 
 # First attempt and acquisition of the new Pod
-kubectl -n node-health-engine-system logs deployment/node-health-engine-controller-manager -c manager --since=10m \
+kubectl -n 0xpulse-system logs deployment/0xpulse-controller-manager -c manager --since=10m \
   | grep -iE 'attempting to acquire leader lease|successfully acquired lease'
 ```
 
@@ -353,14 +353,14 @@ spare).
 ## 4. Useful PromQL queries
 
 All metrics are exported on the HTTPS endpoint `:8443/metrics` of the manager
-(Service `node-health-engine-controller-manager-metrics-service`, protected by
+(Service `0xpulse-controller-manager-metrics-service`, protected by
 authn/authz). A quick check by hand:
 
 ```sh
 # Once: the manager's ServiceAccount must be bound to the permission for /metrics (ClusterRole from config/rbac)
-kubectl create clusterrolebinding nhe-metrics-reader --clusterrole=node-health-engine-metrics-reader --serviceaccount=node-health-engine-system:node-health-engine-controller-manager
-kubectl -n node-health-engine-system port-forward svc/node-health-engine-controller-manager-metrics-service 8443
-TOKEN=$(kubectl -n node-health-engine-system create token node-health-engine-controller-manager)
+kubectl create clusterrolebinding nhe-metrics-reader --clusterrole=0xpulse-metrics-reader --serviceaccount=0xpulse-system:0xpulse-controller-manager
+kubectl -n 0xpulse-system port-forward svc/0xpulse-controller-manager-metrics-service 8443
+TOKEN=$(kubectl -n 0xpulse-system create token 0xpulse-controller-manager)
 curl -sk -H "Authorization: Bearer $TOKEN" https://localhost:8443/metrics | grep node_health_engine
 ```
 
@@ -456,16 +456,16 @@ Prometheus picks up only those `PrometheusRule`s whose namespace and labels pass
 `release: kube-prometheus-stack`):
 
 ```sh
-helm upgrade --install node-health-engine ./charts/node-health-engine \
-  --namespace node-health-engine-system --create-namespace \
+helm upgrade --install 0xpulse ./charts/0xpulse \
+  --namespace 0xpulse-system --create-namespace \
   --set metrics.serviceMonitor.enabled=true \
   --set metrics.prometheusRule.enabled=true \
   --set-json 'metrics.serviceMonitor.labels={"release":"kube-prometheus-stack"}' \
   --set-json 'metrics.prometheusRule.labels={"release":"kube-prometheus-stack"}'
 ```
 
-Check: `kubectl get prometheusrule -n node-health-engine-system` and in the Prometheus
-UI - Status -> Rules, the `node-health-engine.*` groups.
+Check: `kubectl get prometheusrule -n 0xpulse-system` and in the Prometheus
+UI - Status -> Rules, the `0xpulse.*` groups.
 
 ---
 
@@ -528,7 +528,7 @@ suspended (or until the node recovers after the pause is lifted).
 **Full stop with cleanup** - stop the engine and remove the taints by hand:
 
 ```sh
-kubectl -n node-health-engine-system scale deployment/node-health-engine-controller-manager --replicas=0
+kubectl -n 0xpulse-system scale deployment/0xpulse-controller-manager --replicas=0
 # now the engine will not overwrite anything; remove only the engine's taints:
 kubectl get nodes -o json | jq -r '.items[] | .metadata.name as $n |
   .spec.taints[]? | select(.key|startswith("nodehealth.io/")) |

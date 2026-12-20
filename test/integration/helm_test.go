@@ -41,18 +41,18 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	nodehealthv1alpha1 "github.com/nodehealth-io/node-health-engine/api/v1alpha1"
+	nodehealthv1alpha1 "github.com/0xmajor0x/0xPulse/api/v1alpha1"
 )
 
 // The scenario installs the chart under one release, into a namespace of the
 // same name. Every resource of the release is named after the release name
-// and a hyphen (the "node-health-engine.fullname" helper of the chart): that
+// and a hyphen (the "0xpulse.fullname" helper of the chart): that
 // prefix is what tells the objects of the release from the objects of the
 // Kustomize deployment when the cluster is searched for what is left behind.
 const (
 	helmReleaseName = "nhe-it-helm"
 	// helmDeployment is the name of the Deployment of the release.
-	helmDeployment = helmReleaseName + "-node-health-engine"
+	helmDeployment = helmReleaseName + "-0xpulse"
 	// helmTestName is the name of the Plugin and of the NodeTest that the
 	// scenario runs through the Helm-installed manager.
 	helmTestName = "helm-echo"
@@ -328,8 +328,8 @@ func TestHelmSplitImage(t *testing.T) {
 		tag        string
 		wantErr    bool
 	}{
-		{image: "nodehealth-engine/manager:helm", repository: "nodehealth-engine/manager", tag: "helm"},
-		{image: "nodehealth-engine/manager", repository: "nodehealth-engine/manager", tag: "latest"},
+		{image: "0xpulse/manager:helm", repository: "0xpulse/manager", tag: "helm"},
+		{image: "0xpulse/manager", repository: "0xpulse/manager", tag: "latest"},
 		{image: "registry:5000/nhe/manager:dev", repository: "registry:5000/nhe/manager", tag: "dev"},
 		{image: "registry:5000/nhe/manager", repository: "registry:5000/nhe/manager", tag: "latest"},
 		{image: "manager@sha256:0123456789abcdef", wantErr: true},

@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Command taints is a node-health-engine plugin that counts the taints of
+// Command taints is a 0xPulse plugin that counts the taints of
 // the node it runs on.
 //
 // The plugin only reports. Whether a number of taints is acceptable is up to
@@ -32,7 +32,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	kubernetes "k8s.io/client-go/kubernetes"
 
-	"github.com/nodehealth-io/node-health-engine/pkg/sdk"
+	"github.com/0xmajor0x/0xPulse/pkg/sdk"
 )
 
 // params are the NodeTest params of the plugin.

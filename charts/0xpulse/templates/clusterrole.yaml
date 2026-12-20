@@ -9,9 +9,9 @@ here whenever that file changes.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: {{ include "node-health-engine.fullname" . }}-manager-role
+  name: {{ include "0xpulse.fullname" . }}-manager-role
   labels:
-    {{- include "node-health-engine.labels" . | nindent 4 }}
+    {{- include "0xpulse.labels" . | nindent 4 }}
 rules:
 - apiGroups:
   - ""

@@ -1,4 +1,4 @@
-# Kind cluster for developing and testing node-health-engine.
+# Kind cluster for developing and testing 0xPulse.
 #
 #   kind create cluster --name nhe --config hack/kind/cluster.yaml
 #

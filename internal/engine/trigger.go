@@ -17,7 +17,7 @@ limitations under the License.
 package engine
 
 import (
-	"github.com/nodehealth-io/node-health-engine/api/v1alpha1"
+	"github.com/0xmajor0x/0xPulse/api/v1alpha1"
 )
 
 // TriggerOf returns the trigger of a run: spec.trigger, or Manual when the

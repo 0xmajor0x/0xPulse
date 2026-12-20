@@ -7,7 +7,7 @@ spec:
   displayName: Taints
   description: Counts the taints of a node and reports them as metrics.
   pod:
-    image: nodehealth-engine/plugin-taints:dev
+    image: 0xpulse/plugin-taints:dev
     serviceAccountName: plugin-taints
     automountServiceAccountToken: true
   outputs:

@@ -23,7 +23,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nodehealth-io/node-health-engine/api/v1alpha1"
+	"github.com/0xmajor0x/0xPulse/api/v1alpha1"
 )
 
 // worstState builds one worst-case entry: a 512-byte summary and 128 metric

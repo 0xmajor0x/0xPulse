@@ -27,7 +27,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/nodehealth-io/node-health-engine/pkg/sdk"
+	"github.com/0xmajor0x/0xPulse/pkg/sdk"
 )
 
 // params are the NodeTest params of the plugin: integers a float64 does not

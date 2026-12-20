@@ -27,8 +27,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 
-	"github.com/nodehealth-io/node-health-engine/api/v1alpha1"
-	"github.com/nodehealth-io/node-health-engine/pkg/sdk"
+	"github.com/0xmajor0x/0xPulse/api/v1alpha1"
+	"github.com/0xmajor0x/0xPulse/pkg/sdk"
 )
 
 // Default resources of the plugin container when the Plugin does not set
@@ -158,7 +158,7 @@ func BuildPod(run *v1alpha1.CheckRun, test *v1alpha1.NodeTest, plugin *v1alpha1.
 			Name:      PodName(run.UID, run.Namespace, run.Name),
 			Namespace: run.Namespace,
 			Labels: map[string]string{
-				"app.kubernetes.io/managed-by": "node-health-engine",
+				"app.kubernetes.io/managed-by": "0xpulse",
 				v1alpha1.LabelManaged:          "true",
 				v1alpha1.LabelTrigger:          string(TriggerOf(run)),
 			},

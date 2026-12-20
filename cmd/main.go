@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Command manager runs node-health-engine: it schedules NodeTests, queues
+// Command manager runs 0xPulse: it schedules NodeTests, queues
 // their CheckRuns and launches the plugin Pods on the nodes under test.
 package main
 
@@ -45,9 +45,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
-	nodehealthv1alpha1 "github.com/nodehealth-io/node-health-engine/api/v1alpha1"
-	"github.com/nodehealth-io/node-health-engine/internal/controller"
-	"github.com/nodehealth-io/node-health-engine/internal/engine"
+	nodehealthv1alpha1 "github.com/0xmajor0x/0xPulse/api/v1alpha1"
+	"github.com/0xmajor0x/0xPulse/internal/controller"
+	"github.com/0xmajor0x/0xPulse/internal/engine"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -155,7 +155,7 @@ func main() {
 	}
 
 	//nolint:staticcheck // client-go EventRecorder matches record.NewFakeRecorder in unit tests
-	recorder := mgr.GetEventRecorderFor("node-health-engine")
+	recorder := mgr.GetEventRecorderFor("0xpulse")
 
 	if err := (&controller.PluginReconciler{
 		Client:   mgr.GetClient(),

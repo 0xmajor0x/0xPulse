@@ -1,7 +1,7 @@
 {{/*
 Expand the name of the chart.
 */}}
-{{- define "node-health-engine.name" -}}
+{{- define "0xpulse.name" -}}
 {{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" }}
 {{- end }}
 
@@ -9,7 +9,7 @@ Expand the name of the chart.
 Full name of the release: the name of the ServiceAccount and the Deployment.
 The names of the other resources are this name with a suffix.
 */}}
-{{- define "node-health-engine.fullname" -}}
+{{- define "0xpulse.fullname" -}}
 {{- if .Values.fullnameOverride }}
 {{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" }}
 {{- else }}
@@ -25,16 +25,16 @@ The names of the other resources are this name with a suffix.
 {{/*
 Chart name and version, as used by the chart label.
 */}}
-{{- define "node-health-engine.chart" -}}
+{{- define "0xpulse.chart" -}}
 {{- printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
 {{- end }}
 
 {{/*
 Labels of every resource of the chart.
 */}}
-{{- define "node-health-engine.labels" -}}
-helm.sh/chart: {{ include "node-health-engine.chart" . }}
-{{ include "node-health-engine.selectorLabels" . }}
+{{- define "0xpulse.labels" -}}
+helm.sh/chart: {{ include "0xpulse.chart" . }}
+{{ include "0xpulse.selectorLabels" . }}
 {{- if .Chart.AppVersion }}
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- end }}
@@ -47,17 +47,17 @@ Deployment and of the metrics Service. Never add a label that changes from
 one upgrade to the next (a chart or app version): the selector of a
 Deployment is immutable.
 */}}
-{{- define "node-health-engine.selectorLabels" -}}
-app.kubernetes.io/name: {{ include "node-health-engine.name" . }}
+{{- define "0xpulse.selectorLabels" -}}
+app.kubernetes.io/name: {{ include "0xpulse.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
 
 {{/*
 Name of the ServiceAccount the manager runs as.
 */}}
-{{- define "node-health-engine.serviceAccountName" -}}
+{{- define "0xpulse.serviceAccountName" -}}
 {{- if .Values.serviceAccount.create }}
-{{- default (include "node-health-engine.fullname" .) .Values.serviceAccount.name }}
+{{- default (include "0xpulse.fullname" .) .Values.serviceAccount.name }}
 {{- else }}
 {{- default "default" .Values.serviceAccount.name }}
 {{- end }}
@@ -68,7 +68,7 @@ Name of the container and Service port of the metrics endpoint: "https"
 when the metrics are served securely, "http" otherwise. The ServiceMonitor
 refers to it as well.
 */}}
-{{- define "node-health-engine.metricsPortName" -}}
+{{- define "0xpulse.metricsPortName" -}}
 {{- ternary "https" "http" .Values.metrics.secure }}
 {{- end }}
 
@@ -82,7 +82,7 @@ checksum/config annotation of the Pod.
 Booleans are always passed with an explicit value (--flag=true or
 --flag=false), so that a flag is never flipped by the default of the binary.
 */}}
-{{- define "node-health-engine.managerArgs" -}}
+{{- define "0xpulse.managerArgs" -}}
 - --health-probe-bind-address=:{{ .Values.healthProbePort }}
 - --leader-elect={{ .Values.leaderElection.enabled }}
 - --max-concurrent-runs={{ .Values.queue.maxConcurrentRuns }}

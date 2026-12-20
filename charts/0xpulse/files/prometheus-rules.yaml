@@ -1,12 +1,12 @@
-# Alerting rules of node-health-engine, rendered under spec of the PrometheusRule
+# Alerting rules of 0xPulse, rendered under spec of the PrometheusRule
 # by templates/prometheusrule.yaml (metrics.prometheusRule.enabled).
 #
 # Manual mirror of spec.groups of config/prometheus/alerts.yaml, the copy the
 # kustomize deployment applies. Keep the two identical. Check with:
 #
-#   diff <(sed -n '/^spec:/,$p' config/prometheus/alerts.yaml | tail -n +2) <(tail -n +8 charts/node-health-engine/files/prometheus-rules.yaml)
+#   diff <(sed -n '/^spec:/,$p' config/prometheus/alerts.yaml | tail -n +2) <(tail -n +8 charts/0xpulse/files/prometheus-rules.yaml)
   groups:
-    - name: node-health-engine.node
+    - name: 0xpulse.node
       rules:
         - alert: NodeHealthUnhealthy
           expr: node_health_engine_node_health{health="Unhealthy"} == 1
@@ -36,7 +36,7 @@
               Tests not passing: {{ range $i, $s := . }}{{ if $i }}, {{ end }}{{ $s.Labels.namespace }}/{{ $s.Labels.test }} ({{ $s.Labels.verdict }}){{ end }}.{{ end }}
               Inspect with `kubectl get nodehealth {{ $labels.node }} -o yaml`.
 
-    - name: node-health-engine.check-runs
+    - name: 0xpulse.check-runs
       rules:
         # Error and TimedOut mean that a check could not be executed, as
         # opposed to Failed, which is the check finding a problem. Such runs
@@ -128,7 +128,7 @@
               --max-concurrent-per-node), lower maxConcurrentRuns of the tests that
               hog the queue, or give this test a higher priority.
 
-    - name: node-health-engine.engine
+    - name: 0xpulse.engine
       rules:
         # Without the metrics none of the rules above can fire: an engine that
         # is down, or is no longer scraped, is otherwise silent.
@@ -138,9 +138,9 @@
           labels:
             severity: critical
           annotations:
-            summary: "node-health-engine is not scraped by Prometheus"
+            summary: "0xPulse is not scraped by Prometheus"
             description: >-
-              The metrics of node-health-engine have been missing for more than
+              The metrics of 0xPulse have been missing for more than
               10 minutes. Either the engine is down and no node is being checked,
               or the scrape is broken (ServiceMonitor, metrics RBAC, network).
               Check the Deployment of the engine in the namespace it was

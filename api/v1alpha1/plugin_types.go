@@ -187,7 +187,7 @@ type PluginStatus struct {
 // +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=".status.conditions[?(@.type=='Ready')].status"
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
 
-// Plugin is the Schema for the plugins API. A Plugin tells node-health-engine
+// Plugin is the Schema for the plugins API. A Plugin tells 0xPulse
 // how to run a check; it can be added or changed at any time and takes effect
 // on the next CheckRun without restarting the engine.
 type Plugin struct {
