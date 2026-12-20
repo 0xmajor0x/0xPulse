@@ -302,6 +302,35 @@ func TestNodeHealthOfANodeTheStatusLeavesOut(t *testing.T) {
 			},
 		},
 	})
+	// The manager has the new test and its full report before the manual run
+	// is created: a run created in the same breath as its NodeTest can be
+	// dispatched before the informer of the manager lists the test, and is
+	// then refused Error/TestNotFound on the cache miss (#100) - the run
+	// would say nothing about the derivation. The report also re-proves the
+	// premise for the second test: with no run finished, the failing test
+	// leaves the worker out as well. (The first manual run waits behind the
+	// report of omit-pass above, which is its barrier.)
+	desc = fmt.Sprintf("the status of the failing test to report %d targets, %d listed and %d omitted",
+		total, engine.MaxStatusNodes, omitted)
+	waitUntil(t, defaultWaitTimeout, desc, func() (bool, error) {
+		var test nodehealthv1alpha1.NodeTest
+		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: "omit-fail"}, &test); err != nil {
+			return false, err
+		}
+		if test.Status.ObservedGeneration < test.Generation || test.Status.Summary.Total != int32(total) {
+			return false, nil
+		}
+		if test.Status.NodesListed != engine.MaxStatusNodes || test.Status.NodesOmitted != int32(omitted) {
+			return false, fmt.Errorf("nodesListed %d, nodesOmitted %d, want %d and %d",
+				test.Status.NodesListed, test.Status.NodesOmitted, engine.MaxStatusNodes, omitted)
+		}
+		for _, state := range test.Status.Nodes {
+			if slices.Contains(workers, state.Name) {
+				return false, fmt.Errorf("worker %s has an entry in the status of omit-fail, want it left out", state.Name)
+			}
+		}
+		return true, nil
+	})
 	runManualUntilResult(t, "omit-fail", target, nodehealthv1alpha1.VerdictFail)
 	desc = fmt.Sprintf("NodeHealth %s to fail the second test and the Node to carry its taint", target)
 	waitUntil(t, defaultWaitTimeout, desc, func() (bool, error) {
@@ -378,6 +407,7 @@ func runManualUntilResult(
 ) *nodehealthv1alpha1.CheckRun {
 	t.Helper()
 	ctx := context.Background()
+	var last *nodehealthv1alpha1.CheckRun
 	for attempt := 1; attempt <= runAttempts; attempt++ {
 		name := fmt.Sprintf("%s-manual-%d", test, attempt)
 		createCheckRun(t, &nodehealthv1alpha1.CheckRun{
@@ -391,15 +421,26 @@ func runManualUntilResult(
 				if run.Status.Result != nil && run.Status.Result.Status == string(status) {
 					return run
 				}
+				last = run
 				break
 			}
 			time.Sleep(pollInterval)
 		}
-		t.Logf("CheckRun %s did not end with the result %s in time; trying the next attempt", name, status)
+		if last == nil {
+			t.Logf("CheckRun %s did not finish in time; trying the next attempt", name)
+		} else {
+			t.Logf("CheckRun %s ended %s/%s (message %q) without the result %s; trying the next attempt",
+				name, last.Status.Phase, last.Status.Reason, last.Status.Message, status)
+			if last.Status.Log != "" {
+				t.Logf("CheckRun %s carried the log tail %q", name, last.Status.Log)
+			}
+		}
 		stale := &nodehealthv1alpha1.CheckRun{ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: name}}
 		_ = client.IgnoreNotFound(k8sClient.Delete(ctx, stale))
 	}
-	t.Fatalf("%d manual runs of %s on %s ended without the result %s", runAttempts, test, node, status)
+	t.Fatalf("%d manual runs of %s on %s ended without the result %s; the last ended %s/%s (message %q, log tail %q)",
+		runAttempts, test, node, status,
+		last.Status.Phase, last.Status.Reason, last.Status.Message, last.Status.Log)
 	return nil
 }
 
