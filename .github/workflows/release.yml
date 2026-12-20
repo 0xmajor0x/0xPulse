@@ -403,12 +403,14 @@ jobs:
         run: mkdir -p sbom
 
       # syft reads the pushed image out of the registry (the action carries
-      # the login), so the SBOM describes the manifest list the release
-      # names, not a local rebuild.
+      # the login and prefixes the plain image reference with its own
+      # registry: source - an explicit prefix became registry:registry:...
+      # and failed the first tag run), so the SBOM describes the manifest
+      # list the release names, not a local rebuild.
       - name: Scan the manager image
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
-          image: registry:${{ env.IMAGE_PREFIX }}/manager:${{ needs.decide.outputs.tag }}
+          image: ${{ env.IMAGE_PREFIX }}/manager:${{ needs.decide.outputs.tag }}
           format: spdx-json
           output-file: sbom/manager.spdx.json
           registry-username: ${{ github.actor }}
@@ -419,7 +421,7 @@ jobs:
       - name: Scan the taints plugin image
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
-          image: registry:${{ env.IMAGE_PREFIX }}/plugin-taints:${{ needs.decide.outputs.tag }}
+          image: ${{ env.IMAGE_PREFIX }}/plugin-taints:${{ needs.decide.outputs.tag }}
           format: spdx-json
           output-file: sbom/plugin-taints.spdx.json
           registry-username: ${{ github.actor }}
@@ -430,7 +432,7 @@ jobs:
       - name: Scan the params plugin image
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
-          image: registry:${{ env.IMAGE_PREFIX }}/plugin-params:${{ needs.decide.outputs.tag }}
+          image: ${{ env.IMAGE_PREFIX }}/plugin-params:${{ needs.decide.outputs.tag }}
           format: spdx-json
           output-file: sbom/plugin-params.spdx.json
           registry-username: ${{ github.actor }}
