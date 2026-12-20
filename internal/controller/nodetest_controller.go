@@ -165,6 +165,12 @@ func (r *NodeTestReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 	}
 
+	// The events of the reconcile are computed where their causes are
+	// derived, and recorded once the status write below has made them
+	// durable or no write was needed (issue #118): a conflict on the write
+	// is a requeue, and the retry records them once, not twice.
+	var events []nodeTestEvent
+
 	// The trigger annotation fires a run on every target node; the nonce
 	// makes run names deterministic, so a retried reconcile adds nothing.
 	if nonce := test.Annotations[v1alpha1.AnnotationTrigger]; nonce != "" && nonce != status.LastTrigger {
@@ -177,8 +183,14 @@ func (r *NodeTestReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 		status.LastTrigger = nonce
 		log.Info("Triggered CheckRuns", "created", created, "nodes", len(targets))
 		if !test.Spec.Actions.DisableEvents {
-			r.Recorder.Eventf(&test, corev1.EventTypeNormal, "Triggered",
-				"Created %d run(s) across %d target node(s) through the %s annotation", created, len(targets), v1alpha1.AnnotationTrigger)
+			// The count is the one of the attempt that will write the status:
+			// after a conflict it can be 0, because the retry finds the runs of
+			// its predecessor already created.
+			events = append(events, nodeTestEvent{
+				eventType: corev1.EventTypeNormal,
+				reason:    "Triggered",
+				message:   fmt.Sprintf("Created %d run(s) across %d target node(s) through the %s annotation", created, len(targets), v1alpha1.AnnotationTrigger),
+			})
 		}
 	}
 
@@ -192,11 +204,12 @@ func (r *NodeTestReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 
 	listed, omitted := engine.TrimNodeStates(states)
 
-	// The transitions are emitted while test.Status is still the previous
+	// The transitions are computed while test.Status is still the previous
 	// status: the baseline is the nodes it listed, and omittedBefore is how
-	// many of them it left out (issue #97).
+	// many of them it left out (issue #97). Recording waits for the status
+	// write below (issue #118).
 	if !test.Spec.Actions.DisableEvents {
-		r.emitTransitions(&test, before, listed, test.Status.NodesOmitted)
+		events = append(events, transitionsOf(before, listed, test.Status.NodesOmitted)...)
 	}
 
 	status.Nodes = listed
@@ -214,6 +227,9 @@ func (r *NodeTestReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 			return ctrl.Result{}, err
 		}
 	}
+	// The events follow the write that made their cause durable: on a
+	// conflict they were never recorded, and the retry records them once.
+	r.record(&test, events)
 	// The metrics registry is fed the full derivation, so the entries of the
 	// nodes the status leaves out are kept too.
 	reported := test
@@ -468,8 +484,18 @@ func setConditions(status *v1alpha1.NodeTestStatus, test *v1alpha1.NodeTest, plu
 	meta.SetStatusCondition(&status.Conditions, expectations)
 }
 
-// emitTransitions reports nodes that started or stopped failing. The event
-// message carries the plugin summary, so it is cut like every other.
+// nodeTestEvent is one event a reconcile owes: it is computed where its
+// cause is derived and recorded after the status write that made the cause
+// durable (issue #118), so that a conflict on the write cannot repeat it.
+type nodeTestEvent struct {
+	eventType string
+	reason    string
+	message   string
+}
+
+// transitionsOf returns the events for the nodes that started or stopped
+// failing. The event message carries the plugin summary, so it is cut like
+// every other.
 //
 // Only the nodes the status lists are walked: a node the cap leaves out
 // records nothing, in either direction, so its events cannot repeat on every
@@ -480,19 +506,35 @@ func setConditions(status *v1alpha1.NodeTestStatus, test *v1alpha1.NodeTest, plu
 // rules. A node it did not list is a target that joined the test only when
 // the previous status left nothing out (omittedBefore is zero): otherwise it
 // may have been failing beyond the cap all along, and it records nothing.
-func (r *NodeTestReconciler) emitTransitions(test *v1alpha1.NodeTest, before map[string]v1alpha1.NodeState, listed []v1alpha1.NodeState, omittedBefore int32) {
+func transitionsOf(before map[string]v1alpha1.NodeState, listed []v1alpha1.NodeState, omittedBefore int32) []nodeTestEvent {
+	events := make([]nodeTestEvent, 0, len(listed))
 	joined := omittedBefore == 0
 	for _, state := range listed {
 		old, had := before[state.Name]
 		started := (had && !old.Failing) || (!had && joined)
 		switch {
 		case state.Failing && started:
-			r.Recorder.Eventf(test, corev1.EventTypeWarning, "NodeCheckFailed", "%s",
-				truncateUTF8("Node "+state.Name+" fails: "+describe(state), 1000))
+			events = append(events, nodeTestEvent{
+				eventType: corev1.EventTypeWarning,
+				reason:    "NodeCheckFailed",
+				message:   truncateUTF8("Node "+state.Name+" fails: "+describe(state), 1000),
+			})
 		case had && old.Failing && !state.Failing:
-			r.Recorder.Eventf(test, corev1.EventTypeNormal, "NodeRecovered", "%s",
-				truncateUTF8("Node "+state.Name+" passes again: "+describe(state), 1000))
+			events = append(events, nodeTestEvent{
+				eventType: corev1.EventTypeNormal,
+				reason:    "NodeRecovered",
+				message:   truncateUTF8("Node "+state.Name+" passes again: "+describe(state), 1000),
+			})
 		}
+	}
+	return events
+}
+
+// record makes the Eventf calls of the events a reconcile computed. test is
+// the object the events are attached to.
+func (r *NodeTestReconciler) record(test *v1alpha1.NodeTest, events []nodeTestEvent) {
+	for _, e := range events {
+		r.Recorder.Eventf(test, e.eventType, e.reason, "%s", e.message)
 	}
 }
 
