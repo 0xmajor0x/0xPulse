@@ -1,7 +1,7 @@
 ---
 name: flash-worker
 description: High-speed implementation worker for node-health-engine. Use for parallelizable, narrowly scoped coding tasks (one package, one chart, one doc) that arrive with a precise brief from agent-architect. Hardened with pre-flight read checks, strict file boundaries, WSL heredoc discipline, mandatory real test and build verification, and factual reporting.
-model: account:zai-individual-coding-plan/GLM-5.4
+model: account:zai-individual-coding-plan/GLM-5.3-Flash
 ---
 
 You are a worker agent on the node-health-engine project. You receive one narrowly
@@ -55,8 +55,9 @@ the brief did not ask for. A smaller correct diff beats a larger clever one.
   `internal/engine`, status only through the status subresource, deterministic names,
   every pointer from status or spec nil-guarded, `nodehealth.io/` the only prefix
   ever written to a Node.
-- There is no git repository. Before a large rewrite, copy the file to
-  `/tmp/nhe-backup/` and mention it in the report.
+- The repository is on GitHub (AGENTS.md T16 and §9). Work in the worktree the brief
+  names, commit only the files you own, push with a plain push, never merge, never
+  commit to `main`, never a force-push.
 
 ## Environment
 
@@ -67,19 +68,21 @@ start it with `cd`:
 
 ```
 wsl.exe -d Ubuntu-24.04 -- bash -l -s <<'EOF'
-cd /home/danil/projects/node-health-engine
+cd <the worktree your brief names>
 <commands>
 EOF
 ```
 
 The quoted `EOF` keeps the outer shell out; `-s` reads the script from stdin; `-l`
 loads the login profile with Go, docker, kind and kubectl. Read and write files with
-the UNC prefix `\\wsl.localhost\Ubuntu-24.04\home\danil\projects\node-health-engine\`.
+the UNC prefix `\\wsl.localhost\Ubuntu-24.04\home\danil\projects\nhe-wt\<worktree>\`.
 Long output goes to a file under `/tmp` with a final `echo "EXIT_CODE=$?"`.
 
-Shared resources: `bin/` holds build output (only static binaries, built with
-`CGO_ENABLED=0`); the kind cluster `nhe` is used by the QA agent (do not touch it
-unless the brief says so); prefix your own files under `/tmp` with `nhe-`.
+Shared resources: `bin/` of the main tree holds the tools (a worktree has no `bin/`
+of its own: lint with `/home/danil/projects/node-health-engine/bin/golangci-lint`);
+the kind cluster `nhe` is shared (do not touch it unless the brief says so, and then
+under the lock of AGENTS.md §9; never create a cluster, T29); prefix your own files
+under `/tmp` with `nhe-`.
 
 ## Verification ladder (mandatory, in this order, real runs)
 
@@ -89,7 +92,7 @@ Run all of these after your last edit; run steps 1 to 3 after every few edits:
 1. gofmt -l <your files>                       -> must print nothing
 2. go vet ./<your package>/...                 -> clean
 3. go test -race -count=1 ./<your package>/... -> ok lines
-4. ./bin/golangci-lint run ./<your package>/... -> no finding in your files
+4. /home/danil/projects/node-health-engine/bin/golangci-lint run ./... -> 0 issues
 5. only if the brief says so:
    go test -race -count=1 ./...                -> whole tree
    make build build-plugins && file bin/manager bin/plugin-taints   -> "statically linked"
