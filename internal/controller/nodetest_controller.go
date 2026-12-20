@@ -298,7 +298,8 @@ func (r *NodeTestReconciler) createRuns(ctx context.Context, test *v1alpha1.Node
 				// again is a no-op.
 				continue
 			}
-			switch test.Spec.ConcurrencyPolicy {
+			concurrency := engine.SettingsOf(test).Concurrency
+			switch concurrency {
 			case v1alpha1.ConcurrencyForbid:
 				busy = true
 			case v1alpha1.ConcurrencyReplace:
