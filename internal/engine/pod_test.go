@@ -19,6 +19,7 @@ package engine
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -99,6 +100,78 @@ func TestBuildInput(t *testing.T) {
 	var decoded sdk.Input
 	if err := json.Unmarshal(raw, &decoded); err != nil || decoded.Node != "w1" || decoded.Params["maxTaints"] != float64(2) {
 		t.Errorf("the Input does not round trip through the SDK: %+v, %v", decoded, err)
+	}
+}
+
+// TestBuildInputRefusesAnInputOverTheLimit pins the size cap of the Input:
+// one environment string of a Linux process is at most MAX_ARG_STRLEN
+// (128 KiB), so an Input over engine.MaxParamsBytes can never start the
+// container of the plugin and BuildInput refuses it, which is what turns the
+// run into Error/InvalidParams at dispatch.
+func TestBuildInputRefusesAnInputOverTheLimit(t *testing.T) {
+	run, test, plugin := fixture()
+	// A deadline with a full nanosecond part, so both marshals of a case have
+	// the same length and the boundary case lands exactly on the limit.
+	deadline := time.Date(2027, 1, 1, 0, 0, 0, 123456789, time.UTC)
+
+	// The frame of the boundary params: the Input with an empty value is
+	// marshaled once, and the pad fills it up to the limit exactly. Every a
+	// of the pad adds exactly one byte to the marshaled Input.
+	test.Spec.Params = &runtime.RawExtension{Raw: []byte(`{"pad":""}`)}
+	base, err := BuildInput(run, test, plugin, deadline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseJSON, err := base.JSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pad := MaxParamsBytes - len(baseJSON)
+	if pad < 0 {
+		t.Fatalf("the Input without params is already %d bytes, over the limit of %d", len(baseJSON), MaxParamsBytes)
+	}
+	paramsOfPad := func(n int) *runtime.RawExtension {
+		return &runtime.RawExtension{Raw: []byte(`{"pad":"` + strings.Repeat("a", n) + `"}`)}
+	}
+
+	for _, tc := range []struct {
+		name    string
+		params  *runtime.RawExtension
+		exact   int // when set, the marshaled Input must be exactly this long
+		wantErr bool
+	}{
+		{name: "nil params", params: nil},
+		{name: "a params of one byte", params: paramsOfPad(1)},
+		{name: "an input exactly at the limit", params: paramsOfPad(pad), exact: MaxParamsBytes},
+		{name: "an input one byte over the limit", params: paramsOfPad(pad + 1), wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			test.Spec.Params = tc.params
+			in, err := BuildInput(run, test, plugin, deadline)
+			if !tc.wantErr {
+				if err != nil {
+					t.Fatalf("BuildInput() error = %v", err)
+				}
+				raw, err := in.JSON()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(raw) > MaxParamsBytes {
+					t.Errorf("BuildInput() accepted an Input of %d bytes, over the limit of %d", len(raw), MaxParamsBytes)
+				}
+				if tc.exact != 0 && len(raw) != tc.exact {
+					t.Errorf("the boundary case is an Input of %d bytes, want exactly %d", len(raw), tc.exact)
+				}
+				return
+			}
+			want := fmt.Sprintf("the input of the plugin is %d bytes as JSON, at most %d reach it (engine.MaxParamsBytes): the params of the NodeTest are too large", MaxParamsBytes+1, MaxParamsBytes)
+			if err == nil {
+				t.Fatalf("BuildInput() accepted an Input of %d bytes, want the error %q", MaxParamsBytes+1, want)
+			}
+			if err.Error() != want {
+				t.Errorf("BuildInput() error = %q, want %q", err.Error(), want)
+			}
+		})
 	}
 }
 

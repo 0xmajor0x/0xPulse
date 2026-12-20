@@ -74,6 +74,13 @@ func valueOr[T int32 | int64](v *T, fallback T) T {
 	return fallback
 }
 
+// MaxParamsBytes bounds the Input of a plugin as JSON. One environment
+// string of a Linux process is at most MAX_ARG_STRLEN (128 KiB), the Input
+// carries more than the params (the run, the node, the deadline), and every
+// Pod of every target carries the whole JSON, so params beyond 64 KiB could
+// never start a container and are refused at dispatch instead.
+const MaxParamsBytes = 64 << 10
+
 // BuildInput returns the Input the plugin receives for a run.
 func BuildInput(run *v1alpha1.CheckRun, test *v1alpha1.NodeTest, plugin *v1alpha1.Plugin, deadline time.Time) (*sdk.Input, error) {
 	in := &sdk.Input{
@@ -95,6 +102,13 @@ func BuildInput(run *v1alpha1.CheckRun, test *v1alpha1.NodeTest, plugin *v1alpha
 			return nil, fmt.Errorf("%s: params must be a JSON object: %w", ReasonInvalidParams, err)
 		}
 		in.Params = params
+	}
+	n, err := in.JSON()
+	if err != nil {
+		return nil, fmt.Errorf("encoding plugin input: %w", err)
+	}
+	if len(n) > MaxParamsBytes {
+		return nil, fmt.Errorf("the input of the plugin is %d bytes as JSON, at most %d reach it (engine.MaxParamsBytes): the params of the NodeTest are too large", len(n), MaxParamsBytes)
 	}
 	return in, nil
 }

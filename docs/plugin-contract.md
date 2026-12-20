@@ -198,7 +198,7 @@ The label value is set only when it is valid as a label value (at most 63 charac
 
 ## 8. Parameters and DecodeParams
 
-`NodeTest.spec.params` is an arbitrary JSON object. The engine passes it to `Input.params` as the API server serves it and performs only one check: the parameters must be exactly one JSON object, and no number may lie beyond the range of a `float64` (otherwise the run ends as `Error` / `InvalidParams` right at dispatch). The schema of the parameters is defined by each plugin itself and declared in the description of the `Plugin`.
+`NodeTest.spec.params` is an arbitrary JSON object. The engine passes it to `Input.params` as the API server serves it and performs two checks: the parameters must be exactly one JSON object, and no number may lie beyond the range of a `float64` (otherwise the run ends as `Error` / `InvalidParams` right at dispatch). The whole `Input` must also stay within `engine.MaxParamsBytes` (64 KiB) as JSON: one environment string of a Linux process cannot carry more, so a larger params object ends every run of the test as `Error` / `InvalidParams` at dispatch. The schema of the parameters is defined by each plugin itself and declared in the description of the `Plugin`.
 
 `(*sdk.Input).DecodeParams(out)` in Go:
 
