@@ -517,10 +517,18 @@ func (r *CheckRunReconciler) adopt(ctx context.Context, run *v1alpha1.CheckRun, 
 // at once (requeueOnConflict). A run whose NodeTest is gone can never be
 // adopted: the miss of the cache is confirmed with the API server first
 // (getConfirmed), and only a NotFound of both ends the pass without a write
-// and without an error, because a retry could never succeed. The status of
-// the run is never touched here.
+// and without an error, because a retry could never succeed. The same goes
+// for a run that ended Error/TestNotFound (#109): it is the history of no
+// NodeTest, so adopting it would hand it to whichever test carries the name
+// later, for the garbage collector to delete it with that test. The status
+// of the run is never touched here.
 func (r *CheckRunReconciler) adoptFinal(ctx context.Context, run *v1alpha1.CheckRun) error {
 	if metav1.GetControllerOf(run) != nil {
+		return nil
+	}
+	// Before the NodeTest is read: no patch and no error, a retry could never
+	// make the run right.
+	if run.Status.Phase == v1alpha1.CheckRunError && run.Status.Reason == engine.ReasonTestNotFound {
 		return nil
 	}
 	test := &v1alpha1.NodeTest{}
