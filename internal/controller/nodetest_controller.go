@@ -441,19 +441,36 @@ func setConditions(status *v1alpha1.NodeTestStatus, test *v1alpha1.NodeTest, plu
 		ObservedGeneration: test.Generation,
 	}
 	if pluginFound && len(plugin.Spec.Outputs) > 0 {
+		// Only outputs of kind metric count as declared metrics, the kind the
+		// CRD spells as its default: empty counts, "metric" counts, "detail"
+		// does not, and a kind the CRD rejects does not count either.
 		declared := map[string]bool{}
+		details := map[string]bool{}
 		for _, output := range plugin.Spec.Outputs {
-			declared[output.Name] = true
+			switch output.Kind {
+			case "", "metric":
+				declared[output.Name] = true
+			case "detail":
+				details[output.Name] = true
+			}
 		}
-		var missing []string
+		var missing, asDetails []string
 		for _, expectation := range test.Spec.Expect {
 			if !declared[expectation.Metric] {
 				missing = append(missing, expectation.Metric)
+				if details[expectation.Metric] {
+					asDetails = append(asDetails, expectation.Metric)
+				}
 			}
 		}
 		if len(missing) > 0 {
 			expectations.Status, expectations.Reason = metav1.ConditionFalse, ReasonUndeclaredMetric
-			expectations.Message = "metrics not declared by Plugin " + plugin.Name + ": " + strings.Join(missing, ", ")
+			if len(asDetails) > 0 {
+				expectations.Message = "metrics not declared as metrics by Plugin " + plugin.Name + ": " + strings.Join(missing, ", ") +
+					" (declared as details: " + strings.Join(asDetails, ", ") + ")"
+			} else {
+				expectations.Message = "metrics not declared by Plugin " + plugin.Name + ": " + strings.Join(missing, ", ")
+			}
 		}
 	}
 	meta.SetStatusCondition(&status.Conditions, expectations)
