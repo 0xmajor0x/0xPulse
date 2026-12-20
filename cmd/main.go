@@ -176,6 +176,7 @@ func main() {
 		Client:               mgr.GetClient(),
 		Scheme:               mgr.GetScheme(),
 		Recorder:             recorder,
+		APIReader:            mgr.GetAPIReader(),
 		MaxConcurrentRuns:    flags.maxConcurrentRuns,
 		MaxConcurrentPerNode: flags.maxConcurrentPerNode,
 		PodStartTimeout:      flags.podStartTimeout,

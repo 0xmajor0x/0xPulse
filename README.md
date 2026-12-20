@@ -707,9 +707,9 @@ The transition events only cover the nodes the status lists: a test with `nodesO
 - 5 fields - `minute hour day_of_month month day_of_week`, for example `*/5 * * * *` (there is no seconds field);
 - descriptors: `@yearly` (also `@annually`), `@monthly`, `@weekly`, `@daily` (also `@midnight`), `@hourly`;
 - `@every <duration>` - for example `@every 1m`, `@every 1h30m`: the interval after the previous slot, not tied to the wall clock; after downtime the catch-up is made immediately and the grid starts counting anew;
-- time zone prefix: `CRON_TZ=Europe/Moscow */5 * * * *` (the parser also accepts `TZ=`). Without the prefix the local zone of the manager process is used, so it is better to set the zone explicitly.
+- time zone prefix: `CRON_TZ=Europe/Moscow */5 * * * *` (the parser also accepts `TZ=`). The zone is the text between `=` and the first space, and the expression follows the space: a prefix without a zone, without the space or without the expression behind it (`CRON_TZ=Europe/Moscow`, `TZ=UTC`, `CRON_TZ=`), or with a tab instead of the space, is rejected before it reaches the parser. Without the prefix the local zone of the manager process is used, so it is better to set the zone explicitly.
 
-An unparsable schedule does not break the test silently: `Ready=False` with reason `InvalidSchedule`, `status.nextScheduleTime` is empty, scheduled runs are not created (the trigger annotation still works). The same goes for an expression that parses but has no occurrence in the five years after now, such as `0 0 31 2 *`: without the check such a test would be looked at again every second.
+An unparsable schedule does not break the test silently: `Ready=False` with reason `InvalidSchedule`, `status.nextScheduleTime` is empty, scheduled runs are not created (the trigger annotation still works). The same goes for an expression that parses but has no occurrence in the five years after now, such as `0 0 31 2 *`: without the check such a test would be looked at again every second. A malformed prefix is such an error too, and `ParseSchedule` never panics: a panic of the parser itself is turned into the same `InvalidSchedule` condition.
 
 ### First run
 
@@ -731,6 +731,8 @@ Applies when the node already has an active (`Pending` or `Running`) run of *thi
 | `Forbid` (default) | The new run for this node is skipped. |
 | `Replace` | The active run is deleted, a new one is created. |
 | `Allow` | One more run is created. |
+
+A trigger annotation that fires in the same reconcile that schedules a cron slot is judged against the run of that slot: `Forbid` skips the trigger (the nonce is consumed anyway), `Replace` deletes the run of the slot, `Allow` creates both.
 
 ### suspend
 
@@ -936,7 +938,7 @@ All the engine's own metrics have the prefix `node_health_engine_` and are regis
 | `node_health_engine_check_runs_total` | Counter | `namespace`, `test`, `node`, `trigger`, `phase`, `reason` | Runs that reached a final phase, the ones refused at dispatch included. `trigger`: `Schedule` / `Trigger` / `Manual`; `phase`: `Succeeded` / `Failed` / `Error` / `TimedOut`; `reason`: why the run ended, empty for `Succeeded`. Series of a deleted test or node are removed. |
 | `node_health_engine_check_run_duration_seconds` | Histogram | `namespace`, `test`, `node` | Time from dispatch to the final phase. Series of a deleted test or node are removed. |
 | `node_health_engine_check_run_queue_seconds` | Histogram | `namespace`, `test` | Time in the queue before dispatch. Stale series are removed when the `NodeTest` is deleted. |
-| `node_health_engine_check_runs_active` | Gauge | `phase` | How many `Pending` and `Running` runs the dispatcher saw in the latest pass (a snapshot at the start of the pass). |
+| `node_health_engine_check_runs_active` | Gauge | `phase` | How many `Pending` and `Running` runs there are; exact within one watch interval (2 s) after a run finished. |
 | `node_health_engine_node_verdict` | Gauge | `namespace`, `test`, `node`, `verdict`, `failing` | `1` for each (test, node) pair. `verdict`: `Pass` / `Fail` / `Error` / `None` (no finished run); `failing`: `true` / `false`. Series of a deleted test or node are removed. |
 | `node_health_engine_plugin_metric` | Gauge | `namespace`, `test`, `node`, `plugin`, `metric` | Metrics from the result of the latest run (`metric` is a key from `result.metrics`). Stale series are removed when the `NodeTest` or the node is deleted. |
 | `node_health_engine_node_health` | Gauge | `node`, `health` | `1` for every node; `health`: `Healthy` / `Degraded` / `Unhealthy` / `Unknown`. Series of deleted nodes are removed. |
@@ -1222,7 +1224,7 @@ go test -tags=integration -v -count=1 -timeout=10m ./test/integration/...
 
 Integration test variables (read by `TestMain` in `test/integration/helpers_test.go`): `INTEGRATION_NAMESPACE` (`nhe-it`), `TAINTS_PLUGIN_IMAGE` (`nodehealth-engine/plugin-taints:dev`), `PARAMS_PLUGIN_IMAGE` (`nodehealth-engine/plugin-params:dev`), `BUSYBOX_IMAGE` (`busybox:1.36`), `SYSTEM_NAMESPACE` (`node-health-engine-system`), `KUBECONFIG`. `HELM_CHART_DIR` points at the Helm chart and switches the Helm scenario on (`hack/e2e.sh` sets it when `helm` is on the host). The load scenario is opt-in: `LOAD_TEST=true` enables it and `LOAD_TESTS` sets how many NodeTests it creates (300 by default); it loads the cluster on purpose, so `make e2e` never sets either variable.
 
-CI (`.github/workflows/`): `test.yml` - `go test -race -count=1 ./...`, then `govulncheck`; `lint.yml` - building golangci-lint, `make lint-config`, `make lint`, `helm lint charts/node-health-engine` and `shellcheck hack/*.sh`; `test-e2e.yml` - one `Run on kind (<minor>)` job per minor of `hack/k8s-versions.txt` (see [Supported Kubernetes versions](#supported-kubernetes-versions)). Dependabot opens dependency pull requests weekly, one ecosystem for the Go module and one for the actions (`.github/dependabot.yml`).
+CI (`.github/workflows/`): `test.yml` - `go test -race -count=1 ./...`, then `govulncheck`; `lint.yml` - building golangci-lint, `make lint-config`, `make lint`, `helm lint charts/node-health-engine` and `shellcheck hack/*.sh`; `test-e2e.yml` - one `Run on kind (<minor>)` job per minor of `hack/k8s-versions.txt` (see [Supported Kubernetes versions](#supported-kubernetes-versions)); `dependencies.yml` - the daily report issue `Dependency report: vulnerabilities or drift`, whose body carries the outputs of both checks under one budget of 65000 bytes (the logs share it and are cut at a line boundary when they exceed their share, and the body says so), with the step failing loudly when the create or the edit fails. Dependabot opens dependency pull requests weekly, one ecosystem for the Go module and one for the actions (`.github/dependabot.yml`).
 
 ### Code generation
 
