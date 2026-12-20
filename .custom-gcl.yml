@@ -8,4 +8,8 @@ plugins:
   # logcheck validates structured logging calls and parameters (e.g., balanced key-value pairs)
   - module: "sigs.k8s.io/logtools"
     import: "sigs.k8s.io/logtools/logcheck/gclplugin"
-    version: latest
+    # Raised on purpose, from `latest` to this pin, so that a new release of
+    # the plugin cannot change what the linter checks unasked: the job
+    # golangci-lint of .github/workflows/lint.yml builds the custom binary
+    # with this version (`make golangci-lint` reads it from this file).
+    version: v0.11.0

@@ -2790,7 +2790,11 @@ func TestCheckRunLeavesARefusedManualRunAlone(t *testing.T) {
 		t.Errorf("writes = %+v, want %+v", *counted, want)
 	}
 
-	// A final run is not looked at any more.
+	// The run is final and already carries its owner: the refusal wrote the
+	// status first and patched the NodeTest in right after, so adoptFinal on
+	// this pass finds the owner in place and cleanupFinalPod finds no Pod
+	// (since #92 a final run without an owner would be adopted here). The
+	// pass proves the refusal stays one status write and one event.
 	expectReconcile(t, ctx, r, req("ns", "probe"), ctrl.Result{}, nil)
 	again := fetch(t, ctx, c, key, &v1alpha1.CheckRun{})
 	if !reflect.DeepEqual(first.Status, again.Status) || again.ResourceVersion != first.ResourceVersion {
