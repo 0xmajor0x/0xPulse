@@ -204,7 +204,7 @@ The label value is set only when it is valid as a label value (at most 63 charac
 
 - `out` is a pointer to a struct with json tags; missing parameters leave the default values, so initialize the struct with the defaults before the call.
 - Keys are compared **exactly and case-sensitively**: an unknown key is an error wherever it occurs: at the top level, in a nested object, in an array of objects. A typo (`maxtaints` instead of `maxTaints`) leads to an `Error` run, not to a silent default.
-- The keys of maps are data: inside a `map[string]T` any key is accepted. Only structs, and slices and arrays of them, are checked.
+- The keys of maps are data: inside a `map[string]T` any key is accepted, while the values of a map are checked when they are structs (slices, arrays, maps and pointers to structs included): since #117, a wrong-case or unknown key inside a map value is an error, reported with the path of the value (`groups[a].maxtaints`); a scalar or interface element type is not opened.
 - If there are no parameters (`params` is absent or empty), `DecodeParams` does nothing.
 - Numbers keep the digits the API server serves: an integer arrives in an `int`, `int64` or `uint64` field without passing through a `float64`; a fraction goes into a `float64` field. A number that does not fit the field is an error, never a rounded value.
 - The API server keeps an integer exactly up to 2^63-1. Beyond that it stores the nearest `float64` and serves its shortest decimal: `18446744073709551615` comes back as `18446744073709552000`. The engine and the SDK pass that on as it is and cannot bring the digits back, so keep integer params within `int64`.

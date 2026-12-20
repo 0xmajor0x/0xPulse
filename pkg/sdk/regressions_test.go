@@ -271,3 +271,95 @@ func TestDecodeParamsRejectsUnknownKeysInSlicesOfStructs(t *testing.T) {
 		t.Fatalf("DecodeParams() = %+v, %v", ok, err)
 	}
 }
+
+// Issue #117: the struct values of a map are checked like every struct.
+// encoding/json matches keys case-insensitively there too, so a wrong-case key
+// inside a map value must fail loudly, reported with the path of the value.
+func TestDecodeParamsRejectsUnknownKeysInMapValues(t *testing.T) {
+	type inner struct {
+		MaxTaints int `json:"maxTaints"`
+	}
+	type cfg struct {
+		Groups map[string]inner            `json:"groups"`
+		Per    map[string][]inner          `json:"per"`
+		Nodes  map[string]*inner           `json:"nodes"`
+		Trees  map[string]map[string]inner `json:"trees"`
+	}
+	cases := []struct {
+		name    string
+		params  map[string]any
+		wantErr string
+	}{
+		{
+			"wrong-case key in a struct value",
+			map[string]any{"groups": map[string]any{"a": map[string]any{"maxtaints": float64(5)}}},
+			`unknown field "groups[a].maxtaints"`,
+		},
+		{
+			"slice of structs in a map",
+			map[string]any{"per": map[string]any{"w1": []any{map[string]any{"maxtaints": float64(1)}}}},
+			`unknown field "per[w1][0].maxtaints"`,
+		},
+		{
+			"pointer to a struct in a map",
+			map[string]any{"nodes": map[string]any{"w1": map[string]any{"maxtaints": float64(1)}}},
+			`unknown field "nodes[w1].maxtaints"`,
+		},
+		{
+			"map nested in a map",
+			map[string]any{"trees": map[string]any{"row": map[string]any{"a": map[string]any{"maxtaints": float64(1)}}}},
+			`unknown field "trees[row][a].maxtaints"`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := (&Input{Params: tc.params}).DecodeParams(&cfg{})
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("DecodeParams() error = %v, want it to mention %q", err, tc.wantErr)
+			}
+		})
+	}
+
+	// Arbitrary keys are accepted, and a map whose element type is a scalar or
+	// an interface is not opened: only the struct values inside are checked.
+	var ok cfg
+	err := (&Input{Params: map[string]any{
+		"groups": map[string]any{"anything": map[string]any{"maxTaints": float64(1)}},
+		"per":    map[string]any{"w1": []any{map[string]any{"maxTaints": float64(4)}}},
+		"nodes":  map[string]any{"w1": map[string]any{"maxTaints": float64(3)}},
+		"trees":  map[string]any{"row": map[string]any{"other": map[string]any{"maxTaints": float64(2)}}},
+	}}).DecodeParams(&ok)
+	if err != nil || ok.Groups["anything"].MaxTaints != 1 || ok.Per["w1"][0].MaxTaints != 4 ||
+		ok.Nodes["w1"] == nil || ok.Nodes["w1"].MaxTaints != 3 || ok.Trees["row"]["other"].MaxTaints != 2 {
+		t.Errorf("DecodeParams() = %+v, %v", ok, err)
+	}
+
+	type scalars struct {
+		Labels map[string]string  `json:"labels"`
+		Counts map[string]int     `json:"counts"`
+		Ratios map[string]float64 `json:"ratios"`
+		Flags  map[string]bool    `json:"flags"`
+		Any    map[string]any     `json:"any"`
+	}
+	got := scalars{}
+	err = (&Input{Params: map[string]any{
+		"labels": map[string]any{"anything": "ok"},
+		"counts": map[string]any{"anything": float64(1)},
+		"ratios": map[string]any{"anything": num("1.5")},
+		"flags":  map[string]any{"anything": true},
+		"any":    map[string]any{"arbitrary": map[string]any{"nested": "data"}},
+	}}).DecodeParams(&got)
+	if err != nil || got.Labels["anything"] != "ok" || got.Counts["anything"] != 1 ||
+		got.Ratios["anything"] != 1.5 || !got.Flags["anything"] || got.Any["arbitrary"] == nil {
+		t.Errorf("DecodeParams() = %+v, %v", got, err)
+	}
+
+	// A JSON null value is not opened, whatever the element type.
+	var nulls cfg
+	if err := (&Input{Params: map[string]any{
+		"groups": nil,
+		"nodes":  map[string]any{"w1": nil},
+	}}).DecodeParams(&nulls); err != nil || nulls.Nodes["w1"] != nil {
+		t.Errorf("DecodeParams() = %+v, %v; want null values accepted untouched", nulls, err)
+	}
+}
