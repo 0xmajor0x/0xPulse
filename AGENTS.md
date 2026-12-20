@@ -37,6 +37,16 @@
 > run and the cooldown of §3.2, the phase predicate of §3.3, seven required
 > checks, and the facts of §7 and §11.
 
+> Revised a fifth time on 2026-12-20, after the merges of #94, #110 to #113, #119, #101,
+> #120, #129 to #133, #138, #140, #141, #145 to #147, #134, #148 to #151, #139, #143,
+> #152, #153, #155, #154, #158 and #159: every row up to NHE-87 fixed and marked with
+> its evidence, the derivation of the NodeHealth and the transitions under the cap
+> (§3.3), the net under the Pod cleanup (§3.1), a miss of the cache confirmed with the
+> API server (§3.2), the byte budgets of both status lists, the events after the status
+> write, the order of the action plan (§3.5), the Go side of the enum defaults (§4),
+> `make verify-generated` (§7, T17), the trial merge before every merge (T41), the
+> CI-first gate (§7, §8.1, §9) and the facts of §11.
+
 ## 0. The rules that cost the most when broken
 
 1. **Static binaries only.** Build with `CGO_ENABLED=0` (see T1). Distroless has no glibc.
@@ -85,8 +95,10 @@ Plugin ──used by──> NodeTest (cron schedule + targets + thresholds + act
           NodeHealth (one per node) + taints/labels under nodehealth.io/ on the Node
 ```
 
-- **Plugin** (namespaced): the Pod template of a check. Changed at any time, takes
-  effect on the next CheckRun. Nothing reconciles a Plugin except usage reporting.
+- **Plugin** (namespaced): the Pod template of a check. Changed at any time, takes effect on
+  the next CheckRun. Its controller only reports: the usage (`status.tests`) and an image
+  change; it is reconciled when the Plugin changes and when a NodeTest that uses it is
+  created, repointed or deleted (#95).
 - **NodeTest** (namespaced): binds a Plugin to nodes (`nodeSelector`, `excludeNodes`,
   `includeControlPlane`, default true) and a schedule; owns the runs it schedules.
 - **CheckRun** (namespaced): one execution on one node; `spec` is immutable (CEL);
@@ -110,13 +122,13 @@ invalid.
 | `internal/controller/` | Four thin reconcilers + field indexes | everything above, `controller-runtime`, `client-go` (events, pod logs) | — | All Kubernetes I/O happens here |
 | `plugins/taints/` | Reference plugin (`package main`) | `pkg/sdk`, `client-go` | `internal/*`, `api/*` | Counts node taints; reports only, never decides |
 | `test/plugins/params/` | Reference Go plugin (`package main`), built by `make build-plugins` and run by the suite | `pkg/sdk` | `internal/*`, `api/*` | Reports every param with the Go type it was read as (the number contract, #20); `docs/writing-a-go-plugin.md` is built from it |
-| `cmd/main.go` | Wiring: flags, manager, field indexes, controllers, probes | — | — | Keep the `+kubebuilder:scaffold:*` markers |
+| `cmd/main.go`, `cmd/*_test.go` | Wiring: flags, manager, field indexes, controllers, probes; unit tests that keep the repository honest where a shell check would be the alternative (the README against the tree and against the metrics of `engine`, the recipes of the Makefile, the ClusterRole of the chart against `role.yaml`, the issue body of the dependency report, the constants table of `docs/architecture.md`) | — | — | Keep the `+kubebuilder:scaffold:*` markers |
 | `config/` | Kustomize: `crd/bases` + `rbac/role.yaml` (generated), `samples/`, `manager/`, `default/`, `prometheus/`, `network-policy/` | — | — | Generated files are never edited by hand |
 | `charts/node-health-engine/` | Helm chart | — | — | **Manual mirror**: `crds/*.yaml` and `templates/clusterrole.yaml` copy the generated files |
-| `hack/` | `kind-load.sh`, `e2e.sh`, `k8s-versions.sh` and `k8s-versions.txt` (the supported Kubernetes minors and their kind node images), `kind/cluster.yaml`, `boilerplate.go.txt` | — | — | Shell scripts; keep `set -euo pipefail`; executable (`100755`, T26) |
-| `.github/` | `workflows/` (`lint.yml`, `test.yml`, `test-e2e.yml` with one leg per Kubernetes minor, `k8s-matrix-drift.yml`, `dependencies.yml`), `dependabot.yml`, `ISSUE_TEMPLATE/` (`bug.yml`, `config.yml`) | — | — | Action pins are commit hashes with the version in a comment; every clone step sets `GIT_DEFAULT_HASH: sha256` (T25) |
+| `hack/` | `kind-load.sh`, `e2e.sh`, `k8s-versions.sh` and `k8s-versions.txt` (the supported Kubernetes minors and their kind node images), `kind/cluster.yaml`, `boilerplate.go.txt`, `verify-generated.sh` (NHE-69), `dependency-report.sh` (NHE-66) | — | — | Shell scripts; keep `set -euo pipefail`; executable (`100755`, T26) |
+| `.github/` | `workflows/` (`lint.yml`, `test.yml`, `test-e2e.yml` with one leg per Kubernetes minor, `k8s-matrix-drift.yml`, `dependencies.yml`; the job `Generated files` lives in `lint.yml`, NHE-69), `dependabot.yml`, `ISSUE_TEMPLATE/` (`bug.yml`, `config.yml`) | — | — | Action pins are commit hashes with the version in a comment; every clone step sets `GIT_DEFAULT_HASH: sha256` (T25) |
 | `CONTRIBUTING.md`, `SECURITY.md`, `LICENSE` | How a defect is reported and a change proposed; private vulnerability reporting; Apache-2.0 | — | — | English only (§0.16) |
-| `test/integration/` | Integration suite, build tag `integration`: one scenario per file (`scenarios_test.go`, `params_test.go`, `helm_test.go`, `manual_targets_test.go`, `handover_test.go`, `prometheusrule_test.go`) and the helpers in `helpers_test.go`; `load_test.go` is the opt-in load scenario of the dispatcher (`LOAD_TEST=1`, never run by `make e2e`) | `api/v1alpha1`, `internal/engine`, `controller-runtime` client | `internal/controller` | Needs the kind cluster (§7, §11); every wait is a poll with a deadline, never a `time.Sleep` (the measurement window of the load scenario is the one deliberate wait) |
+| `test/integration/` | Integration suite, build tag `integration`: one scenario per file (`scenarios_test.go`, `params_test.go`, `helm_test.go`, `manual_targets_test.go`, `handover_test.go`, `prometheusrule_test.go`) and the helpers in `helpers_test.go`; `load_test.go` is the opt-in load scenario of the dispatcher (`LOAD_TEST=1`, never run by `make e2e`) | `api/v1alpha1`, `internal/engine`, `controller-runtime` client | `internal/controller` | Needs the kind cluster (§7, §11); every wait is a poll with a deadline, never a `time.Sleep` (the measurement window of the load scenario is the one deliberate wait); the marker of the suite on cluster-scoped objects is the label key `nhe.io/scenario` (`scenarioLabel` in `helpers_test.go`): a scenario that creates Nodes sets it and keeps its own cleanup, and `TestMain` deletes every Node that carries the key before the first scenario, waits for them to be gone (60 s) and fails the run over survivors, so a killed run leaves nothing behind (NHE-85, #144) |
 | `docs/runbook.md` | Operations runbook | — | — | English only (§0.16) |
 | `docs/architecture.md` | Architecture: principles, controllers, queue, scheduler, node actions, NodeHealth aggregation, constants and timings, failures and restarts, observability | — | — | English only (§0.16) |
 | `docs/plugin-contract.md` | Plugin contract: how the engine runs a plugin, Input and Result schemas, stdout and exit codes, deadline, Pod security and RBAC, params and `DecodeParams`, Go SDK reference, shell plugins, author checklist | — | — | English only (§0.16) |
@@ -157,17 +169,25 @@ a fatal waiting reason
 `CreateContainerConfigError`, `CreateContainerError`) is recorded verbatim.
 
 Timings (`checkrun_controller.go`): `watchInterval` 2 s (every active run is looked at
-again), `podGrace` 15 s (a run is `TimedOut`/`DeadlineExceeded` once its start is
-more than `timeout + podGrace` ago, 75 s at the default `timeoutSeconds` of 60),
-`logGrace` 30 s (retries to read a finished Pod's output, each read bounded to 15 s),
-`maxLogBytes` 1 MiB, `logTailBytes` 4096 (kept on unsucceeded runs), `maxPodAttempts` 3.
-`PodStuck` (`Error`) fires when the Pod is still not `Running` after
-`--pod-start-timeout` (default 30 s, `cmd/main.go`). `execute` tests the deadline
-before the start timeout, so `PodStuck` is reachable only while
-`pod-start-timeout < timeout + podGrace`: with the defaults it is; a NodeTest with
-`timeoutSeconds` of 15 or less can never show it (NHE-17). The plugin Pod is deleted
-when the run is final, unless `--keep-failed-pods` (default false) keeps the Pods of
-runs that did not succeed.
+again), `podGrace` 15 s (a run is `TimedOut`/`DeadlineExceeded` once its start is more than
+`timeout + podGrace` ago, 75 s at the default `timeoutSeconds` of 60), `logGrace` 30 s
+(retries to read a finished Pod's output, each read bounded to 15 s); a failed read inside
+the grace is a poll, not a reconcile error: `collect` returns `errLogsNotReady` and
+`reconcile` requeues on the watch interval instead of handing the key to the backoff of the
+queue, so the grace is a bound (#104), `maxLogBytes` 1 MiB, `logTailBytes` 4096 (kept on
+unsucceeded runs), `maxPodAttempts` 3. `PodStuck` (`Error`) fires when the Pod is still not
+`Running` after `--pod-start-timeout` (default 30 s, `cmd/main.go`). `execute` tests the
+deadline before the start timeout, so `PodStuck` is reachable only while `pod-start-timeout
+< timeout + podGrace`: with the defaults it is; a NodeTest with `timeoutSeconds` of 15 or
+less can never show it (NHE-17). The plugin Pod is deleted when the run is final, unless
+`--keep-failed-pods` (default false) keeps the Pods of runs that did not succeed. The final
+pass of the reconciler is the net under that cleanup (#98): a run finished by a path that
+never looked at its Pod (`PluginNotFound`, `TestNotFound`, `LogsUnavailable`, a delete that
+failed) loses the Pod there (`cleanupFinalPod`), and a failed delete comes back as the
+reconcile error. A Pod that is being deleted no longer short-circuits the deadline (#103):
+past `timeout + podGrace` its run ends `TimedOut`/`DeadlineExceeded` all the same; inside
+the deadline it is waited for, and `PodStuck` and the fatal waiting reasons never apply to
+it.
 
 ### 3.2 The queue
 
@@ -216,26 +236,39 @@ runs that did not succeed.
   ownership is asserted on the object `waitForRunOwner` returns, never on the
   snapshot of `waitForRunFinal`: the refusal is written before the owner
   patch, and a poll can fall between the two.
-- Under the same flag a run that claims `trigger: Schedule` or `Trigger` is held
-  against the shape the engine gives its own runs (NHE-38): a scheduled run is
-  `engine.RunName(test, node, spec.scheduledTime)`, a trigger run is
-  `engine.TriggerRunName(test, node, nonce)` with the nonce stamped on the run as
-  the `nodehealth.io/trigger` annotation (`engine.NameOfEngineRun`). The NodeTest
-  controller stamps it on every trigger run it creates: the annotation on the
-  NodeTest alone would not do, a human may change it while the run waits in the
-  queue. Anything else is `Error`/`NotEngineMade`. It is a consistency check, not
-  a boundary: a hand-made run that carries a forged name, slot and nonce passes.
+- Under the same flag a run that claims `trigger: Schedule` or `Trigger` is held against the
+  shape the engine gives its own runs (NHE-38): a scheduled run is `engine.RunName(test,
+  node, spec.scheduledTime)`, a trigger run is `engine.TriggerRunName(test, node, nonce)`
+  with the nonce stamped on the run as the `nodehealth.io/trigger` annotation
+  (`engine.NameOfEngineRun`). The NodeTest controller stamps it on every trigger run it
+  creates: the annotation on the NodeTest alone would not do, a human may change it while
+  the run waits in the queue. Anything else is `Error`/`NotEngineMade`. A trigger run whose
+  nonce is longer than `engine.MaxTriggerNonceBytes` (128 bytes) is refused the same way
+  (#128). It is a consistency check, not a boundary: a hand-made run that carries a forged
+  name, slot and nonce passes.
+- **A miss of the informer cache is not a deletion (NHE-62, #100).** `lookupTest`,
+  `lookupPlugin`, the Node read of `refuseUntargeted` and `adoptFinal` go through
+  `getConfirmed`: a NotFound of the cache is confirmed with one read from the API server
+  (`APIReader`, `mgr.GetAPIReader()`); only a NotFound of both refuses a run or ends an
+  adoption, any other error is returned and retried. An object that only the API server has
+  is used for the pass and kept in the cache of the pass. The executor reads the NodeTest
+  and the Plugin of a `Running` run through the same door (#137): the run ends
+  `TestNotFound` or `PluginNotFound` only when the API server does not have the object
+  either, and an error of that read is returned and leaves the run `Running`.
 - `node_health_engine_check_runs_total` counts every final run exactly once, the
   ones refused at dispatch included (they carry no duration): `record` calls
   `engine.CountRun`, and the counter has a `reason` label (NHE-42).
 
 ### 3.3 Node state is derived, never accumulated
 
-`NodeTest.status.nodes[]` is recomputed on every reconcile from the retained finished
-runs: `nodeStates` → `engine.SortRuns` (finish time, then name) → `engine.DeriveNodeState`.
-A Fail grows the failure streak, a Pass the success streak, an Error is neutral. The node
-is `Failing` once the failure streak reaches `failureThreshold` and stops once the
-success streak reaches `successThreshold`. Consequences:
+`NodeTest.status.nodes[]` is recomputed on every reconcile from the retained finished runs:
+`nodeStates` → `engine.SortRuns` (finish time, then name) → `engine.DeriveNodeState`. A Fail
+grows the failure streak, a Pass the success streak, an Error is neutral, and a run that
+ended `Error`/`TestNotFound` is the history of no NodeTest (NHE-70, #109): `runViewOf`
+leaves it out here and in the checks of the NodeHealth, `adoptFinal` never adopts it, and a
+NodeTest created later under the same name neither inherits nor deletes it. The node is
+`Failing` once the failure streak reaches `failureThreshold` and stops once the success
+streak reaches `successThreshold`. Consequences:
 
 - Nothing is lost on restart; the same history always gives the same state.
 - The state is only as correct as the retained history (NHE-07: retention must be at
@@ -245,50 +278,91 @@ success streak reaches `successThreshold`. Consequences:
 - `metav1.Time` has second precision: runs finishing in the same second are ordered
   by name.
 - `status.nodes[]` holds at most `engine.MaxStatusNodes` (1000) entries (NHE-51):
-  `nodeStates` derives every target, `engine.TrimNodeStates` keeps the failing ones
-  first and the rest by name, and `status.nodesListed` / `status.nodesOmitted` say
-  how the list is cut. The summary, the transition events and the metrics registry
-  are computed from the full derivation (`engine.SetTestStates` is fed that one,
-  not the status). The cap keeps the status writable: above about 2500 to 7000
-  targets, by the size of an entry, the API server refused the whole write. Open:
-  `NodeHealthReconciler` still reads the state of a node out of this list, so a
-  node it leaves out loses the check of the test (NHE-52, #90).
-- A status write that leaves `status.phase` alone (the `attempts` counter of a
-  running run whose Pod was recreated) does not reach the NodeTest controller: its
-  `CheckRun` watch carries `checkRunPhaseChanged`, an update passes only when the
-  phase moved, create and delete pass (NHE-27). What the NodeTest status takes
-  from a run moves with the phase or with the run: finished runs are written in
-  one status update, `status.active` counts phases, `prune` deletes.
+  `nodeStates` derives every target, `engine.TrimNodeStates` keeps the failing ones first
+  and the rest by name, and `status.nodesListed` / `status.nodesOmitted` say how the list is
+  cut, and so does the byte budget: at most `engine.MaxStatusNodesBytes` (1 MiB) of JSON,
+  whichever limit is reached first (NHE-71, #114). The size of an entry is its marshaled
+  JSON, about 220 bytes bare and about 19 KB at the worst case of a 512-byte summary and 128
+  metric names of 128 bytes, so a metric-heavy plugin is cut by size long before by count;
+  the first entry is always kept. The summary, the transition events and the metrics
+  registry are computed from the full derivation (`engine.SetTestStates` is fed that one,
+  not the status). The cap keeps the status writable: above about 2500 to 7000 targets, by
+  the size of an entry, the API server refused the whole write. Closed by #90 (PR #101): the
+  NodeHealth of a node is derived from the runs of the node, not out of this list (the
+  paragraph at the end of this section).
+- A status write that leaves `status.phase` alone (the `attempts` counter of a running run
+  whose Pod was recreated) does not reach the NodeTest controller: its `CheckRun` watch
+  carries `checkRunPhaseChanged`, an update passes only when the phase moved, create and
+  delete pass (NHE-27). What the NodeTest status takes from a run moves with the phase or
+  with the run: finished runs are written in one status update, `status.active` counts
+  phases, `prune` deletes. The events of a reconcile (`Triggered`, `NodeCheckFailed`,
+  `NodeRecovered`) are computed where their cause is derived and recorded after the status
+  write succeeded, or when no write was needed (NHE-75, #118): a conflict is a requeue, and
+  the retry records each of them once. `PluginUpdated` follows the same order in the Plugin
+  controller (NHE-86, #156); `CheckRunReconciler.finish` and `NodeHealthReconciler.announce`
+  always did: an event follows the status write that makes its cause durable.
+
+The NodeHealth of a node is derived the same way, never copied out of this list (NHE-52,
+#90). `NodeHealthReconciler` lists the finished runs of the node through the field index
+`CheckRunNodeIndex` on `spec.node` (registered in `cmd/main.go` and in `newClient`), groups
+them by namespace and test, and replays them with `engine.SortRuns` and
+`engine.DeriveNodeState` under `engine.SettingsOf`; a test counts for the node when
+`engine.Targets` says so, listed in its status or not, so the cap takes neither the check
+nor the taint of a node away. The conversion of a run is `runViewOf` (`runview.go`), shared
+by the NodeTest and the NodeHealth controller. What wakes it: the fingerprint of the Node, a
+phase change of a run of the node (`checkRunPhaseChanged`, `checkrun_predicate.go`), and a
+NodeTest event through `nodeTestEvents` (`nodehealth_watches.go`): create and delete pass,
+an update passes when the generation moved or the shape of the status list changed, and then
+wakes the nodes the old and the new object list, so a node the test stops targeting drops
+its check and its actions on that reconcile (#102); every NodeHealth wakes while
+`nodesOmitted` is above zero. `status.checks[]` is capped like `status.nodes[]` (NHE-72,
+#115): `engine.TrimCheckStates` keeps the failing checks first and the rest by namespace and
+name, at most `engine.MaxStatusChecks` (1000) entries and `engine.MaxStatusNodesBytes` (1
+MiB) of JSON, the first entry always kept; `checksListed` and `checksOmitted` say how the
+list is cut, and the counters, the plan and the health come from the full set.
+
+The transition events cover only the nodes the status lists (#97): `transitionsOf` walks the
+trimmed list; a node the cap leaves out records nothing in either direction (its signal is
+`summary.failing` and its `NodeHealth`); a node the previous status did not list is reported
+as new only when the previous status left nothing out. The rule reads `status.nodesOmitted`
+of the previous status, so the call stands before `test.Status` is replaced.
 
 ### 3.4 The `NHE_INPUT` contract
 
-The engine injects `NHE_INPUT` (JSON `sdk.Input`: `apiVersion`, `run{name, namespace,
-uid, test, plugin, trigger}`, `node`, `deadline`, `params`) plus `NHE_NODE`, `NHE_RUN`,
-`NHE_TEST`, `NHE_PLUGIN`, `NHE_TRIGGER`. A plugin prints one JSON line to stdout
-(`status` Pass|Fail, `summary`, `metrics` as numbers, `details`) and exits 0, and sends
-its logs to stderr. `engine.ParseResult` takes the **last** stdout line that is a JSON
-object with `status` `Pass` or `Fail` and decodes cleanly, so a banner or any other
-line before it is tolerated and a line that is not a JSON object is skipped. A
-`{...}` line that does not decode, or a result with more than 128 metrics or a metric
-name over 128 characters, is an error: with exit code 0 the run ends
-`Error`/`InvalidOutput`, with `malformed result JSON: ...` (the first decode failure)
-or `no result line: ...` when no result line was found, or with the message of the
-violated limit (NHE-12, NHE-20). At most 1 MiB of Pod output is read, and the
-last 4096 bytes are kept as `status.log` on runs that did not succeed. Unknown params
-fail the run, at the top level, in nested objects and in arrays of objects (T6).
+The engine injects `NHE_INPUT` (JSON `sdk.Input`: `apiVersion`, `run{name, namespace, uid,
+test, plugin, trigger}`, `node`, `deadline`, `params`) plus `NHE_NODE`, `NHE_RUN`,
+`NHE_TEST`, `NHE_PLUGIN`, `NHE_TRIGGER`. A plugin prints one JSON line to stdout (`status`
+Pass|Fail, `summary`, `metrics` as numbers, `details`) and exits 0, and sends its logs to
+stderr. `engine.ParseResult` takes the **last** stdout line that is a JSON object with
+`status` `Pass` or `Fail` and decodes cleanly, so a banner or any other line before it is
+tolerated and a line that is not a JSON object is skipped. A `{...}` line that does not
+decode, or a result with more than 128 metrics or a metric name over 128 characters, is an
+error: with exit code 0 the run ends `Error`/`InvalidOutput`, with `malformed result JSON:
+...` (the first decode failure) or `no result line: ...` when no result line was found, or
+with the message of the violated limit (NHE-12, NHE-20). At most 1 MiB of Pod output is
+read, and the last 4096 bytes are kept as `status.log` on runs that did not succeed. Unknown
+params fail the run, at the top level, in nested objects and in arrays of objects (T6). The
+Input as JSON is bounded by `engine.MaxParamsBytes` (64 KiB): one environment string of a
+Linux process carries at most 128 KiB, and the Input holds more than the params. Above the
+bound `BuildInput` returns an error that names the size, and every run of the test ends
+`Error`/`InvalidParams` at dispatch, without a Pod (NHE-56). Measured without the bound: 128
+KiB of params end `Error`/`PluginExited` with a message that names neither params nor size.
 
 ### 3.5 The engine owns `nodehealth.io/` on Nodes
 
 Only keys with the prefix `nodehealth.io/` are ever written to or removed from a Node
-(`engine.OwnedPrefix`; the CRD enforces the prefix on `actions.*.key`). On every
-NodeHealth reconcile `engine.PlanNode` rebuilds that part of the node: everything not
-owned is kept as is, everything owned is replaced by the plan built from the tests the
-node is **failing** (threshold reached, not merely a Fail verdict). Labels get their
-`value` or `failing`; taints get their `value` or `<namespace>.<NodeTest>` shortened to
-63 characters. Two tests claiming the same taint key+effect collapse into the first.
-A taint is compared by key + effect + value only (T4). An action whose value
-Kubernetes rejects as a label value is skipped and reported as an `InvalidAction`
-event on the NodeHealth, never sent to the Node (NHE-02).
+(`engine.OwnedPrefix`; the CRD enforces the prefix on `actions.*.key`). On every NodeHealth
+reconcile `engine.PlanNode` rebuilds that part of the node: everything not owned is kept as
+is, everything owned is replaced by the plan built from the tests the node is **failing**
+(threshold reached, not merely a Fail verdict). Labels get their `value` or `failing`;
+taints get their `value` or `<namespace>.<NodeTest>` shortened to 63 characters. Two tests
+claiming the same taint key+effect, or the same label key, collapse into the action of the
+lexically first `namespace/name`: the NodeHealth reconcile sorts the NodeTests by namespace
+and name right after the `List`, because the informer cache answers in an order that changes
+between reconciles and `NodePlan.AddAction` keeps the first action per key (NHE-76, #121);
+the `InvalidAction` events come out in the same order. A taint is compared by key + effect +
+value only (T4). An action whose value Kubernetes rejects as a label value is skipped and
+reported as an `InvalidAction` event on the NodeHealth, never sent to the Node (NHE-02).
 
 Corollaries to remember: a human who adds a `nodehealth.io/*` label or taint loses it
 on the next reconcile; when no test targets a node any more (or all tests were
@@ -299,12 +373,22 @@ same taints survive an uninstall of the engine and must be removed by hand
 ### 3.6 Scheduling
 
 `engine.ParseSchedule` accepts a 5-field cron expression, `@descriptor` or `@every 1m`,
-optionally prefixed with `CRON_TZ=`. A new NodeTest runs immediately unless
-`deferFirstRun` is set; after downtime or `suspend` exactly one catch-up run (the most
-recent missed slot) is made; `startingDeadlineSeconds` drops slots older than the
-deadline. Run names are deterministic (§4.3): a retry of the same slot creates nothing
-new. The `nodehealth.io/trigger` annotation fires a run on every target node when its
-value differs from `status.lastTrigger`; the value is a nonce and must be new.
+optionally prefixed with `CRON_TZ=`. A prefix that carries no zone, no space or no
+expression (#127) is an error before the library is called (robfig/cron v3.0.1 slices the
+zone out of the spec and panics without the space), and `engine.ParseSchedule` turns any
+panic of the library into an error. A new NodeTest runs immediately unless `deferFirstRun`
+is set; after downtime or `suspend` exactly one catch-up run (the most recent missed slot)
+is made; `startingDeadlineSeconds` drops slots older than the deadline. Run names are
+deterministic (§4.3): a retry of the same slot creates nothing new. The
+`nodehealth.io/trigger` annotation fires a run on every target node when its value differs
+from `status.lastTrigger`; the value is a nonce and must be new. It is at most
+`engine.MaxTriggerNonceBytes` (128) bytes long (NHE-83, #128): a longer nonce is refused
+before anything is created, with `Ready=False`/`InvalidTrigger` and a `TriggerRejected`
+event that repeats on every reconcile until the annotation is changed. A trigger that meets
+a due slot (#106): `createRuns` returns what it created and `reconcile` appends it before
+the trigger is judged, so the trigger follows `concurrencyPolicy` against the run of that
+slot: `Forbid` skips it and consumes the nonce, `Replace` replaces the run of the slot,
+`Allow` keeps both.
 
 ## 4. Architectural invariants
 
@@ -321,10 +405,14 @@ value differs from `status.lastTrigger`; the value is a nonce and must be new.
    information or exceeds 253 characters gets a hash suffix (`internal/engine/names.go`,
    NHE-16). `IsAlreadyExists` on Create is success.
 4. Ownership is the garbage collector: NodeTest → CheckRun → plugin Pod
-   (`SetControllerReference`), Node → NodeHealth (plain owner reference). Deleting a
-   NodeTest deletes its runs and their Pods; nothing needs a finalizer. A CheckRun
-   created by hand gets its NodeTest as controller owner when `dispatch` admits it
-   (`CheckRunReconciler.adopt`, best effort; NHE-22).
+   (`SetControllerReference`), Node → NodeHealth (plain owner reference). The controller
+   references carry `blockOwnerDeletion: false` (`setControllerOwner`, #124): this engine
+   has no finalizer and never deletes in the foreground, and the flag would demand `update`
+   on the `finalizers` subresource of the owner wherever
+   `OwnerReferencesPermissionEnforcement` runs. Deleting a NodeTest deletes its runs and
+   their Pods; nothing needs a finalizer. A CheckRun created by hand gets its NodeTest as
+   controller owner when `dispatch` admits it (`CheckRunReconciler.adopt`, best effort;
+   NHE-22).
 5. The engine writes status only through the status subresource. `spec` of a CheckRun
    is immutable (CEL `self == oldSelf`).
 6. Every status write is optimistic; `requeueOnConflict` (indexes.go) turns a conflict
@@ -344,8 +432,12 @@ value differs from `status.lastTrigger`; the value is a nonce and must be new.
    client in unit tests (`newClient` in `reconciler_test.go`). A `MatchingFields` list
    without both registrations panics.
 10. Public API types use `metav1.Time`, `metav1.Duration`, `metav1.Condition`
-    (`listType=map`), and defaults live in two places that must agree: the Go constants
-    in `nodetest_types.go` and the `+kubebuilder:default` markers.
+    (`listType=map`), and defaults live in two places that must agree: the Go constants in
+    `nodetest_types.go` and the `+kubebuilder:default` markers. The two enum defaults hold
+    in Go as well (NHE-80, #125): `engine.SettingsOf` maps an empty `concurrencyPolicy` to
+    `Forbid`, and every read of `spec.trigger` of a run goes through `engine.TriggerOf`,
+    which maps an empty one to `Manual`; the API server applies both on write, the fake
+    client does not (T14).
 11. A stopping manager releases its lease at once. `GracefulShutdownTimeout` is 0
     (`gracefulShutdownTimeout` in `cmd/main.go`): controller-runtime cancels the
     leader election once the runnables stopped or the timeout expired, and client-go
@@ -386,22 +478,23 @@ is nil on control-plane taints. `equalTaints` compares key, effect and value; a 
 the API server stamped with a time is still "equal" to the one in the plan, so no
 patch loop starts. Any new comparison of taints follows the same rule.
 
-**T5 — `MissedSlot` bisects over whole seconds.**
-`lo, hi` are truncated to whole seconds, the loop keeps the invariant "a slot exists
-after `lo` and not after `now`, none in `[hi, now]`", and the final `Next(lo)` is checked
-against the untruncated `now`. A year of downtime with `*/1 * * * *` costs a few dozen
-`Next` calls instead of about half a million. robfig's `Next` returns a zero time only
-when nothing matches within five years, and `MissedSlot` does not filter that zero
-out: it returns it with `ok == true` (read from source on 2026-12-20, pinned by no
-test; `TestMissedSlot` has no zero-time case). Whole seconds matter because
-`@every` schedules round from the nanosecond part of the argument. Do not rewrite it
-as a step-by-step walk.
+**T5 — `MissedSlot` bisects over whole seconds.** `lo, hi` are truncated to whole seconds,
+the loop keeps the invariant "a slot exists after `lo` and not after `now`, none in `[hi,
+now]`", and the final `Next(lo)` is checked against the untruncated `now`. A year of
+downtime with `*/1 * * * *` costs a few dozen `Next` calls instead of about half a million.
+robfig's `Next` returns a zero time only when nothing matches within five years;
+`MissedSlot` reports no slot for it (`slot.IsZero()`, `TestMissedSlotWithoutAnyOccurrence`),
+and `engine.ParseSchedule` rejects such a schedule before anything calls `MissedSlot`
+(NHE-28, T22). The sentence that said the opposite stood here for a day: a claim read from
+the source is re-read before it is written down. Whole seconds matter because `@every`
+schedules round from the nanosecond part of the argument. Do not rewrite it as a
+step-by-step walk.
 
 **T6 — `sdk.DecodeParams` enforces exact, case-sensitive keys.**
 `encoding/json` matches field names case-insensitively, so `DisallowUnknownFields`
 alone happily turns `"maxtaints"` into `maxTaints`. `fieldSet`/`checkKeys` walk the
 JSON object first and reject any key the struct does not declare, including nested
-objects and objects inside arrays (`checkValue`); the keys of a map are data and pass
+objects and objects inside arrays, and the struct values of maps (#117); the keys of a map are data and pass
 as they are. Missing params leave the defaults. Keep the tests in `pkg/sdk`:
 `TestDecodeParams` (no params keep the defaults),
 `TestDecodeParamsRejectsUnknownKeysExactly` (unknown top-level key, unknown nested
@@ -517,13 +610,15 @@ retargeted (recovery: push `main` to the old base name, reopen, retarget, delete
 temporary branch). Right after a reopen or a retarget `mergeable` is `UNKNOWN` and
 GitHub may start the checks on the head commit alone: rebase first.
 
-**T17 — Generated files have a second copy under `charts/`.**
-`make manifests` updates `config/crd/bases` and `config/rbac/role.yaml` only. After
-changing API markers copy the four CRDs to `charts/node-health-engine/crds/` and the
-rules to `charts/node-health-engine/templates/clusterrole.yaml`. They were in sync
-on 2026-12-20; keep them so (check: the drift block in §7 covers the CRDs,
-`role.yaml` and deepcopy; compare `templates/clusterrole.yaml` with `role.yaml` by
-hand, the block does not).
+**T17 — Generated files have a second copy under `charts/`.** `make manifests` updates
+`config/crd/bases` and `config/rbac/role.yaml` only. After changing API markers copy the
+four CRDs to `charts/node-health-engine/crds/` and the rules to
+`charts/node-health-engine/templates/clusterrole.yaml`. They were in sync on 2026-12-20;
+keep them so (check: `make verify-generated` compares the CRDs of `config/crd/bases`, their
+copies under the chart, `role.yaml` and deepcopy with what the markers generate, and the job
+`Generated files` runs it on every pull request, NHE-69;
+`TestChartClusterRoleMirrorsRoleYaml` compares `templates/clusterrole.yaml` with
+`role.yaml`. Neither needs a by-hand step any more).
 
 **T18 — Node heartbeats must not wake the controllers.**
 Kubelets update Node conditions every few seconds. `nodeUpdatesOnly` compares only the
@@ -779,6 +874,27 @@ and `none` is not an output format of 1.38.
 Fix: `kubectl apply --dry-run=server --validate=strict -f <file> >/dev/null`,
 in a namespace that exists: a dry run through the API server needs it.
 
+**T41 — A green pull request can break `main`: the protection is not strict, and a clean merge can redeclare.**
+Symptom: PR #153 was green on nine checks and `CLEAN`; merged, it would have put two
+declarations of `MaxStatusNodesBytes` into `internal/engine/nodestate.go` (found on
+2026-12-20 by a trial merge; it never reached `main`). #152 had added the constant
+while #153 ran its legs, the texts did not overlap, and git merges such a pair without
+a word.
+Cause: the required checks of `main` are not `strict`, so GitHub judges a pull request
+by the checks of a merge commit with the `main` of its day, and mergeability is a
+textual test only. Two pull requests that add a constant, a helper of the same name or
+an import to one file are the usual case; a branch that removes what another restores
+is the other one: the auto-merge keeps the removal and drops the import.
+Fix: nothing is merged on green alone. The head is merged into today's `main` in a
+temporary worktree first, and `go build -p 2 ./... && go vet -p 2 ./...` must pass on
+the result, and so must the tests of the two cheap packages (`go test -count=1 -p 2
+./cmd/ ./internal/engine/`), which compare the documents with the code; a conflict, a
+redeclaration, a missing import or a failing one of them sends the pull request back
+to its worker with `git merge origin/main` (the merge helper of the architect does the
+trial merge before every merge; a worker does it in a scratch worktree before the push:
+`git merge --no-commit --no-ff <head>`). Read the merged file, not only the conflicts:
+the import block of a file both sides touched is where the auto-merge is wrong.
+
 ## 6. Lint: what actually fails `make lint`
 
 `.golangci.yml` (golangci-lint v2.16, custom build with `logcheck`) enables
@@ -817,8 +933,13 @@ period, balanced key-value pairs.
 
 ## 7. Verification commands
 
-All inside WSL (T9). They are ordered from cheapest to most expensive; run the first
-four after every edit of a Go file, the rest when your task touches that layer.
+All inside WSL (T9). They are ordered from cheapest to most expensive; run the first four
+after every edit of a Go file, the rest when your task touches that layer. When many workers
+share the machine (the CI-first flow of §9), a worker runs only the cheap gate: `gofmt`,
+both vets, the build and its own tests, every `go` command with `-p 2`; the race run of the
+tree and the lint are the jobs `Unit tests` and `golangci-lint` of its pull request. The
+commands below are what a quiet machine runs before a push and what the architect runs on
+`main` after a batch of merges.
 
 ```bash
 wsl.exe -d Ubuntu-24.04 -- bash -l -s <<'EOF'
@@ -837,8 +958,9 @@ EOF
   let make download a second copy of a tool. With a Makefile that is younger than
   the tools (every fresh worktree) make runs the tool recipes once; they only
   re-create the symlinks, nothing is rebuilt.
-- **API or RBAC markers changed:** `make manifests generate`, then the drift block
-  below (it writes to `/tmp`, never into the tree), then sync `charts/` (T17).
+- **API or RBAC markers changed:** `make manifests generate`, then sync `charts/` (T17),
+  then `make verify-generated` (NHE-69): it regenerates into a temporary directory, never
+  into the tree, and the check `Generated files` of the pull request runs the same script.
 - **Binaries/images:** `make build build-plugins` then
   `file bin/manager bin/plugin-taints | grep -c 'statically linked'` (must be 2).
 - **Cluster:** `make e2e` (kind up → images → deploy → integration suite). It builds
@@ -893,22 +1015,26 @@ cd /tmp/nhe-diag && go test -race -count=1 ./...; echo "EXIT_CODE=$?"
 EOF
 ```
 
-Drift block (generated files must be identical):
+Generated files (a drifted file fails the check `Generated files`; NHE-69):
 
 ```bash
 wsl.exe -d Ubuntu-24.04 -- bash -l -s <<'EOF'
 cd /home/danil/projects/node-health-engine
-rm -rf /tmp/nhe-gen && mkdir -p /tmp/nhe-gen/{crd,rbac,obj}
-./bin/controller-gen rbac:roleName=manager-role crd:allowDangerousTypes=true webhook paths="./..." \
-  output:crd:artifacts:config=/tmp/nhe-gen/crd output:rbac:artifacts:config=/tmp/nhe-gen/rbac
-for f in config/crd/bases/*.yaml charts/node-health-engine/crds/*.yaml; do
-  diff -q "$f" "/tmp/nhe-gen/crd/$(basename "$f")" && echo "ok $f"
-done
-diff -q config/rbac/role.yaml /tmp/nhe-gen/rbac/role.yaml && echo "ok role.yaml"
-./bin/controller-gen object:headerFile="hack/boilerplate.go.txt",year=$(date +%Y) paths="./..." output:dir=/tmp/nhe-gen/obj
-diff -q api/v1alpha1/zz_generated.deepcopy.go /tmp/nhe-gen/obj/zz_generated.deepcopy.go && echo "ok deepcopy"
+make verify-generated; echo "EXIT_CODE=$?"
 EOF
 ```
+
+`hack/verify-generated.sh` runs controller-gen with exactly the arguments of
+`make manifests generate` into a temporary directory (the tree is never written)
+and compares what came out with the CRDs of `config/crd/bases/`, their copies
+under `charts/node-health-engine/crds/` (a copy without a generated file, and a
+generated CRD without a copy, count as drift too), `config/rbac/role.yaml` and
+`api/v1alpha1/zz_generated.deepcopy.go`. It prints the diff of every drifted file
+and exits 1; in a worktree give `LOCALBIN` as in the bullet above. The job
+`Generated files` of `lint.yml` runs it on every pull request. It does not
+compare `charts/node-health-engine/templates/clusterrole.yaml` with `role.yaml`:
+`TestChartClusterRoleMirrorsRoleYaml` (`cmd/generated_test.go`, the job
+`Unit tests`) does.
 
 Integration suite by hand (after the images are loaded and CRDs and manager are
 deployed):
@@ -931,8 +1057,9 @@ go test -tags=integration -v -count=1 -timeout=10m ./test/integration/...
   `git diff --cached --stat` only the files of the task.
 - [ ] `./bin/golangci-lint run ./...` reports no new finding in the touched files
   (count before and after when the tree is not at zero).
-- [ ] `go test -race -count=1 ./...` output pasted verbatim into the report, not
-  paraphrased.
+- [ ] `go test -race -count=1 ./...` output pasted verbatim into the report, not paraphrased
+  (in the CI-first flow: the green `Unit tests` and `golangci-lint` jobs of the pull
+  request, pasted, plus the output of the worker's own tests).
 - [ ] The proof is a test that CI runs. What the fake client cannot show
   (admission, what the API server stores, cache lag, real Pods, a rollout) has a
   scenario in `test/integration` that fails without the change. A command run by
@@ -969,9 +1096,10 @@ go test -tags=integration -v -count=1 -timeout=10m ./test/integration/...
    optimistic-lock patch.
 8. **RBAC:** every new API call has a marker, no verb is granted "for later"; the
    chart mirrors `role.yaml`.
-9. **Events and metrics:** reasons are CamelCase and short, messages at most 1024
-   bytes; new metric labels are bounded (no node, pod or metric name from a plugin
-   without a cap).
+9. **Events and metrics:** reasons are CamelCase and short, messages at most 1024 bytes,
+   whatever they are built from: every message goes through `truncateUTF8(msg, 1000)`, the
+   one of a plugin summary or of two image names included (NHE-19, NHE-77); new metric
+   labels are bounded (no node, pod or metric name from a plugin without a cap).
 10. **Security:** plugin Pod defaults (invariant 7) are intact; a Plugin or CheckRun
     cannot grant more than the docs promise (NHE-14).
 11. **API surface:** new fields have `+optional` or `+required`, bounds and patterns;
@@ -984,12 +1112,14 @@ go test -tags=integration -v -count=1 -timeout=10m ./test/integration/...
 
 - **One file, one owner at a time.** Files outside the ownership named in your brief
   are read-only; when they are broken, report it instead of fixing it.
-- **One issue, one branch, one worktree.** Every worker gets
-  `git worktree add /home/danil/projects/nhe-wt/<name> -b <branch> <base>` and works
-  there; the main tree belongs to the architect. The branch is pushed and becomes one
-  pull request (`Fixes #N`, based on the branch it was cut from). The architect reviews
-  it; requested changes go back to the same worker, the cluster proof is run by the
-  architect.
+- **One issue, one branch, one worktree.** Every worker gets `git worktree add
+  /home/danil/projects/nhe-wt/<name> -b <branch> <base>` and works there; the main tree
+  belongs to the architect. The branch is pushed and becomes one pull request (`Fixes #N`,
+  based on the branch it was cut from). The architect reviews it and merges it when its
+  checks are green and a trial merge into today's `main` builds and vets (T41),
+  fast-forwards the main tree and removes the worktree; requested changes go back to the
+  same worker. The cluster proof is the three legs of CI: nobody runs the suite on `nhe` for
+  a pull request any more.
 - **The cluster `nhe` is shared through a lock.** The machine has 7 GB of memory:
   nobody creates a second kind cluster unless the brief grants one. A command that
   uses `nhe` runs inside a script that takes `/tmp/nhe-cluster.lock` (`mkdir`, it is
@@ -1014,18 +1144,18 @@ go test -tags=integration -v -count=1 -timeout=10m ./test/integration/...
 
 ## 10. Open defects (snapshot 2026-12-20, highest first)
 
-Kept here so nobody rediscovers them or "fixes" them twice; add what you learn. A
-fixed defect stays in the table, marked `FIXED` with the evidence, because the "why"
-prevents regressions. Every row was re-read from the code on 2026-12-20 between 01:05
-and 01:35, by reading only: nothing was compiled, linted or run, so two rows could not
-be decided and say so. Other agents were editing `checkrun_controller.go`,
-`test/integration` and the API doc comments during that window; the rows marked
-"in flux" describe what was there at that moment and deserve a second look.
-The rows NHE-42 to NHE-48 were added later the same day, from the pull requests
-that closed their issues, with the CI runs of those pull requests as the
-evidence, like NHE-49 (#71, PR #75). Open at the end of the day: NHE-52 (#90)
-and NHE-56 (#78), each with a worker on it; #77 is a deliberate upgrade, not
-a defect.
+Kept here so nobody rediscovers them or "fixes" them twice; add what you learn. A fixed
+defect stays in the table, marked `FIXED` with the evidence, because the "why" prevents
+regressions. Every row was re-read from the code on 2026-12-20 between 01:05 and 01:35, by
+reading only: nothing was compiled, linted or run, so two rows could not be decided and say
+so. Other agents were editing `checkrun_controller.go`, `test/integration` and the API doc
+comments during that window; the rows marked "in flux" describe what was there at that
+moment and deserve a second look. The rows NHE-42 to NHE-48 were added later the same day,
+from the pull requests that closed their issues, with the CI runs of those pull requests as
+the evidence, like NHE-49 (#71, PR #75). Open at the end of the day: no row of this table;
+every defect found on 2026-12-20 is fixed and marked so with its evidence. What stays open
+is not a defect of the code: #77 (the upgrade to controller-runtime v0.26 with the
+Kubernetes libraries v0.38), #51 (the release workflow) and #10 (the rename to 0xPulse).
 
 | ID | Severity | Where | What is wrong | Fix direction |
 |---|---|---|---|---|
@@ -1037,7 +1167,7 @@ a defect.
 | NHE-06 | HIGH | `internal/controller/reconciler_extra_test.go` | FIXED `go vet ./...` and `go test -race -count=1 ./...` pass on 2026-12-20 (controller 94.1 %, engine 93.5 %) | (§7) |
 | NHE-07 | MEDIUM | `NodeTestReconciler.prune` | FIXED `prune` keeps `engine.RetentionLimit(...)` = `max(historyLimit, failureThreshold + successThreshold − 1)` finished runs per node | (`internal/controller/nodetest_controller.go:187-190`; `internal/engine/nodestate.go:54-56`) |
 | NHE-08 | MEDIUM | `CheckRunReconciler.execute`, `collect`, `ensurePod` | FIXED every read of `StartedTime` goes through `startedAt(run)`, which falls back to the creation time; `finish` sets `Duration` only when `StartedTime` is set | (`internal/controller/checkrun_controller.go:430-435` `startedAt`, used at `:406`, `:446`, `:480`, `:495`; `:539-541`) |
-| NHE-09 | MEDIUM | `pkg/sdk.checkKeys` | FIXED for arrays (`checkValue` recurses into slices and arrays of structs, `unknown field "items[1].typo"`). Maps are not visited on purpose, their keys are data, and `docs/plugin-contract.md` §8 says so | (`pkg/sdk/sdk.go` `checkValue`; `pkg/sdk/regressions_test.go`) |
+| NHE-09 | MEDIUM | `pkg/sdk.checkKeys` | FIXED for arrays (`checkValue` recurses into slices and arrays of structs, `unknown field "items[1].typo"`). Until #117 (PR #141) maps were not visited at all; since then the struct values of a map are checked and only its keys are left alone as data, and `docs/plugin-contract.md` §8 says so | (`pkg/sdk/sdk.go` `checkValue`; `pkg/sdk/regressions_test.go`) |
 | NHE-10 | MEDIUM | `.github/workflows/test-e2e.yml` | FIXED the workflow runs `make e2e`, and that target exists (`e2e: kind-up kind-load test-integration`) | (`.github/workflows/test-e2e.yml:44`; `Makefile:84-89`) |
 | NHE-11 | MEDIUM | `readLogs`, `SetupWithManager` | FIXED the log request runs under `context.WithTimeout(ctx, 15*time.Second)`, so a hung kubelet blocks a reconcile worker for at most 15 s | (`internal/controller/checkrun_controller.go:594-596` `readLogs`) |
 | NHE-12 | MEDIUM | `ParseResult` | FIXED more than 128 metrics or a name over 128 characters is rejected, and the rest of the text is cut instead of rejected: `summary` to 512 bytes (`MaxSummaryBytes`), `details` to the first 32 (`MaxResultDetails`) with every text field cut at 256 bytes (`MaxDetailBytes`); the NodeTest transition events are cut like the others (NHE-19) | (`internal/engine/result.go` constants, `ParseResult`, `Truncate`; `TestParseResultKeepsTextWithinBounds`) |
@@ -1047,7 +1177,7 @@ a defect.
 | NHE-16 | MEDIUM | `engine.RunName` | FIXED run names are `<test>.<node>.<slot unix>`: sanitized parts joined with a dot, which sanitizing never produces, plus a hash suffix when sanitizing lost information or the name is too long | (`internal/engine/names.go:46-78`) |
 | NHE-17 | LOW | `cmd/main.go` | FIXED `--pod-start-timeout` defaults to 30 s, shorter than `timeout + podGrace` (75 s at the default `timeoutSeconds` of 60), so `PodStuck` is reachable. Nothing validates the relation: a NodeTest with `timeoutSeconds` of 15 or less still cannot show it (§3.1) | (`cmd/main.go:100-101`; `internal/controller/checkrun_controller.go:413-426`; `api/v1alpha1/nodetest_types.go:27`; chart default `charts/node-health-engine/values.yaml:49-52`) |
 | NHE-18 | LOW | `engine.Tail` | FIXED `Tail` steps forward to a rune start and then to the next line boundary, so the kept tail is valid UTF-8 | (`internal/engine/result.go:277-289`) |
-| NHE-19 | LOW | `CheckRunReconciler.record` | FIXED the event message of a run is cut with `truncateUTF8(msg, 1000)` before `Eventf`, and so are `NodeCheckFailed` and `NodeRecovered` in `emitTransitions`; the text a plugin reports is already bounded by `ParseResult` (NHE-12) | (`internal/controller/checkrun_controller.go` `record`; `internal/controller/nodetest_controller.go` `emitTransitions`; `TestCheckRunCutsTheEventMessageOfALongOutcome`) |
+| NHE-19 | LOW | `CheckRunReconciler.record` | FIXED the event message of a run is cut with `truncateUTF8(msg, 1000)` before `Eventf`, and so are `NodeCheckFailed` and `NodeRecovered` (in `transitionsOf`, named `emitTransitions` until #118); the text a plugin reports is already bounded by `ParseResult` (NHE-12) | (`internal/controller/checkrun_controller.go` `record`; `internal/controller/nodetest_controller.go` `transitionsOf`, `record`; `TestCheckRunCutsTheEventMessageOfALongOutcome`) |
 | NHE-20 | LOW | `ParseResult`, `Judge` | FIXED a `{...}` line that does not decode is reported as `malformed result JSON: <err>` when no result line exists; a Pod that failed without reason or message gets "the plugin Pod failed before the container started" | (`internal/engine/result.go:90-131`, `:262-273`) |
 | NHE-21 | LOW | `engine.BuildPod` | FIXED the Plugin's `spec.pod.env` comes first and the `NHE_*` variables are appended after it, so the engine's variables win | (`internal/engine/pod.go:150-154`) |
 | NHE-22 | LOW | `CheckRunReconciler.adopt` | FIXED `dispatch` makes the NodeTest the controller owner of every run that has none, before the capacity check and whatever else can fail, and the executor repeats the patch on every pass while the run is active (a single refused patch on a busy API server used to leave the run ownerless for good; seen once in the e2e suite on 2026-12-20, the error line of that run is lost). A final run without a controller owner is adopted again on its next reconcile (`adoptFinal`, NHE-53); only a run whose NodeTest is gone stays ownerless | (`internal/controller/checkrun_controller.go` `adopt`, `adoptFinal`; `TestCheckRunAdoptsRunsWithoutController`, `TestCheckRunRetriesAdoptionWhileActive`; the integration scenario `TestManualRunTriggerIdempotencyHistoryGCAndPluginHotSwap` asserts the owner and that deleting the NodeTest deletes the manual run) |
@@ -1080,11 +1210,42 @@ a defect.
 | NHE-49 | MEDIUM | `.github/dependabot.yml`, `go.mod` | FIXED (#71, PR #75, merged as `1d0c31f`) Dependabot opened the minors of the Kubernetes libraries one by one (#66, #69, #70 against v0.38.0), and none could compile: the libraries move together and `sigs.k8s.io/controller-runtime` v0.25 is built against k8s.io v0.37. The minors and majors of `k8s.io/*` and of controller-runtime are ignored now; patch updates keep coming (controller-runtime v0.25.3 is one, PR #83). The upgrade to v0.38 is one pull request of its own, after the release of controller-runtime v0.26 (#77), proven by the matrix. `sigs.k8s.io/structured-merge-diff` and `sigs.k8s.io/json` carry their own versioning and cannot be filtered by pattern: a pull request that bumps one of them alone is closed by hand | (`.github/dependabot.yml` `ignore`; #77) |
 | NHE-50 | LOW | `cmd/main.go` | FIXED (#43, PR #81, merged as `86264b4`) the manager started on any API server and said nothing about its version. `logServerVersion` reads it once before the manager is built (discovery client, bounded to 10 s, never exits, never retries) and logs `Kubernetes server version` with the supported minors, or the message `is outside the supported minors`. The line is at Info in both cases: logr has no warning level. `engine.SupportedKubernetesMinors` mirrors `hack/k8s-versions.txt` and `TestSupportedKubernetesMinorsMatchTheVersionsFile` fails when the two disagree; the scenario `TestManagerLoggedTheSupportedMinors` reads the line from the log of the manager Pod | (`internal/engine/supported.go`; `cmd/main.go` `logServerVersion`; `test/integration/supported_version_test.go`) |
 | NHE-51 | MEDIUM | `NodeTest.status.nodes[]` | FIXED (#80, PR #88, merged as `4ff25c7`) the status held one entry per target and no cap: above about 2500 to 7000 targets, by the size of an entry, the write failed with `Request entity too large` (not a conflict, so no requeue) and the status of the test never moved again. `status.nodes[]` holds at most `engine.MaxStatusNodes` (1000) entries now: `engine.TrimNodeStates` keeps the failing nodes first and the rest by name, `status.nodesListed` and `status.nodesOmitted` say how the list is cut, and the summary, the transition events and the metrics registry are computed from the full derivation. What it left open is NHE-52 | (`internal/engine/nodestate.go` `TrimNodeStates`; `internal/controller/nodetest_controller.go`; `TestNodeTestKeepsStatusNodesUnderTheLimit`) |
-| NHE-52 | MEDIUM | `nodehealth_controller.go` | OPEN (#90) `NodeHealthReconciler` copies the state of a node out of `NodeTest.status.nodes[]` (`stateOnNode`) and wakes the listed nodes only (`testToNodes`), so since NHE-51 a node the status leaves out loses the check of the test (its `NodeHealth` reads `Unknown`), and beyond 1000 failing nodes of one test its taint and label too. Decision: the NodeHealth derives `checks[]` from the finished runs of the node (an index on `CheckRun.spec.node`), woken by the Node, the CheckRuns of the node whose phase changed, and the spec or targets of a NodeTest | (#90) |
+| NHE-52 | MEDIUM | `nodehealth_controller.go` | FIXED (#90 and #102, PR #101, merged as `aadc63e`) `NodeHealthReconciler` copies the state of a node out of `NodeTest.status.nodes[]` (`stateOnNode`) and wakes the listed nodes only (`testToNodes`), so since NHE-51 a node the status leaves out loses the check of the test (its `NodeHealth` reads `Unknown`), and beyond 1000 failing nodes of one test its taint and label too. Fixed: the NodeHealth derives `checks[]` from the finished runs of the node (an index on `CheckRun.spec.node`), woken by the Node, the CheckRuns of the node whose phase changed, and the spec or targets of a NodeTest | (`internal/controller/nodehealth_controller.go`, `nodehealth_watches.go` `nodeTestEvents`, `checkrun_predicate.go`, `indexes.go` `CheckRunNodeIndex`, `runview.go` `runViewOf`; `TestNodeHealthOfANodeTheStatusLeavesOut`, `TestNodeHealthOfANodeTheTestStopsTargeting`; `test/integration/nodehealth_omitted_test.go`) |
 | NHE-53 | LOW | `CheckRunReconciler.refuse`, `reconcile` | FIXED (#89, PR #92, merged as `178cff0`) `refuse` writes the refusal and then patches the NodeTest in as owner; that patch is best effort, and a final run was never looked at again, so a refused run whose owner patch failed stayed ownerless for good. And `TestManualRunTargetsOnly` asserted the owner from the snapshot of the poll that first saw the final phase, a window of a few milliseconds between the two writes: that turned the 1.37 leg of PR #81 red. Now `reconcile` adopts a final run without a controller owner while its NodeTest exists (`adoptFinal`) and returns a failed patch as the reconcile error, so the retry comes back with the backoff of the controller; a run whose NodeTest is gone is left alone, no write and no error. The suite reads ownership through `waitForRunOwner` (a fresh read with a deadline), and `TestAFinalRunWithoutOwnerIsAdoptedAgain` strips the owner references of a finished run and requires them back: 92 s at the deadline against the manager without the change, 3.6 s with it | (`internal/controller/checkrun_controller.go` `adoptFinal`; `adopt_final_test.go`; `test/integration/helpers_test.go` `waitForRunOwner`) |
 | NHE-54 | LOW | `README.md`, `docs/` | FIXED (#74, PR #87): the reason `NotEngineMade` (NHE-38) was missing from the reason tables of the README and the runbook and from the description of the dispatcher; the invariant "the targets-only flag is not a security boundary" in `docs/architecture.md` still said a hand-made run that claims `Schedule` runs on any node | (`README.md` reasons; `docs/runbook.md` §2.1; `docs/architecture.md` section 4) |
 | NHE-55 | LOW | `README.md` | FIXED (#56, PR #82, merged as `2d8562f`) the section "Development and testing" was behind the tree (`SKIP_BUILD`, `KIND_CLUSTER`, the third image, the variables of `TestMain`, the layout). Two tests keep it honest: `TestReadmeListsEveryTopLevelDirectory` and `TestReadmeNamesEveryMakeTarget` (every target `make help` prints has a row) | (`cmd/readme_test.go`) |
-| NHE-56 | MEDIUM | `engine.BuildInput` | OPEN (#78) the params of a NodeTest have no size cap, and the whole Input goes into the environment variable `NHE_INPUT` of the plugin Pod: Linux limits one environment string to 128 KiB (`MAX_ARG_STRLEN`), so beyond it the container cannot start and the run ends with a waiting reason that names neither params nor size. Decision: `engine.MaxParamsBytes` = 64 KiB (the Input carries more than the params), `BuildInput` returns an error above it, which `refuseUndispatchable` turns into `Error`/`InvalidParams` at dispatch | (#78) |
+| NHE-56 | MEDIUM | `engine.BuildInput` | FIXED (#78, PR #94, merged as `1497ef9`) the params of a NodeTest had no size cap, and the whole Input goes into the environment variable `NHE_INPUT` of the plugin Pod: Linux limits one environment string to 128 KiB (`MAX_ARG_STRLEN`). Measured on a manager without the cap: 64 KiB and 100 KiB of params reach the plugin, 128 KiB and 200 KiB end `Error`/`PluginExited` ("the plugin exited with code 255 without printing a result"), a message that names neither params nor size. `engine.MaxParamsBytes` (64 KiB) bounds the Input as JSON, `BuildInput` returns an error above it, and `refuseUndispatchable` turns it into `Error`/`InvalidParams` at dispatch with the size in the message. `TestParamsOverTheLimitAreRefusedAtDispatch` runs 16 KiB, the boundary (computed in the scenario with `engine.BuildInput`) and 200 KiB. The first CI run of that scenario hit NHE-62: it now waits for the NodeTest to be Ready before it creates the run | (`internal/engine/pod.go` `MaxParamsBytes`, `BuildInput`; `internal/engine/pod_test.go` `TestBuildInputRefusesAnInputOverTheLimit`; `test/integration/params_size_test.go`) |
+| NHE-57 | MEDIUM | `plugin_controller.go` | FIXED (#95, PR #113, merged as `5964fe8`) `PluginReconciler` watched `Plugin` only, so `status.tests` (the `Tests` column) was computed once and stayed stale from the first NodeTest on. Fixed: the controller watches `NodeTest`; create and delete pass, an update passes on a change of `metadata.generation` and enqueues the Plugin of the old and of the new `spec.plugin` | (`internal/controller/plugin_controller.go` `nodeTestToPlugins`, `pluginUsageOf`; `plugin_watch_test.go`; `test/integration/plugin_usage_test.go` `TestPluginUsageFollowsItsNodeTests`) |
+| NHE-58 | MEDIUM | `engine.Targets` | FIXED (#96, PR #110, merged as `5f59d49`) a selector key that the node does not carry read as `""`, so `nodeSelector: {node-role.kubernetes.io/control-plane: ""}` matched every worker - runs, transition events and node actions on the wrong nodes. Fixed: the presence of the key is required; a key present with an empty value matches the empty value, as Kubernetes treats `key: ""` | (`internal/engine/targeting.go`; `targeting_test.go` `TestTargetsSelectorValues`, `TestSelectNodesEmptySelectorValue`) |
+| NHE-59 | MEDIUM | `emitTransitions` | FIXED (#97, PR #119, merged as `7bbb8a4`) the baseline of the transition events was the capped status, so for failing nodes beyond `engine.MaxStatusNodes` `NodeCheckFailed` was recorded on every reconcile of the test and `NodeRecovered` never. Fixed: a node the previous status did not list gets `NodeCheckFailed` only when the previous status left nothing out; a test that leaves nodes out reports them through `summary.failing` and their `NodeHealth` | (`internal/controller/nodetest_controller.go` `emitTransitions`; `nodetest_transitions_test.go`) |
+| NHE-60 | MEDIUM | `execute`, `collect`, `reconcile` | FIXED (#98, PR #112, merged as `02a0002`) a run finished on `TestNotFound`, `PluginNotFound` or `LogsUnavailable` kept its plugin Pod, and a failed delete after the final status was never retried; the Pod went only when the CheckRun was pruned. Fixed: the final path of `reconcile` deletes the Pod by `engine.PodName` unless `KeepFailedPods` keeps the Pod of a run that did not succeed, and returns a failed delete as the reconcile error | (`internal/controller/checkrun_controller.go` `cleanupFinalPod`; `checkrun_pod_cleanup_test.go`; `test/integration/pod_cleanup_test.go` `TestAFinishedRunLeavesNoPod`) |
+| NHE-61 | MEDIUM | `engine.DeleteTest`, `engine.DeleteNodeHealth` | FIXED (#99, PR #111, merged as `0faecc8`) the run counter and the two histograms kept the series of every deleted test, and four families kept the series of a deleted node. Fixed: `DeletePartialMatch` on every per-test family by `namespace` and `test`, on every per-node family by `node`; the counter of a test created again starts at zero | (`internal/engine/metrics.go` `DeleteTest`, `DeleteNodeHealth`; `TestDeleteTestDropsEverySeriesOfTheTest`, `TestDeleteNodeHealthDropsEverySeriesOfTheNode`) |
+| NHE-62 | MEDIUM | `lookupTest`, `lookupPlugin`, `refuseUntargeted` | FIXED (#100, PR #120, merged as `f6f95a8`) a miss of the informer cache was taken for a deletion: a run that reached the dispatcher before its NodeTest (or Plugin, or Node) was in the cache was refused for good as `TestNotFound`, `PluginNotFound` or `NodeNotTargeted`. Seen in the 1.36 and 1.37 legs of PR #94: the run of a 200 KiB NodeTest created a few hundred milliseconds after it ended `Error`/`TestNotFound`. Fixed: a miss is confirmed with a read from the API server (`APIReader`); the run is refused only when the API server says NotFound too | (`internal/controller/checkrun_controller.go` `getConfirmed`, `APIReader`; `checkrun_cache_miss_test.go`; `test/integration/cache_miss_test.go`) |
+| NHE-63 | MEDIUM | `nodehealth_controller.go` | FIXED (#102, PR #101, merged as `aadc63e`) before PR #101 `testToNodes` read only the new object of an update and `stateOnNode` read `status.nodes[]`, so a node the test stopped targeting was woken by nothing: stale check, stale engine taint and label until something else touched the node. Closed by the fix of NHE-52: `nodeTestEvents.Update` wakes the nodes the old and the new object list whenever the generation moved or the shape of the status list changed, and the derivation reads `engine.Targets` on the spec | (`nodehealth_watches.go`; `TestNodeHealthOfANodeTheTestStopsTargeting`) |
+| NHE-64 | MEDIUM | `execute` | FIXED (#103, PR #131, merged as `3e1f272`) `execute` returned before the deadline checks for a Pod that carried a deletion timestamp, and the reconcile came back every 2 s: a Pod stuck Terminating (a drain of a node whose kubelet is gone; the Pod tolerates every taint, nothing evicts it) kept its run `Running` and its slot for good, and ten such nodes held the whole global budget. Fixed: the deadline outranks the wait (`TimedOut`/`DeadlineExceeded` once `timeout + podGrace` passed); inside the deadline the Pod is waited for as before; `PodStuck` and the fatal waiting reasons do not apply to a Pod that is being deleted | (`internal/controller/checkrun_controller.go` `execute`; `checkrun_terminating_test.go` `TestCheckRunWhosePodIsStuckTerminating`) |
+| NHE-65 | MEDIUM | `collect`, `reconcile` | FIXED (#104, PR #130, merged as `785e72f`) a failed read of the logs inside the grace returned the error, which sent the key through the exponential backoff of the work queue (5 ms, doubling, up to 1000 s) instead of the 2 s tick: with the defaults the run ended 16 s to 82 s after `timeoutSeconds + 30 s`, holding a slot all the time. Fixed: inside the grace the read is a poll (the sentinel `errLogsNotReady` becomes `RequeueAfter: watchInterval` and no error); the proof drives the reconciler through `workqueue.DefaultTypedControllerRateLimiter` over a simulated clock | (`internal/controller/checkrun_controller.go` `errLogsNotReady`, `collect`, the mapping in `reconcile`; `checkrun_logs_test.go` `TestCheckRunPollsTheLogsOfAFinishedPod`) |
+| NHE-66 | LOW | .github/workflows/dependencies.yml | FIXED (#105, PR #132, merged as `9ca8b81`) the step capped the two logs separately at 60,000 bytes, so the issue body reached about 120 KB against the 65,536 characters GitHub allows: `gh issue create` failed, the step had `continue-on-error`, and the scheduled run stayed green with no report. Fixed: `hack/dependency-report.sh` builds the body under one budget of 65,000 bytes, a guard fails loudly, the issue step loses `continue-on-error`, and a unit test runs the script with a mock `gh` | (`hack/dependency-report.sh`; `cmd/dependency_report_test.go` with a mock `gh`; `.github/workflows/dependencies.yml`) |
+| NHE-67 | LOW | `reconcile`, `createRuns` | FIXED (#106, PR #133, merged as `c6f6d48`) `reconcile` listed the runs once and handed the slice to both `createRuns` calls, so a trigger that met a due slot did not see the runs of the slot: two Pending runs per node under `Forbid` for a NodeTest created with the annotation. Fixed: `createRuns` returns what it created and `reconcile` appends it before the trigger is judged; the policy applies to the trigger against the run of the slot | (`internal/controller/nodetest_controller.go` `createRuns`; `nodetest_trigger_slot_test.go`) |
+| NHE-68 | LOW | `refreshActive`, `finish`, `collect` | FIXED (#107, PR #129, merged as `56c5e14`) `check_runs_active` was published at the start of a pass and in `finish` right after its own status write, while the cache still listed the run as active (T8), and `collect` ignored the cooldown: after the last run of a cluster that went idle the gauge kept `Running 1` for good. Fixed: the final reconcile of a run refreshes the gauge and comes back every 2 s while the cache still lists the run; `finish` no longer refreshes; the proof is a client that lags | (`internal/controller/checkrun_controller.go` `refreshActive`, the final branch of `reconcile`; `checkrun_active_gauge_test.go`, with a client whose `List` lags behind the writes) |
+| NHE-69 | MEDIUM | CI, generated files | FIXED (#108, PR #134, merged as `5c4d680`) nothing in CI compared the generated files with their markers: a CRD, `role.yaml`, deepcopy or a copy under `charts/` could drift through every required check. Fixed: `hack/verify-generated.sh` and `make verify-generated`, a job `Generated files` in `lint.yml`, and a unit test that the ClusterRole of the chart mirrors `role.yaml`; the check becomes required | (`hack/verify-generated.sh`; `make verify-generated`; the job `Generated files` of `.github/workflows/lint.yml`; `cmd/generated_test.go` `TestChartClusterRoleMirrorsRoleYaml`) |
+| NHE-70 | LOW | `nodeStates`, `adoptFinal` | FIXED (#109, PR #143, merged as `de40aef`) a run refused at dispatch with `TestNotFound` stayed ownerless, and a NodeTest created later under the same name took it as history (`Error` on the node, `summary.error` 1); `adoptFinal` even made that test its owner on the next reconcile of the run. Fixed: a run that ended `TestNotFound` is the history of no NodeTest (`runViewOf` returns false for it) and `adoptFinal` leaves it alone | (`internal/controller/runview.go` `runViewOf`; `checkrun_controller.go` `adoptFinal`; `internal/controller/orphan_run_test.go`; `test/integration/orphan_run_test.go` `TestANodeTestCreatedLaterDoesNotInheritAnOrphanRun`) |
+| NHE-71 | MEDIUM | `engine.TrimNodeStates` | FIXED (#114, PR #152, merged as `6fcd2ce`) `status.nodes[]` was capped by count only, and the comment put a worst-case entry at 3.5 KiB where it is about 19 KB (a 512-byte summary and 128 metric names of 128 bytes): about 80 metric-heavy targets passed 1.5 MiB and the status froze again, the failure NHE-51 closed. Fixed: `engine.MaxStatusNodesBytes` (1 MiB) inside `TrimNodeStates`, failing first, the first entry always kept, what it leaves out counted by `nodesOmitted` | (`internal/engine/nodestate.go` `MaxStatusNodesBytes`, `TrimNodeStates`; `status_bytes_test.go`; `internal/controller/nodetest_status_bytes_test.go`) |
+| NHE-72 | MEDIUM | `nodehealth_controller.go` | FIXED (#115, PR #153, merged as `1d31897`) `NodeHealth.status.checks[]` had no cap: about a thousand checks, or a few dozen metric-heavy ones, passed 1.5 MiB, and the health, the counters, the events and `node_health` of the node froze while the taints kept moving, because the plan runs before the write. Fixed: `engine.MaxStatusChecks` (1000) and the byte budget through `engine.TrimCheckStates`, failing checks first; `checksListed` and `checksOmitted` say what was left out; the summary and the plan come from the full set | (`internal/engine/nodestate.go` `MaxStatusChecks`, `TrimCheckStates`; `check_states_test.go`; `internal/controller/nodehealth_controller.go`; `nodehealth_checks_cap_test.go`; the status fields `checksListed` and `checksOmitted`) |
+| NHE-73 | LOW | `README.md`, `.custom-gcl.yml` | FIXED (#116, PR #146, merged as `ada0622`) the README counted eight metrics, asked for Kubernetes 1.25+, described the e2e flow before T27 and said that `SKIP_BUILD=true` turned off the deploy; a scenario comment said the manager tolerates no taint; `.custom-gcl.yml` pinned `logcheck` at `latest`; the audit of the architect found the `InvalidParams` row behind #78 and a stale comment in a test. Fixed: one pull request over the README, the comment and the pin (`v0.11.0`), plus `TestReadmeListsEveryEngineMetric`; `AGENTS.md` is edited by the architect in this pass | (`README.md`, `.custom-gcl.yml` (logcheck pinned at v0.11.0), two comments; `cmd/readme_metrics_test.go` `TestReadmeListsEveryEngineMetric`) |
+| NHE-74 | LOW | `pkg/sdk.checkValue` | FIXED (#117, PR #141, merged as `9edd157`) `checkValue` had no case for a map, so a wrong-case key inside a struct value of a map (`{"groups":{"a":{"maxtaints":5}}}`) passed silently, exactly where `encoding/json` matches case-insensitively (T6). Fixed: the values of a map are checked when their type is a struct, a slice, an array or a map; the keys stay data | (`pkg/sdk/sdk.go` `checkValue`, the `reflect.Map` case; `pkg/sdk/regressions_test.go`; `docs/plugin-contract.md` §8) |
+| NHE-75 | LOW | `nodetest_controller.go` events | FIXED (#118, PR #148, merged as `1289b16`) `Triggered` and the transition events were recorded before the status write that made them durable: a conflict on that write repeated them, and a write that kept failing repeated them on every attempt. Fixed: the events are computed as today and recorded after the write succeeded, or when no write was needed | (`internal/controller/nodetest_controller.go` `transitionsOf`, `record`, the call after the status write; `internal/controller/nodetest_events_test.go`) |
+| NHE-76 | MEDIUM | `nodehealth_controller.go` plan | FIXED (#121, PR #149, merged as `3dba2b1`) the action plan was built in the order the informer cache returned the NodeTests, which changes between reconciles, and `NodePlan.AddAction` keeps the first action per key: two failing tests that shared a taint key (default values) or a label key (different values) flapped the value on the Node and, through the fingerprint, woke every NodeTest each time (T18). Fixed: the list is sorted by namespace and name before the loop; the lexically first `namespace/name` wins a shared key | (`internal/controller/nodehealth_controller.go` `reconcile`, the sort after the `List`; `nodehealth_plan_order_test.go` `TestNodeHealthPlanFollowsTheNamespaceAndNameOfTheTests`) |
+| NHE-77 | LOW | `plugin_controller.go`, `nodehealth_controller.go` | FIXED (#122, PR #139, merged as `edfc34a`) `PluginUpdated` (two image names of up to 512 bytes) and `InvalidAction` were recorded without `truncateUTF8`, against the 1024-byte contract of §8.2. Fixed: both go through `truncateUTF8(msg, 1000)` | (`internal/controller/plugin_controller.go` `reconcile`; `internal/controller/nodehealth_controller.go`, the `InvalidAction` loop; `internal/controller/event_limits_test.go`) |
+| NHE-78 | LOW | `setConditions` | FIXED (#123, PR #145, merged as `596a287`) `setConditions` built `declared` from every output of the Plugin whatever its `kind`, so an expectation on an output declared as `detail` was `Expectations=True`/`MetricsDeclared`, and every run then ended `MetricMissing`. Fixed: only an output whose kind is empty or `metric` counts; a detail is named in the message | (`internal/controller/nodetest_controller.go` `setConditions`; `nodetest_expectations_test.go`) |
+| NHE-79 | MEDIUM | `SetControllerReference` (three sites) | FIXED (#124, PR #140, merged as `7e4a3ab`) `SetControllerReference` set `blockOwnerDeletion: true` and the role grants nothing on `finalizers`: under `OwnerReferencesPermissionEnforcement`, which OpenShift turns on by default, every owned CheckRun and every plugin Pod was `Forbidden`. Fixed: `WithBlockOwnerDeletion(false)` on the three sites through one helper; the engine has no finalizer and never deletes in the foreground | (`internal/controller/checkrun_controller.go` `setControllerOwner`, used at the three sites; `owner_references_test.go`) |
+| NHE-80 | LOW | `engine.SettingsOf`, `spec.trigger` | FIXED (#125, PR #151, merged as `c94ca66`) the defaults of `concurrencyPolicy` (`Forbid`) and `trigger` (`Manual`) lived in the CRD markers only: without defaulting an empty policy ran as `Allow`, and an empty trigger was skipped by `refuseUntargeted`, refused by `refuseNotEngineMade` and labelled empty. Fixed: `Settings.Concurrency` and `engine.TriggerOf` carry the defaults in Go (invariant 10) | (`internal/engine/pod.go` `SettingsOf`; `internal/engine/trigger.go` `TriggerOf`; `internal/controller/enum_defaults_test.go`, `internal/engine/defaults_test.go`) |
+| NHE-81 | LOW | `Makefile` `install`, `uninstall` | FIXED (#126, PR #147, merged as `5402345`) `make install` and `make uninstall` ran `kustomize build config/crd` with `2>/dev/null || true`: a build that failed printed "No CRDs to install; skipping." and exited 0. Fixed: the error goes through; `TestMakeInstallFailsWhenTheCRDBuildFails` runs the recipes with stubs | (`Makefile` `install`, `uninstall`; `cmd/makefile_test.go` `TestMakeInstallFailsWhenTheCRDBuildFails`) |
+| NHE-82 | MEDIUM | `engine.ParseSchedule` | FIXED (#127, PR #138, merged as `8bc6ce2`) `engine.ParseSchedule` handed the spec to `cron.ParseStandard`, and robfig/cron v3.0.1 slices `spec[eq+1:-1]` for a `TZ=` or `CRON_TZ=` prefix without a space: `CRON_TZ=Europe/Moscow` panicked the reconcile of the NodeTest on every retry, with no condition and no status (T10: recovered, retried forever). Fixed: the prefix is checked before the library is called, and a deferred recover turns any panic of the parser into an error | (`internal/engine/schedule.go` `checkTimezonePrefix`, `parseWith`; `schedule_prefix_test.go`; `nodetest_schedule_panic_test.go`) |
+| NHE-83 | LOW | the `nodehealth.io/trigger` nonce | FIXED (#128, PR #154, merged as `fc5369f`) the trigger nonce had no size cap: a 200 KiB value went into `status.lastTrigger` and into the annotation of every CheckRun the trigger made. Fixed: `engine.MaxTriggerNonceBytes` is 128; a longer nonce is refused with `Ready=False`/`InvalidTrigger` and a `TriggerRejected` event, and is never the shape of an engine-made run | (`internal/engine/names.go` `MaxTriggerNonceBytes`, `NameOfEngineRun`; `internal/controller/nodetest_controller.go` `triggerErr`, `ReasonInvalidTrigger`, the `TriggerRejected` event; `checkrun_controller.go` `refuseNotEngineMade`; `nodetest_trigger_nonce_test.go`) |
+| NHE-84 | MEDIUM | `CheckRunReconciler.execute` | FIXED (#137, PR #150, merged as `ddaf468`) `execute` read the NodeTest and the Plugin of a `Running` run from the informer cache alone and finished the run as `TestNotFound` or `PluginNotFound` on a miss, widest on the path #100 made: the dispatch confirmed the object with the API server, made the run `Running`, and the same pass read it again before the cache had it. Fixed: both reads go through `getConfirmed`; only a NotFound of the cache and of the API server ends the run, an error of the confirming read is returned and the run stays `Running`; a nil `APIReader` keeps the old behavior | (`internal/controller/checkrun_controller.go` `execute`; `checkrun_cache_miss_test.go` `TestExecuteConfirmsAMissOfTheCacheWithTheAPIServer`; `docs/architecture.md` §3.4) |
+| NHE-85 | LOW | `test/integration`, `TestMain` | FIXED (#144, PR #155, merged as `18fc78e`) a killed run of the suite (a timeout, a cancelled job) left the 999 fake Nodes of `TestNodeHealthOfANodeTheStatusLeavesOut` behind, and the next run against the same cluster failed on them (`TestManualRunTargetsOnly`, 2026-12-20); CI creates a fresh cluster per run and never sees it. Fixed: `removeStaleScenarioNodes` in `TestMain` deletes every Node that carries the label `nhe.io/scenario` before the first scenario, waits until they are gone and logs the count | (`test/integration/helpers_test.go` `scenarioLabel`, `removeStaleScenarioNodes`, the call in `TestMain`; `test/integration/stale_state_test.go` `TestSuiteRemovesStaleScenarioNodes`) |
+| NHE-86 | LOW | `PluginReconciler.reconcile` | FIXED (#156, PR #158, merged as `36ada0d`) `PluginUpdated` was recorded before the status write that carries the new image, so a write that failed (a conflict, an error) repeated the event on every attempt: the last member of the class #118 closed in the NodeTest controller. Fixed: the message is still built at the comparison of the images, and the `Eventf` stands after the update succeeded or where no write was needed | (`internal/controller/plugin_controller.go` `reconcile`; `plugin_events_test.go` `TestPluginUpdatedWaitsForTheStatusWrite`; `docs/architecture.md`, the steps of the Plugin controller) |
+| NHE-87 | LOW | comments and documents | FIXED (#157, PR #159, merged as `b6d67a1`) six places still described the code as it was before the fixes of that day (a comment that made `hack/verify-generated.sh` compare a file it never reads, the `APIReader` comment without the executor, a parenthetical about an exit code `run.go` no longer gives, the `status.active` comment of `TestNodeTestConcurrencyPolicy`, two names of `emitTransitions`), and the constants table of `docs/architecture.md` §8 lacked `MaxParamsBytes`, `MaxStatusNodes` and `MaxStatusNodesBytes`. Fixed: the six texts, the rows, and one test that keeps the table honest | (`cmd/architecture_test.go` `TestArchitectureConstantsTableNamesEveryEngineLimit`; `docs/architecture.md` §8) |
 
 ## 11. Environment facts (2026-12-20)
 
@@ -1107,8 +1268,9 @@ Re-read on 2026-12-20 by reading files only. What is marked "carried over" comes
   image: `kindest/node:v1.37.0` is the default image baked into the installed `kind`
   binary.
 - Local tooling lives in `bin/`: `controller-gen` v0.22.0, `kustomize` v5.8.1,
-  `golangci-lint` v2.16.0 (custom build; an older `golangci-lint-v2.13.1` binary is
-  still there). `kubectl` and `kind` are on PATH.
+  `golangci-lint` v2.16.0 (custom build with `logcheck`, the module `sigs.k8s.io/logtools`
+  pinned at v0.11.0 in `.custom-gcl.yml` and raised on purpose, #116; an older
+  `golangci-lint-v2.13.1` binary is still there). `kubectl` and `kind` are on PATH.
 - Images: `nodehealth-engine/manager:dev`, `nodehealth-engine/plugin-taints:dev`,
   `nodehealth-engine/plugin-params:dev`, `busybox:1.36` (the two plugins and busybox are run by
   the integration suite). All four must be in every kind node (T2); `make kind-load` pulls and
@@ -1147,38 +1309,38 @@ Re-read on 2026-12-20 by reading files only. What is marked "carried over" comes
   on and `GracefulShutdownTimeout` is 0 (NHE-32, fixed); `terminationGracePeriodSeconds: 15`
   in both places, which the unit tests of `cmd` pin against the release budget (the
   renew deadline of 10 s plus 5 s, NHE-37).
-- CI (`.github/workflows`): seven checks on a pull request — `golangci-lint`,
-  `Helm chart`, `Shellcheck` and `Unit tests`, and one `Run on kind (<minor>)`
-  per minor of `hack/k8s-versions.txt` (`1.36`, `1.37`, `1.38` on 2026-12-20);
-  all seven are required on `main` (`strict: false`, so a pull request may be
-  behind `main`). `lint.yml`
-  builds the lint tool with `make golangci-lint`, runs `make lint-config` and
-  `make lint`, fails when a `*.sh` known to git is not stored as `100755` (#44),
-  runs `shellcheck hack/*.sh` in the job `Shellcheck` (NHE-39, T39)
-  and lints the chart with `helm lint charts/node-health-engine`; `test.yml`
-  runs `go test -race -count=1 ./...` directly (no `go mod tidy`, no `make
-  test`; the integration suite stays out through its build tag) and then the
-  step "Vulnerable functions" (`govulncheck ./...`, installed with `GOBIN`
-  outside the module, NHE-40); `test-e2e.yml` reads the minors in a first job,
-  installs kind v0.33.0 and runs `make e2e KIND_NODE_IMAGE=<image of the minor>`
-  once per minor (NHE-10, NHE-48), exporting `kind-logs-<minor>` on failure.
-  Two workflows run on a schedule and by hand: `k8s-matrix-drift.yml` (daily; one
-  issue when the list falls behind upstream or an image of it does not resolve)
-  and `dependencies.yml` (daily; one issue,
-  `Dependency report: vulnerabilities or drift`, that closes itself when both
-  checks are clean). `dependabot.yml` opens dependency pull requests weekly on
-  Monday (gomod and github-actions, label `dependencies`, prefix `chore(deps)`,
-  the action updates grouped into one pull request); the first batch came within
-  minutes of the merge, and the three that bumped one Kubernetes library each
-  could not compile (#71). Since `1d0c31f` the minors and majors of `k8s.io/*`
-  and of controller-runtime are ignored, and only patches arrive: merge them
-  one at a time (`--squash --delete-branch`), and when the next one conflicts
-  in `go.mod` or `go.sum` comment `@dependabot rebase` on it (NHE-49). The workflows run on `pull_request` and on `push` to
-  `main` only (issue #16). A push to the base branch or a retarget does not
-  re-run the checks of a pull request; a rebase and push of its head branch
-  does; and a pull request that conflicts with its base gets no checks at all,
-  because GitHub runs the workflow on the merge commit. Actions are pinned to
-  commit hashes with the version in a comment; Dependabot bumps them (#65).
+- CI (`.github/workflows`): nine checks on a pull request — `golangci-lint`, `Helm chart`,
+  `Shellcheck`, `Unit tests` and `Generated files` (`hack/verify-generated.sh`, NHE-69), one
+  `Run on kind (<minor>)` per minor of `hack/k8s-versions.txt` (`1.36`, `1.37`, `1.38` on
+  2026-12-20), and `Read the supported minors`, which only reports (NHE-50); eight are
+  required on `main` (`strict: false`, so a pull request may be behind `main`). `Generated
+  files` was added to the required list on 2026-12-20, after the pull requests opened before
+  it were merged: a run that started before the job existed cannot report it, and the
+  protection would have blocked them (T37). `lint.yml` builds the lint tool with `make
+  golangci-lint`, runs `make lint-config` and `make lint`, fails when a `*.sh` known to git
+  is not stored as `100755` (#44), runs `make verify-generated` in the job `Generated files`
+  (NHE-69), runs `shellcheck hack/*.sh` in the job `Shellcheck` (NHE-39, T39) and lints the
+  chart with `helm lint charts/node-health-engine`; `test.yml` runs `go test -race -count=1
+  ./...` directly (no `go mod tidy`, no `make test`; the integration suite stays out through
+  its build tag) and then the step "Vulnerable functions" (`govulncheck ./...`, installed
+  with `GOBIN` outside the module, NHE-40); `test-e2e.yml` reads the minors in a first job,
+  installs kind v0.33.0 and runs `make e2e KIND_NODE_IMAGE=<image of the minor>` once per
+  minor (NHE-10, NHE-48), exporting `kind-logs-<minor>` on failure. Two workflows run on a
+  schedule and by hand: `k8s-matrix-drift.yml` (daily; one issue when the list falls behind
+  upstream or an image of it does not resolve) and `dependencies.yml` (daily; one issue,
+  `Dependency report: vulnerabilities or drift`, that closes itself when both checks are
+  clean). `dependabot.yml` opens dependency pull requests weekly on Monday (gomod and
+  github-actions, label `dependencies`, prefix `chore(deps)`, the action updates grouped
+  into one pull request); the first batch came within minutes of the merge, and the three
+  that bumped one Kubernetes library each could not compile (#71). Since `1d0c31f` the
+  minors and majors of `k8s.io/*` and of controller-runtime are ignored, and only patches
+  arrive: merge them one at a time (`--squash --delete-branch`), and when the next one
+  conflicts in `go.mod` or `go.sum` comment `@dependabot rebase` on it (NHE-49). The
+  workflows run on `pull_request` and on `push` to `main` only (issue #16). A push to the
+  base branch or a retarget does not re-run the checks of a pull request; a rebase and push
+  of its head branch does; and a pull request that conflicts with its base gets no checks at
+  all, because GitHub runs the workflow on the merge commit. Actions are pinned to commit
+  hashes with the version in a comment; Dependabot bumps them (#65).
 - Kubernetes support matrix: `hack/k8s-versions.txt` holds one line per supported
   minor (`<minor> <kind node image>`, oldest first); the rule is the three most
   recent minors upstream maintains (version skew policy; stable is resolved from

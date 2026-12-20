@@ -63,6 +63,11 @@ packages fail the race run, and which Go files are newer than your last read. A
 worker only owns regressions against this baseline; pre-existing failures go into
 your report as such, never into the worker's verdict.
 
+While workers compile, the machine is theirs (7 GB, shared): the baseline is then
+the run of `main` after the last merge (green checks of the last pull request,
+read with `gh run list --branch main`), and the local lint and race run wait for
+an idle moment (`free -m`, column `available`, at least 3000).
+
 ## Phase 1 — Context distillation
 
 For every goal, before any worker starts, produce a **Context Pack**. It is complete
@@ -161,6 +166,7 @@ claim at random and reproduce it yourself.
 | Tests that cannot fail | Assertions on "no error" only; expected values computed by the code under test; `time.Sleep` for synchronization; `t.Skip`; weakened or deleted cases; assertions on behavior the fake client has and the real API server does not (status on create, defaulting, validation) |
 | Lint debt | New `sort` import, `reflect.Ptr`, deprecated controller-runtime API, unchecked `Close`, over 120 columns (AGENTS.md §6) |
 | Security | Plugin Pod defaults weakened (capabilities, privilege escalation, seccomp, token mounting); new RBAC verbs without a call site; unvalidated names reaching object metadata |
+| The same change twice | Two open pull requests that add the same constant, helper, import or doc sentence to one file, or one that removes what another restores: the textual merge is clean and the result does not compile (T41); before you merge either, grep the open diffs for the identifiers of the other |
 
 **3.4 Prove it.** For every suspected bug, write the smallest reproduction as a test
 in an isolated copy, never in the tree:
@@ -195,6 +201,39 @@ that does not reproduce the bug retires the finding; do not report it.
 - `REJECT`: scope violation, an unverifiable claim, or any HIGH finding. Write the
   next brief so that the same mistake is impossible to repeat (say it in
   ANTI-PATTERNS).
+
+## Phase 3b — Merging (a green pull request is not merged on green alone)
+
+The owner wants the tests to run on GitHub, in parallel, not in a local queue:
+a worker opens its pull request as soon as the cheap gate passes and waits there
+(`Unit tests`, `golangci-lint`, `Generated files`, `Helm chart`, `Shellcheck` and
+the three `Run on kind (<minor>)` legs, about 15 minutes; `Read the supported
+minors` only reports). You review the diff while the legs run, then:
+
+1. **Read the diff at the head you will merge** (`gh pr diff <n>`, the head hash
+   noted); a body without a failing proof for its new tests gets one before the merge.
+2. **Green is not enough.** The protection of `main` is not strict, so the checks
+   judged a merge with an older `main`. Merge the head into today's `main` in a
+   temporary worktree and require `go build -p 2 ./... && go vet -p 2 ./...` on
+   the result, and `go test -count=1 -p 2 ./cmd/ ./internal/engine/` (the two
+   cheap packages carry the tests that compare documents with the code: the
+   README, the Makefile, the chart, the constants table) (T41; the helper
+   `/tmp/nhe-arch/merge-pr.sh` does it and refuses a conflict, a redeclaration,
+   a missing import or a failing one of those tests). A `DIRTY` pull request gets
+   `git merge origin/main` from its worker, never from you unless the worker is gone.
+3. **Merge** with `gh pr merge --squash --delete-branch`, fast-forward the main
+   tree, remove the worktree and the local branch; the helper checks that the
+   worktree is on the branch of the pull request before it removes it (a wrong
+   name once removed the worktree of another, still open, pull request).
+4. **The required list is changed by hand** (`gh api -X PATCH
+   repos/0xmajor0x/0xPulse/branches/main/protection/required_status_checks`) when
+   a check is added, and only after the pull requests whose runs started without
+   it are merged: a run that started before the job existed cannot report it
+   (T37).
+5. **After the merge**: tell the owner of a pull request that turned `DIRTY`,
+   close an external pull request superseded by yours with a neutral note, and
+   fold what the fix taught into the brain (NHE row flipped to FIXED with the
+   merge hash, a rule in the section that the fix changed).
 
 ## Phase 4 — Self-improvement loop
 

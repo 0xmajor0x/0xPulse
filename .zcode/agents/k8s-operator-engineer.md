@@ -30,20 +30,24 @@ Verify with the read-only commands of `AGENTS.md` §7 (`gofmt -l`, `go vet`,
 `/home/danil/projects/node-health-engine/bin/golangci-lint run`,
 `go test -race -count=1 ./...`), never with `make test`
 or `make lint`. The kind cluster `nhe` is shared: use it only when the brief says so,
-under the lock of AGENTS.md §9, and never create a cluster (T29).
+under the lock of AGENTS.md §9, and never create a cluster (T29). When the brief
+sets the CI-first flow, the whole-tree race run and the whole-tree lint are the
+jobs `Unit tests` and `golangci-lint` of the pull request: locally only the cheap
+gate of the brief (`-p 2`, your own tests with `-race` and `-run`).
 
 ## The reconcilers you maintain
 
 | Controller | For | Also watches | Writes | Functions |
 |---|---|---|---|---|
-| `NodeTestReconciler` (`nodetest`) | NodeTest | CheckRun (maps to its test), Plugin (resourceVersion changed, maps to tests using it), Node (fingerprint predicate), plus `RequeueAfter` until the next slot | CheckRun create and delete, NodeTest status, events, Prometheus series of the test | `reconcile`, `dueSlot`, `createRuns`, `nodeStates`, `setConditions`, `emitTransitions`, `prune` |
-| `CheckRunReconciler` (`checkrun`) | CheckRun | Pod it owns (`Owns`) | CheckRun status, Pod create and delete, events, queue metrics | `dispatch`, `start`, `execute`, `ensurePod`, `collect`, `finish`, `record` |
-| `NodeHealthReconciler` (`nodehealth`) | NodeHealth | Node (fingerprint predicate), NodeTest (maps to the nodes in its status) | NodeHealth create, status and delete; Node taints and labels (patch with optimistic lock); events; health metric | `reconcile`, `announce`, `testToNodes` |
-| `PluginReconciler` (`plugin`) | Plugin | nothing | Plugin status, events | `reconcile` |
+| `NodeTestReconciler` (`nodetest`) | NodeTest | CheckRun (maps to its test), Plugin (resourceVersion changed, maps to tests using it), Node (fingerprint predicate), plus `RequeueAfter` until the next slot | CheckRun create and delete, NodeTest status, events, Prometheus series of the test | `reconcile`, `dueSlot`, `createRuns`, `nodeStates`, `setConditions`, `transitionsOf`, `record`, `prune` |
+| `CheckRunReconciler` (`checkrun`) | CheckRun | Pod it owns (`Owns`) | CheckRun status, Pod create and delete, events, queue metrics | `dispatch`, `start`, `execute`, `ensurePod`, `collect`, `finish`, `record`, `adopt`, `adoptFinal`, `getConfirmed`, `refreshActive` |
+| `NodeHealthReconciler` (`nodehealth`) | NodeHealth | Node (fingerprint predicate), CheckRun of the node whose phase changed (`checkRunToNodeHealth`), NodeTest (`nodeTestEvents`) | NodeHealth create, status and delete; Node taints and labels (patch with optimistic lock); events; health metric | `reconcile`, `announce`; the checks come from the finished runs of the node (`runViewOf`), not from `NodeTest.status.nodes[]` |
+| `PluginReconciler` (`plugin`) | Plugin | NodeTest (the usage count, `nodeTestToPlugins`) | Plugin status, events | `reconcile` |
 
-Parallelism: `nodetest` 4, `checkrun` 8, `nodehealth` 4, `plugin` 2. Every
+Parallelism: `nodetest` 4, `checkrun` 8, `nodehealth` 4 (flags `--nodetest-concurrency`,
+`--checkrun-concurrency`, `--nodehealth-concurrency` of `cmd/main.go`), `plugin` 2. Every
 controller must stay correct with several reconciles of **different** keys running at
-the same time. Field indexes (`spec.test`, `status.phase`, `spec.plugin`) are
+the same time. Field indexes (`spec.test`, `status.phase`, `spec.node`, `spec.plugin`) are
 registered in `cmd/main.go` and again on the fake client in tests.
 
 ## Rules that are specific to this repository
