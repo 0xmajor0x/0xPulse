@@ -23,17 +23,24 @@ import (
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/nodehealth-io/node-health-engine/api/v1alpha1"
 )
 
 // PluginReconciler reconciles a Plugin object. Plugins need no reconciliation
 // to work: every CheckRun resolves its Plugin when it is dispatched. The
-// controller only reports usage and announces image changes.
+// controller only reports usage and announces image changes. The usage is a
+// snapshot, so the controller also watches the NodeTests that can move it:
+// without that watch the count would be stale from the first NodeTest on.
 type PluginReconciler struct {
 	client.Client
 	Recorder record.EventRecorder
@@ -86,11 +93,81 @@ func (r *PluginReconciler) reconcile(ctx context.Context, req ctrl.Request) erro
 	return nil
 }
 
-// SetupWithManager sets up the controller with the Manager.
+// SetupWithManager sets up the controller with the Manager. Besides the
+// Plugin itself the controller watches the NodeTests whose events can move
+// the usage count in the status: the create and the delete of a test, and the
+// spec change that repoints a test from one plugin to another. A status write
+// of a NodeTest changes no usage and reaches this controller never.
 func (r *PluginReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.Plugin{}).
 		Named("plugin").
+		Watches(&v1alpha1.NodeTest{}, nodeTestToPlugins()).
 		WithOptions(controller.Options{MaxConcurrentReconciles: 2}).
 		Complete(r)
+}
+
+// nodeTestToPlugins maps the events of a NodeTest to the Plugins whose usage
+// count the event can move. The generation check lives in pluginUsageOf;
+// handler.Funcs forwards each kind of event to it, because a mapping built
+// with handler.EnqueueRequestsFromMapFunc sees only the new object of an
+// update and would miss the plugin a repointed test left.
+func nodeTestToPlugins() handler.EventHandler {
+	return &handler.Funcs{
+		CreateFunc: func(_ context.Context, e event.TypedCreateEvent[client.Object], q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			enqueuePluginUsage(q, pluginUsageOf(nil, e.Object))
+		},
+		UpdateFunc: func(_ context.Context, e event.TypedUpdateEvent[client.Object], q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			enqueuePluginUsage(q, pluginUsageOf(e.ObjectOld, e.ObjectNew))
+		},
+		DeleteFunc: func(_ context.Context, e event.TypedDeleteEvent[client.Object], q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			enqueuePluginUsage(q, pluginUsageOf(e.Object, nil))
+		},
+	}
+}
+
+func enqueuePluginUsage(q workqueue.TypedRateLimitingInterface[reconcile.Request], requests []reconcile.Request) {
+	for _, request := range requests {
+		q.Add(request)
+	}
+}
+
+// pluginUsageOf returns the deduplicated requests for the Plugins whose usage
+// count a NodeTest event can change. Exactly one of old and next is nil on a
+// create or a delete, and both are set on an update; an update produces
+// requests only when metadata.generation moved, because the engine rewrites
+// the status of a test on every pass and none of those writes changes who
+// uses which plugin. A repointed test hands its count from the plugin it left
+// to the one it joined, so both are enqueued; a spec change that keeps the
+// plugin enqueues it once. Anything that is not a NodeTest produces nothing.
+func pluginUsageOf(old, next client.Object) []reconcile.Request {
+	previous := asNodeTest(old)
+	test := asNodeTest(next)
+	switch {
+	case test == nil && previous == nil:
+		return nil
+	case test == nil:
+		return []reconcile.Request{pluginOfTest(previous)}
+	case previous == nil:
+		return []reconcile.Request{pluginOfTest(test)}
+	case previous.Generation == test.Generation:
+		return nil
+	}
+	requests := []reconcile.Request{pluginOfTest(previous)}
+	if joined := pluginOfTest(test); joined != requests[0] {
+		requests = append(requests, joined)
+	}
+	return requests
+}
+
+// asNodeTest returns obj as a NodeTest, or nil when it is none.
+func asNodeTest(obj client.Object) *v1alpha1.NodeTest {
+	test, _ := obj.(*v1alpha1.NodeTest)
+	return test
+}
+
+// pluginOfTest is the request of the Plugin a NodeTest uses: spec.plugin in
+// the namespace of the test, never a plugin of the same name elsewhere.
+func pluginOfTest(test *v1alpha1.NodeTest) reconcile.Request {
+	return reconcile.Request{NamespacedName: types.NamespacedName{Namespace: test.Namespace, Name: test.Spec.Plugin}}
 }

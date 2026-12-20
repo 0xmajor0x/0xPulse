@@ -37,7 +37,7 @@ Documentation: [Architecture](docs/architecture.md) | [Plugin contract](docs/plu
 
 `node-health-engine` answers the question "are my nodes okay?" not with a static set of checks but with a **pipeline** to which you plug in the checks yourself:
 
-1. **`Plugin`** says *how* the check looks: an OCI image, a command, resources, volumes, a ServiceAccount. A plugin can be anything - a Go binary on `pkg/sdk`, a shell script in `busybox`, Python, a `kubectl` wrapper.
+1. **`Plugin`** says *how* the check looks: an OCI image, a command, resources, volumes, a ServiceAccount. A plugin can be anything - a Go binary on `pkg/sdk`, a shell script in `busybox`, Python, a `kubectl` wrapper. The engine recomputes the usage of a plugin in its status (`status.tests`) whenever the plugin changes and whenever a NodeTest that uses it is created, repointed or deleted.
 2. **`NodeTest`** binds the plugin to nodes (`nodeSelector`, `excludeNodes`, `includeControlPlane`) and sets the schedule, the `params` parameters, the expectations on metrics `expect`, thresholds and actions.
 3. In every cron slot the engine creates one **`CheckRun`** per target node. The `CheckRun` joins the queue and waits for a free slot, and the plugin Pod appears on the node.
 4. The plugin receives its input through the environment variable `NHE_INPUT`, prints a JSON result to stdout and exits. The engine evaluates the run (`Succeeded` / `Failed` / `Error` / `TimedOut`) and records the verdict in the node's history.
@@ -354,7 +354,7 @@ Namespaced, shortName `nhplug`. Columns: `Display`, `Image`, `Tests`, `Ready`, `
 | `spec.pod.imagePullSecrets` | ≤16 | - | Secrets for pulling the image. |
 | `spec.outputs[]` | ≤128 | - | Declaration of outputs: `name` (1-128, required), `kind` (`metric` \| `detail`, `metric` by default), `unit` (≤32), `description` (≤1024). |
 
-`status`: `observedGeneration`, `image` (the image the controller saw last), `tests` (how many `NodeTest`s in the same namespace use the plugin), `conditions` (`Ready`, reason `Accepted`).
+`status`: `observedGeneration`, `image` (the image the controller saw last), `tests` (how many `NodeTest`s in the same namespace use the plugin; recomputed when the plugin changes and when one of them is created, repointed or deleted), `conditions` (`Ready`, reason `Accepted`).
 
 ```yaml
 apiVersion: nodehealth.io/v1alpha1
@@ -417,7 +417,7 @@ The `value` of a taint and of a label must match the pattern of a valid label va
 
 Each element of `status.nodes[]`: `name`, `verdict` (`Pass` / `Fail` / `Error`, empty - there were no runs yet), `failing`, `consecutiveFailures`, `consecutiveSuccesses`, `since` (when the current verdict streak began), `lastRunTime`, `lastRun`, `reason`, `summary`, `metrics` (the values of the latest run).
 
-On a large cluster a NodeTest keeps `nodes[]` at 1000 entries - the failing nodes first, then the rest by name - because a bigger status stops fitting into one API request; `summary` still counts every target, `nodesListed` and `nodesOmitted` say how the list is cut. For a node without an entry, its `CheckRun`s (label `nodehealth.io/node=<name>`) carry its runs; the `NodeHealth` of the node reports only the tests that list it.
+On a large cluster a NodeTest keeps `nodes[]` at 1000 entries - the failing nodes first, then the rest by name - because a bigger status stops fitting into one API request; `summary` still counts every target, `nodesListed` and `nodesOmitted` say how the list is cut. The report is only a report: the `NodeHealth` of every node carries every test that targets it, listed or not, derived from the finished runs of the node; a node without an entry reads its runs from its `CheckRun`s (label `nodehealth.io/node=<name>`).
 
 After a change to a `Plugin`, wait for `observedPluginResourceVersion` to equal the `resourceVersion` the `Plugin` has at that moment, not the one the update returned: right after a change of the spec the Plugin controller writes the status of the `Plugin`, which moves its `resourceVersion` on.
 
@@ -669,6 +669,8 @@ The label value is validated as a label value (≤63 characters, valid character
 
 `spec.actions.disableEvents: true` on a `NodeTest` suppresses `NodeCheckFailed`, `NodeRecovered` and `Triggered` of that test. It does not turn off the Warning for an unsuccessful `CheckRun`.
 
+The transition events only cover the nodes the status lists: a test with `nodesOmitted` above zero records no `NodeCheckFailed` and no `NodeRecovered` for the nodes it leaves out, in neither direction - their state shows in `status.summary` and in the `NodeHealth` of the node. The same holds for a target that joins while nodes are omitted: it is reported only once the status has room for it again.
+
 ### Reasons
 
 `status.reason` of a finished `CheckRun`:
@@ -729,6 +731,8 @@ Applies when the node already has an active (`Pending` or `Running`) run of *thi
 | `Forbid` (default) | The new run for this node is skipped. |
 | `Replace` | The active run is deleted, a new one is created. |
 | `Allow` | One more run is created. |
+
+A trigger annotation that fires in the same reconcile that schedules a cron slot is judged against the run of that slot: `Forbid` skips the trigger (the nonce is consumed anyway), `Replace` deletes the run of the slot, `Allow` creates both.
 
 ### suspend
 
@@ -934,7 +938,7 @@ All the engine's own metrics have the prefix `node_health_engine_` and are regis
 | `node_health_engine_check_runs_total` | Counter | `namespace`, `test`, `node`, `trigger`, `phase`, `reason` | Runs that reached a final phase, the ones refused at dispatch included. `trigger`: `Schedule` / `Trigger` / `Manual`; `phase`: `Succeeded` / `Failed` / `Error` / `TimedOut`; `reason`: why the run ended, empty for `Succeeded`. Series of a deleted test or node are removed. |
 | `node_health_engine_check_run_duration_seconds` | Histogram | `namespace`, `test`, `node` | Time from dispatch to the final phase. Series of a deleted test or node are removed. |
 | `node_health_engine_check_run_queue_seconds` | Histogram | `namespace`, `test` | Time in the queue before dispatch. Stale series are removed when the `NodeTest` is deleted. |
-| `node_health_engine_check_runs_active` | Gauge | `phase` | How many `Pending` and `Running` runs the dispatcher saw in the latest pass (a snapshot at the start of the pass). |
+| `node_health_engine_check_runs_active` | Gauge | `phase` | How many `Pending` and `Running` runs there are; exact within one watch interval (2 s) after a run finished. |
 | `node_health_engine_node_verdict` | Gauge | `namespace`, `test`, `node`, `verdict`, `failing` | `1` for each (test, node) pair. `verdict`: `Pass` / `Fail` / `Error` / `None` (no finished run); `failing`: `true` / `false`. Series of a deleted test or node are removed. |
 | `node_health_engine_plugin_metric` | Gauge | `namespace`, `test`, `node`, `plugin`, `metric` | Metrics from the result of the latest run (`metric` is a key from `result.metrics`). Stale series are removed when the `NodeTest` or the node is deleted. |
 | `node_health_engine_node_health` | Gauge | `node`, `health` | `1` for every node; `health`: `Healthy` / `Degraded` / `Unhealthy` / `Unknown`. Series of deleted nodes are removed. |
@@ -1221,7 +1225,7 @@ go test -tags=integration -v -count=1 -timeout=10m ./test/integration/...
 
 Integration test variables (read by `TestMain` in `test/integration/helpers_test.go`): `INTEGRATION_NAMESPACE` (`nhe-it`), `TAINTS_PLUGIN_IMAGE` (`nodehealth-engine/plugin-taints:dev`), `PARAMS_PLUGIN_IMAGE` (`nodehealth-engine/plugin-params:dev`), `BUSYBOX_IMAGE` (`busybox:1.36`), `SYSTEM_NAMESPACE` (`node-health-engine-system`), `KUBECONFIG`. `HELM_CHART_DIR` points at the Helm chart and switches the Helm scenario on (`hack/e2e.sh` sets it when `helm` is on the host). The load scenario is opt-in: `LOAD_TEST=true` enables it and `LOAD_TESTS` sets how many NodeTests it creates (300 by default); it loads the cluster on purpose, so `make e2e` never sets either variable.
 
-CI (`.github/workflows/`): `test.yml` - `go test -race -count=1 ./...`, then `govulncheck`; `lint.yml` - building golangci-lint, `make lint-config`, `make lint`, `helm lint charts/node-health-engine`, `shellcheck hack/*.sh` and `make verify-generated`; `test-e2e.yml` - one `Run on kind (<minor>)` job per minor of `hack/k8s-versions.txt` (see [Supported Kubernetes versions](#supported-kubernetes-versions)). Dependabot opens dependency pull requests weekly, one ecosystem for the Go module and one for the actions (`.github/dependabot.yml`).
+CI (`.github/workflows/`): `test.yml` - `go test -race -count=1 ./...`, then `govulncheck`; `lint.yml` - building golangci-lint, `make lint-config`, `make lint`, `helm lint charts/node-health-engine`, `shellcheck hack/*.sh` and `make verify-generated`; `test-e2e.yml` - one `Run on kind (<minor>)` job per minor of `hack/k8s-versions.txt` (see [Supported Kubernetes versions](#supported-kubernetes-versions)); `dependencies.yml` - the daily report issue `Dependency report: vulnerabilities or drift`, whose body carries the outputs of both checks under one budget of 65000 bytes (the logs share it and are cut at a line boundary when they exceed their share, and the body says so), with the step failing loudly when the create or the edit fails. Dependabot opens dependency pull requests weekly, one ecosystem for the Go module and one for the actions (`.github/dependabot.yml`).
 
 ### Code generation
 

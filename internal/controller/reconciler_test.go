@@ -63,6 +63,7 @@ func newClient(t *testing.T, objects ...client.Object) client.Client {
 		WithStatusSubresource(&v1alpha1.NodeTest{}, &v1alpha1.CheckRun{}, &v1alpha1.Plugin{}, &v1alpha1.NodeHealth{}).
 		WithIndex(&v1alpha1.CheckRun{}, CheckRunTestIndex, IndexCheckRunTest).
 		WithIndex(&v1alpha1.CheckRun{}, CheckRunPhaseIndex, IndexCheckRunPhase).
+		WithIndex(&v1alpha1.CheckRun{}, CheckRunNodeIndex, IndexCheckRunNode).
 		WithIndex(&v1alpha1.NodeTest{}, NodeTestPluginIndex, IndexNodeTestPlugin).
 		WithObjects(objects...).
 		Build()
@@ -282,8 +283,9 @@ func TestNodeTestDerivesStatesFromHistoryAndPrunes(t *testing.T) {
 }
 
 // A NodeTest with more targets than fit into the status keeps the failing
-// nodes and the first 1000 nodes by name, counts the ones it left out, and
-// reports the transitions of every target, listed or omitted (#80).
+// nodes and the first 1000 nodes by name and counts the ones it left out
+// (#80). The nodes it leaves out record no transition events, in either
+// direction: only the listed ones are reported (#97).
 func TestNodeTestKeepsStatusNodesUnderTheLimit(t *testing.T) {
 	ctx := context.Background()
 	const targets = 1002
@@ -299,7 +301,8 @@ func TestNodeTestKeepsStatusNodesUnderTheLimit(t *testing.T) {
 	objects = append(objects, echoPlugin("ns"), test)
 	c := newClient(t, objects...)
 	// Every target is failing in the stored status, so the next reconcile
-	// reports a recovery for all of them, the omitted ones included.
+	// reports a recovery for the nodes the new status lists; the two it
+	// omits record nothing (#97).
 	test.Status.Nodes = make([]v1alpha1.NodeState, 0, targets)
 	for i := range targets {
 		test.Status.Nodes = append(test.Status.Nodes, v1alpha1.NodeState{Name: name(i), Verdict: v1alpha1.VerdictFail, Failing: true})
@@ -333,12 +336,17 @@ func TestNodeTestKeepsStatusNodesUnderTheLimit(t *testing.T) {
 	}
 
 	events := recorded(t, r.Recorder)
-	if len(events) != targets {
-		t.Fatalf("%d events, want one per target node (%d)", len(events), targets)
+	if len(events) != engine.MaxStatusNodes {
+		t.Fatalf("%d events, want one per listed node (%d)", len(events), engine.MaxStatusNodes)
 	}
-	for i := range targets {
+	for i := range engine.MaxStatusNodes {
 		if !strings.Contains(events[i], "NodeRecovered Node "+name(i)) {
 			t.Errorf("event %d = %q, want the recovery of %s", i, events[i], name(i))
+		}
+	}
+	for _, event := range events {
+		if strings.Contains(event, "Node n1000") || strings.Contains(event, "Node n1001") {
+			t.Errorf("event %q reports a node the status omits", event)
 		}
 	}
 
@@ -503,11 +511,11 @@ func TestCheckRunFailsWhenTheNodeTestIsGone(t *testing.T) {
 
 func TestNodeHealthAggregatesAndActsOnTheNode(t *testing.T) {
 	ctx := context.Background()
+	at := time.Now().Add(-time.Minute).Truncate(time.Second)
 	test := newTest("ns", "t", func(test *v1alpha1.NodeTest) {
 		test.Spec.Actions.Label = &v1alpha1.LabelAction{Key: "nodehealth.io/unhealthy"}
 	})
-	test.Status.Nodes = []v1alpha1.NodeState{{Name: "n1", Verdict: v1alpha1.VerdictFail, Failing: true, Summary: "1 taint"}}
-	c := newClient(t, node("n1", map[string]string{"team": "infra"}), test)
+	c := newClient(t, node("n1", map[string]string{"team": "infra"}), test, failedRun("ns", "t", "n1", "t.n1.r1", at))
 	r := &NodeHealthReconciler{Client: c, Scheme: testScheme(), Recorder: record.NewFakeRecorder(64)}
 	key := types.NamespacedName{Name: "n1"}
 
@@ -528,9 +536,9 @@ func TestNodeHealthAggregatesAndActsOnTheNode(t *testing.T) {
 		t.Errorf("node labels = %v, want the action applied and the rest kept", n.Labels)
 	}
 
-	// The node recovers: the label goes away and the node is Healthy again.
-	test.Status.Nodes = []v1alpha1.NodeState{{Name: "n1", Verdict: v1alpha1.VerdictPass}}
-	if err := c.Status().Update(ctx, test); err != nil {
+	// The node recovers: the passing run ends the failure, the label goes
+	// away and the node is Healthy again.
+	if err := c.Create(ctx, passedRun("ns", "t", "n1", "t.n1.r2", at.Add(time.Second))); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
