@@ -127,6 +127,44 @@ fi
 echo "==> Waiting for controller manager rollout in $SYSTEM_NAMESPACE"
 kubectl -n "$SYSTEM_NAMESPACE" rollout status deploy/node-health-engine-controller-manager --timeout=120s
 
+# The examples and the samples are the YAML a user copies: a field the API
+# server does not know must fail this script, with the file named, not the
+# user later. Every *.yaml of examples/ and config/samples/ goes through a
+# server-side dry run with strict field validation, so a renamed field or a
+# changed CRD is caught here. Everything is namespaced into node-health: the
+# manifests of examples/ carry that namespace themselves, the samples leave
+# it to kustomize and get it from -n below. The namespace is created when it
+# is missing and deleted on exit - but only when this run created it, so a
+# developer who applied the samples keeps them. A namespace still
+# terminating from an earlier run is not reusable and stops the script with
+# a message instead of a dry-run error.
+echo "==> Validating the examples and the samples against the API server"
+EXAMPLES_NS="node-health"
+EXAMPLES_NS_CREATED=0
+if ! kubectl get namespace "$EXAMPLES_NS" >/dev/null 2>&1; then
+  # Created through apply, not create: apply stamps the
+  # last-applied-configuration annotation, and the Namespace document that
+  # every example file carries would warn about its absence on each dry run.
+  kubectl create namespace "$EXAMPLES_NS" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  EXAMPLES_NS_CREATED=1
+elif [[ "$(kubectl get namespace "$EXAMPLES_NS" -o jsonpath='{.status.phase}')" != "Active" ]]; then
+  echo "namespace $EXAMPLES_NS is still terminating from an earlier run; wait for it to disappear and re-run" >&2
+  exit 1
+fi
+# bash replaces an EXIT trap instead of stacking one, so this one repeats the
+# kubeconfig cleanup of the script above and adds the namespace of the
+# examples to it.
+trap 'rm -rf "$KUBECONFIG_DIR"; if [[ "${EXAMPLES_NS_CREATED:-0}" == "1" ]]; then kubectl delete namespace "$EXAMPLES_NS" --ignore-not-found >/dev/null 2>&1 || true; fi' EXIT
+for manifest in examples/*.yaml config/samples/*.yaml; do
+  # config/samples/kustomization.yaml is skipped on purpose: it is a
+  # kustomize overlay, not a manifest - `kubectl apply -k` reads it, the API
+  # server never sees it.
+  if [[ "$(basename "$manifest")" == "kustomization.yaml" ]]; then
+    continue
+  fi
+  echo "    $manifest"
+  kubectl apply --dry-run=server --validate=strict -n "$EXAMPLES_NS" -f "$manifest" >/dev/null
+done
 # Name the API server this run targets: one line that the log of every e2e
 # and matrix run carries, so a scenario that fails names the version it ran on.
 # A failed read must be noticeable: the error of the read goes to stderr and
