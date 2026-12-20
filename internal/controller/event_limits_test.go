@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -43,6 +44,35 @@ func onlyEventMessage(t *testing.T, recorder record.EventRecorder) string {
 		t.Fatalf("event %q carries no message", events[0])
 	}
 	return parts[2]
+}
+
+// truncateUTF8 carries the byte contract of events: everything the
+// reconcilers record through %s passes through it. The cut lands on a rune
+// boundary and the marker is appended; the last case pins the branch that
+// drops a rune whose last byte is NUL.
+func TestTruncateUTF8(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		in       string
+		maxBytes int
+		want     string
+	}{
+		{"a short message passes through", "Image changed", 100, "Image changed"},
+		{"a message at the limit passes through", "hello", 5, "hello"},
+		{"an ascii message is cut and marked", "hello world", 8, "hello wo..."},
+		{"a multibyte message is cut at a rune boundary", "日日日日", 5, "日..."},
+		{"a nul at the cut loses its rune", "a\x00b", 2, "a..."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := truncateUTF8(tc.in, tc.maxBytes)
+			if got != tc.want {
+				t.Errorf("truncateUTF8(%q, %d) = %q, want %q", tc.in, tc.maxBytes, got, tc.want)
+			}
+			if !utf8.ValidString(got) {
+				t.Errorf("truncateUTF8(%q, %d) = %q, which is not valid UTF-8", tc.in, tc.maxBytes, got)
+			}
+		})
+	}
 }
 
 // The two events whose message is built from data the controller does not
@@ -102,9 +132,12 @@ func TestPluginUpdatedStaysWithinTheByteContract(t *testing.T) {
 // The InvalidAction event passes the message of an invalid action through
 // truncateUTF8 as well, although the CRD bounds the fields of an action
 // today (NHE-02): the message is an unbounded pass-through of a string the
-// engine did not build.
+// engine did not build. The failing state the action is collected from is
+// derived from a finished failed run, the way the NodeHealth derives the
+// state of a node from the runs of the node.
 func TestInvalidActionStaysWithinTheByteContract(t *testing.T) {
 	ctx := context.Background()
+	at := time.Now().Add(-time.Minute)
 
 	t.Run("an invalid action with long fields is cut", func(t *testing.T) {
 		test := newTest("ns", "t", func(test *v1alpha1.NodeTest) {
@@ -113,13 +146,10 @@ func TestInvalidActionStaysWithinTheByteContract(t *testing.T) {
 				Value: strings.Repeat("a", 1200),
 			}
 		})
-		test.Status.Nodes = []v1alpha1.NodeState{{Name: "n1", Verdict: v1alpha1.VerdictFail, Failing: true}}
-		c := newClient(t, node("n1", nil), test)
-		r := &NodeHealthReconciler{Client: c, Scheme: testScheme(), Recorder: record.NewFakeRecorder(8)}
+		c := newClient(t, node("n1", nil), test, failedRun("ns", "t", "n1", "t.n1.r1", at))
+		r := newNodeHealthReconciler(c)
 
-		if _, err := r.Reconcile(ctx, req("", "n1")); err != nil {
-			t.Fatalf("Reconcile() error = %v", err)
-		}
+		expectReconcile(t, ctx, r, req("", "n1"), ctrl.Result{}, nil)
 		msg := onlyEventMessage(t, r.Recorder)
 		if len(msg) > 1003 {
 			t.Errorf("message is %d bytes, want at most 1003", len(msg))
@@ -135,13 +165,10 @@ func TestInvalidActionStaysWithinTheByteContract(t *testing.T) {
 		test := newTest("ns", "t", func(test *v1alpha1.NodeTest) {
 			test.Spec.Actions.Taint = &v1alpha1.TaintAction{Key: key, Value: value}
 		})
-		test.Status.Nodes = []v1alpha1.NodeState{{Name: "n1", Verdict: v1alpha1.VerdictFail, Failing: true}}
-		c := newClient(t, node("n1", nil), test)
-		r := &NodeHealthReconciler{Client: c, Scheme: testScheme(), Recorder: record.NewFakeRecorder(8)}
+		c := newClient(t, node("n1", nil), test, failedRun("ns", "t", "n1", "t.n1.r1", at))
+		r := newNodeHealthReconciler(c)
 
-		if _, err := r.Reconcile(ctx, req("", "n1")); err != nil {
-			t.Fatalf("Reconcile() error = %v", err)
-		}
+		expectReconcile(t, ctx, r, req("", "n1"), ctrl.Result{}, nil)
 		want := fmt.Sprintf("taint %s has invalid value %q: %s", key, value, strings.Join(validation.IsValidLabelValue(value), "; "))
 		if msg := onlyEventMessage(t, r.Recorder); msg != want {
 			t.Errorf("message = %q, want %q", msg, want)
