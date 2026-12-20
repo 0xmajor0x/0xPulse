@@ -137,6 +137,7 @@ func main() {
 	}{
 		{&nodehealthv1alpha1.CheckRun{}, controller.CheckRunTestIndex, controller.IndexCheckRunTest},
 		{&nodehealthv1alpha1.CheckRun{}, controller.CheckRunPhaseIndex, controller.IndexCheckRunPhase},
+		{&nodehealthv1alpha1.CheckRun{}, controller.CheckRunNodeIndex, controller.IndexCheckRunNode},
 		{&nodehealthv1alpha1.NodeTest{}, controller.NodeTestPluginIndex, controller.IndexNodeTestPlugin},
 	}
 	for _, index := range indexes {
@@ -175,6 +176,7 @@ func main() {
 		Client:               mgr.GetClient(),
 		Scheme:               mgr.GetScheme(),
 		Recorder:             recorder,
+		APIReader:            mgr.GetAPIReader(),
 		MaxConcurrentRuns:    flags.maxConcurrentRuns,
 		MaxConcurrentPerNode: flags.maxConcurrentPerNode,
 		PodStartTimeout:      flags.podStartTimeout,
