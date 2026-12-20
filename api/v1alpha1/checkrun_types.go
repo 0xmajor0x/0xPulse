@@ -75,7 +75,8 @@ type CheckRunSpec struct {
 
 	// Node is the name of the node to run on. It does not have to be a target
 	// of the NodeTest, which makes a manually created CheckRun a way to probe
-	// any node on demand.
+	// any node on demand. With the manager flag --manual-runs-targets-only a
+	// manual run on a node that is not a target ends as Error/NodeNotTargeted.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253

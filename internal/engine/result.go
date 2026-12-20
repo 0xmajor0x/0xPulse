@@ -61,6 +61,7 @@ const (
 	ReasonTestNotFound        = "TestNotFound"
 	ReasonPluginNotFound      = "PluginNotFound"
 	ReasonInvalidParams       = "InvalidParams"
+	ReasonNodeNotTargeted     = "NodeNotTargeted"
 )
 
 // Judgment is the outcome of a plugin execution.

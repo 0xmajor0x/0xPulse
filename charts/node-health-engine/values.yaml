@@ -38,7 +38,7 @@ leaderElection:
   # and Events that the election needs.
   enabled: true
 
-# Limits of the queue: CheckRuns stay Pending until a slot is free.
+# Settings of the queue: CheckRuns stay Pending until a slot is free.
 queue:
   # -- Maximum number of CheckRuns running at the same time across all
   # NodeTests (--max-concurrent-runs). 0 means unlimited.
@@ -53,6 +53,13 @@ queue:
   # -- Keep the plugin Pods of CheckRuns that did not succeed, for debugging.
   # They are removed together with the CheckRun (--keep-failed-pods).
   keepFailedPods: false
+  # -- End a CheckRun created by hand as Error/NodeNotTargeted when its node
+  # is not a target of its NodeTest, instead of running the plugin there
+  # (--manual-runs-targets-only). A node is not a target when it is listed
+  # in spec.excludeNodes, when it is a control-plane node and
+  # includeControlPlane is false, or when its labels do not match
+  # spec.nodeSelector. Runs the engine scheduled itself are not checked.
+  manualRunsTargetsOnly: false
 
 # How many resources each controller reconciles in parallel.
 concurrency:

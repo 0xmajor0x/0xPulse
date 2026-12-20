@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -2424,6 +2425,364 @@ func TestCheckRunRetriesADispatchConflictOnTheNextTick(t *testing.T) {
 	expectReconcile(t, ctx, r, req("ns", "r1"), ticked, nil)
 	requirePhase(t, ctx, base, key, v1alpha1.CheckRunRunning, "")
 	requirePods(t, ctx, base, "ns", 1)
+}
+
+// manualRun is a CheckRun created by hand on nodeName, of the test "t" in
+// the namespace "ns". trigger says the engine made it instead.
+func manualRun(name, nodeName string, trigger v1alpha1.Trigger) *v1alpha1.CheckRun {
+	return &v1alpha1.CheckRun{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns", UID: types.UID("uid-" + name)},
+		Spec:       v1alpha1.CheckRunSpec{Test: "t", Node: nodeName, Trigger: trigger},
+	}
+}
+
+// withTargetsOnly is the reconciler change that turns --manual-runs-targets-only on.
+func withTargetsOnly(r *CheckRunReconciler) { r.ManualTargetsOnly = true }
+
+// With --manual-runs-targets-only a run created by hand only starts on a node
+// its NodeTest targets. Anything else ends as Error/NodeNotTargeted when it
+// is dispatched, before a Pod exists, with the Warning every final run gets.
+// The node is judged by engine.Targets, so excludeNodes, the control plane
+// and nodeSelector are all honored. Without the flag nothing changes.
+//
+// Runs the engine scheduled itself are not looked at. They were made from
+// the target list, so one of them can be on an excluded node only because the
+// node was excluded after the run was created, and the engine runs it as
+// before.
+func TestCheckRunRefusesManualRunsOutsideTheTargetsOfTheirNodeTest(t *testing.T) {
+	ctx := context.Background()
+	worker := node("w1", map[string]string{"role": "worker"})
+	for _, tc := range []struct {
+		name        string
+		targetsOnly bool
+		trigger     v1alpha1.Trigger
+		nodeName    string
+		test        func(*v1alpha1.NodeTest)
+		wantRefused bool
+		wantMessage string
+	}{
+		{
+			name: "an excluded node", targetsOnly: true, trigger: v1alpha1.TriggerManual, nodeName: "w1",
+			test:        func(test *v1alpha1.NodeTest) { test.Spec.ExcludeNodes = []string{"w1"} },
+			wantRefused: true,
+			wantMessage: `Node "w1" is not a target of NodeTest "t", so the manual run was refused`,
+		},
+		{
+			name: "a control-plane node while includeControlPlane is false", targetsOnly: true,
+			trigger: v1alpha1.TriggerManual, nodeName: "cp",
+			test:        func(test *v1alpha1.NodeTest) { test.Spec.IncludeControlPlane = enginePtr(false) },
+			wantRefused: true,
+			wantMessage: `Node "cp" is not a target of NodeTest "t", so the manual run was refused`,
+		},
+		{
+			name: "a control-plane node while includeControlPlane is true", targetsOnly: true,
+			trigger: v1alpha1.TriggerManual, nodeName: "cp",
+			test: func(test *v1alpha1.NodeTest) { test.Spec.IncludeControlPlane = enginePtr(true) },
+		},
+		{
+			name: "a node whose labels do not match nodeSelector", targetsOnly: true, trigger: v1alpha1.TriggerManual,
+			nodeName:    "w1",
+			test:        func(test *v1alpha1.NodeTest) { test.Spec.NodeSelector = map[string]string{"role": "storage"} },
+			wantRefused: true,
+			wantMessage: `Node "w1" is not a target of NodeTest "t", so the manual run was refused`,
+		},
+		{
+			name: "a node the engine does not know", targetsOnly: true, trigger: v1alpha1.TriggerManual,
+			nodeName:    "gone",
+			wantRefused: true,
+			wantMessage: `Node "gone" is not a target of NodeTest "t" (the engine does not know the node), so the manual run was refused`,
+		},
+		{
+			name: "a scheduled run on an excluded node", targetsOnly: true, trigger: v1alpha1.TriggerSchedule,
+			nodeName: "w1",
+			test:     func(test *v1alpha1.NodeTest) { test.Spec.ExcludeNodes = []string{"w1"} },
+		},
+		{
+			name: "a run of the trigger annotation on an excluded node", targetsOnly: true, trigger: v1alpha1.TriggerByEvent,
+			nodeName: "w1",
+			test:     func(test *v1alpha1.NodeTest) { test.Spec.ExcludeNodes = []string{"w1"} },
+		},
+		{
+			// Today's behaviour, which stays the default.
+			name: "the flag is off on an excluded node", trigger: v1alpha1.TriggerManual, nodeName: "w1",
+			test: func(test *v1alpha1.NodeTest) { test.Spec.ExcludeNodes = []string{"w1"} },
+		},
+		{
+			name: "the flag is off on a control-plane node", trigger: v1alpha1.TriggerManual, nodeName: "cp",
+			test: func(test *v1alpha1.NodeTest) { test.Spec.IncludeControlPlane = enginePtr(false) },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			test := newTest("ns", "t", tc.test)
+			test.UID = "test-uid"
+			run := manualRun("probe", tc.nodeName, tc.trigger)
+			c := newClient(t, controlPlane(), worker.DeepCopy(), echoPlugin("ns"), test, run)
+			r := newRunReconciler(c, passLine, func(r *CheckRunReconciler) { r.ManualTargetsOnly = tc.targetsOnly })
+			key := client.ObjectKeyFromObject(run)
+
+			// A refused run is not among the admitted ones, so its reconcile
+			// asks to be looked at again; a dispatched one starts its Pod at once.
+			expectReconcile(t, ctx, r, req("ns", "probe"), ctrl.Result{RequeueAfter: watchInterval}, nil)
+
+			if !tc.wantRefused {
+				requirePhase(t, ctx, c, key, v1alpha1.CheckRunRunning, "")
+				pods := requirePods(t, ctx, c, "ns", 1)
+				if pods[0].Spec.NodeName != tc.nodeName {
+					t.Errorf("plugin Pod is on %q, want %q", pods[0].Spec.NodeName, tc.nodeName)
+				}
+				requireEvents(t, r.Recorder)
+				return
+			}
+			got := requirePhase(t, ctx, c, key, v1alpha1.CheckRunError, engine.ReasonNodeNotTargeted)
+			if got.Status.Message != tc.wantMessage {
+				t.Errorf("message = %q, want %q", got.Status.Message, tc.wantMessage)
+			}
+			if got.Status.StartedTime != nil || got.Status.FinishedTime == nil || got.Status.Plugin != "" || got.Status.Priority != nil {
+				t.Errorf("a refused run carries the status of a dispatched one: %+v", got.Status)
+			}
+			// Adoption comes after the refusal, but it comes: the run is
+			// deleted together with its NodeTest.
+			if !metav1.IsControlledBy(got, test) {
+				t.Errorf("owner references = %+v, want the NodeTest", got.OwnerReferences)
+			}
+			requireEvents(t, r.Recorder, "Warning "+engine.ReasonNodeNotTargeted+" "+tc.wantMessage)
+			requirePods(t, ctx, c, "ns", 0)
+		})
+	}
+}
+
+// A refused run is final. The next pass over it writes nothing, not even an
+// attempt, and records no second event.
+func TestCheckRunLeavesARefusedManualRunAlone(t *testing.T) {
+	ctx := context.Background()
+	test := newTest("ns", "t", func(test *v1alpha1.NodeTest) { test.Spec.IncludeControlPlane = enginePtr(false) })
+	run := manualRun("probe", "cp", v1alpha1.TriggerManual)
+	c, counted := trackWrites(newClient(t, controlPlane(), echoPlugin("ns"), test, run))
+	r := newRunReconciler(c, passLine, withTargetsOnly)
+	key := client.ObjectKeyFromObject(run)
+
+	expectReconcile(t, ctx, r, req("ns", "probe"), ctrl.Result{RequeueAfter: watchInterval}, nil)
+	first := requirePhase(t, ctx, c, key, v1alpha1.CheckRunError, engine.ReasonNodeNotTargeted)
+	requireEvents(t, r.Recorder, "Warning "+engine.ReasonNodeNotTargeted+" ")
+	// One owner patch and one status write: the refusal.
+	if want := (writes{patch: 1, status: 1}); *counted != want {
+		t.Errorf("writes = %+v, want %+v", *counted, want)
+	}
+
+	// A final run is not looked at any more.
+	expectReconcile(t, ctx, r, req("ns", "probe"), ctrl.Result{}, nil)
+	again := fetch(t, ctx, c, key, &v1alpha1.CheckRun{})
+	if !reflect.DeepEqual(first.Status, again.Status) || again.ResourceVersion != first.ResourceVersion {
+		t.Errorf("the second pass changed the refused run:\nfirst  %s %s\nsecond %s %s",
+			first.ResourceVersion, first.Status.FinishedTime, again.ResourceVersion, again.Status.FinishedTime)
+	}
+	if want := (writes{patch: 1, status: 1}); *counted != want {
+		t.Errorf("writes = %+v after the second pass, want %+v", *counted, want)
+	}
+	requireEvents(t, r.Recorder)
+	requirePods(t, ctx, c, "ns", 0)
+}
+
+// The informer cache lags behind the writes, so a dispatch pass may still
+// list a run that was just refused as Pending, in the version from before
+// the refusal. That copy must not undo the refusal or record it a second
+// time, and it must not hold up the other runs of the pass.
+func TestCheckRunDoesNotRefuseTwiceWhileTheCacheLags(t *testing.T) {
+	ctx := context.Background()
+	test := newTest("ns", "t", func(test *v1alpha1.NodeTest) { test.Spec.IncludeControlPlane = enginePtr(false) })
+	refused := manualRun("probe", "cp", v1alpha1.TriggerManual)
+	underlying := newClient(t, controlPlane(), node("w1", nil), echoPlugin("ns"), test, refused)
+	probeKey := client.ObjectKeyFromObject(refused)
+	stale := fetch(t, ctx, underlying, probeKey, &v1alpha1.CheckRun{})
+	// While lagging is set, the Pending list answers as it did before the
+	// refusal: the run is queued.
+	lagging := false
+	c := intercepting(underlying, interceptor.Funcs{
+		List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if err := cl.List(ctx, list, opts...); err != nil {
+				return err
+			}
+			runs, ok := list.(*v1alpha1.CheckRunList)
+			if !ok || !lagging {
+				return nil
+			}
+			var options client.ListOptions
+			options.ApplyOptions(opts)
+			if options.FieldSelector != nil && options.FieldSelector.Matches(fields.Set{CheckRunPhaseIndex: string(v1alpha1.CheckRunPending)}) {
+				runs.Items = append(runs.Items, *stale.DeepCopy())
+			}
+			return nil
+		},
+	})
+	r := newRunReconciler(c, passLine, withTargetsOnly)
+	ticked := ctrl.Result{RequeueAfter: watchInterval}
+
+	// probe is refused.
+	expectReconcile(t, ctx, r, req("ns", "probe"), ticked, nil)
+	first := requirePhase(t, ctx, underlying, probeKey, v1alpha1.CheckRunError, engine.ReasonNodeNotTargeted)
+	requireEvents(t, r.Recorder, "Warning "+engine.ReasonNodeNotTargeted+" ")
+
+	// next is looked at while the cache still shows probe as queued.
+	next := manualRun("next", "w1", v1alpha1.TriggerManual)
+	if err := c.Create(ctx, next); err != nil {
+		t.Fatalf("creating CheckRun: %v", err)
+	}
+	lagging = true
+	expectReconcile(t, ctx, r, req("ns", "next"), ticked, nil)
+	lagging = false
+
+	again := fetch(t, ctx, underlying, probeKey, &v1alpha1.CheckRun{})
+	if !reflect.DeepEqual(first.Status, again.Status) || again.ResourceVersion != first.ResourceVersion {
+		t.Errorf("the lagging pass wrote the refused run again:\nfirst  %s %s\nsecond %s %s",
+			first.ResourceVersion, first.Status.FinishedTime, again.ResourceVersion, again.Status.FinishedTime)
+	}
+	requireEvents(t, r.Recorder)
+	requirePhase(t, ctx, underlying, client.ObjectKeyFromObject(next), v1alpha1.CheckRunRunning, "")
+	requirePods(t, ctx, underlying, "ns", 1)
+}
+
+// A refused run takes no capacity: being the older run of the pass, it would
+// have had the only slot.
+func TestCheckRunRefusedManualRunTakesNoCapacity(t *testing.T) {
+	ctx := context.Background()
+	base := time.Now().Add(-time.Hour).Truncate(time.Second)
+	refused := manualRun("probe", "cp", v1alpha1.TriggerManual)
+	refused.CreationTimestamp = metav1.Time{Time: base}
+	next := manualRun("next", "w1", v1alpha1.TriggerManual)
+	next.CreationTimestamp = metav1.Time{Time: base.Add(time.Minute)}
+	test := newTest("ns", "t", func(test *v1alpha1.NodeTest) { test.Spec.IncludeControlPlane = enginePtr(false) })
+	c := newClient(t, controlPlane(), node("w1", nil), echoPlugin("ns"), test, refused, next)
+	r := newRunReconciler(c, passLine, func(r *CheckRunReconciler) {
+		withTargetsOnly(r)
+		r.MaxConcurrentRuns = 1
+	})
+
+	// One pass sees both runs: the older one is refused, the younger one
+	// takes the only slot.
+	expectReconcile(t, ctx, r, req("ns", "probe"), ctrl.Result{RequeueAfter: watchInterval}, nil)
+	requirePhase(t, ctx, c, client.ObjectKeyFromObject(refused), v1alpha1.CheckRunError, engine.ReasonNodeNotTargeted)
+	requirePhase(t, ctx, c, client.ObjectKeyFromObject(next), v1alpha1.CheckRunRunning, "")
+}
+
+// The check is made when a run is dispatched. A run that is already Running,
+// because the flag was set or the node was excluded after its dispatch, is
+// left to finish.
+func TestCheckRunLeavesARunningManualRunAlone(t *testing.T) {
+	ctx := context.Background()
+	run := started("ns", "probe", "t", "cp", 10*time.Second, 0)
+	run.Spec.Trigger = v1alpha1.TriggerManual
+	c := newClient(t, controlPlane(), echoPlugin("ns"),
+		newTest("ns", "t", func(test *v1alpha1.NodeTest) { test.Spec.IncludeControlPlane = enginePtr(false) }), run)
+	r := newRunReconciler(c, passLine, withTargetsOnly)
+
+	expectReconcile(t, ctx, r, req("ns", "probe"), ctrl.Result{RequeueAfter: watchInterval}, nil)
+	requirePhase(t, ctx, c, client.ObjectKeyFromObject(run), v1alpha1.CheckRunRunning, "")
+	requirePods(t, ctx, c, "ns", 1)
+	requireEvents(t, r.Recorder)
+}
+
+// The refusal is a status write like any other in a dispatch pass. When it
+// conflicts, nobody is at fault: nothing is logged, the run stays Pending
+// without an event, and the next tick refuses it.
+func TestCheckRunRetriesARefusalConflictOnTheNextTick(t *testing.T) {
+	ctx := context.Background()
+	run := manualRun("probe", "cp", v1alpha1.TriggerManual)
+	base := newClient(t, controlPlane(), echoPlugin("ns"),
+		newTest("ns", "t", func(test *v1alpha1.NodeTest) { test.Spec.IncludeControlPlane = enginePtr(false) }), run)
+	r := newRunReconciler(conflictOn(base, "*v1alpha1.CheckRun"), passLine, withTargetsOnly)
+	key := client.ObjectKeyFromObject(run)
+	ticked := ctrl.Result{RequeueAfter: watchInterval}
+
+	expectReconcile(t, ctx, r, req("ns", "probe"), ticked, nil)
+	requirePhase(t, ctx, base, key, v1alpha1.CheckRunPending, "")
+	requirePods(t, ctx, base, "ns", 0)
+	requireEvents(t, r.Recorder)
+
+	// The next tick gets through.
+	r.Client = base
+	expectReconcile(t, ctx, r, req("ns", "probe"), ticked, nil)
+	requirePhase(t, ctx, base, key, v1alpha1.CheckRunError, engine.ReasonNodeNotTargeted)
+	requireEvents(t, r.Recorder, "Warning "+engine.ReasonNodeNotTargeted+" ")
+	requirePods(t, ctx, base, "ns", 0)
+}
+
+// A refusal that does not reach the API server costs the run its tick, not
+// the queue: the run stays Pending and is refused later, while the other
+// candidate of the pass is dispatched all the same.
+func TestCheckRunKeepsTheQueueMovingWhenARefusalIsNotRecorded(t *testing.T) {
+	ctx := context.Background()
+	refused := manualRun("probe", "cp", v1alpha1.TriggerManual)
+	next := manualRun("next", "w1", v1alpha1.TriggerManual)
+	base := newClient(t, controlPlane(), node("w1", nil), echoPlugin("ns"),
+		newTest("ns", "t", func(test *v1alpha1.NodeTest) { test.Spec.IncludeControlPlane = enginePtr(false) }), refused, next)
+	c := intercepting(base, interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, cl client.Client, subResource string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if run, ok := obj.(*v1alpha1.CheckRun); ok && run.Status.Reason == engine.ReasonNodeNotTargeted {
+				return errAPIDown
+			}
+			return cl.SubResource(subResource).Update(ctx, obj, opts...)
+		},
+	})
+	r := newRunReconciler(c, passLine, withTargetsOnly)
+	probeKey, nextKey := client.ObjectKeyFromObject(refused), client.ObjectKeyFromObject(next)
+	ticked := ctrl.Result{RequeueAfter: watchInterval}
+
+	// The write of the refusal fails; the dispatch goes on with next.
+	expectReconcile(t, ctx, r, req("ns", "probe"), ticked, nil)
+	requirePhase(t, ctx, base, probeKey, v1alpha1.CheckRunPending, "")
+	requireEvents(t, r.Recorder)
+	requirePhase(t, ctx, base, nextKey, v1alpha1.CheckRunRunning, "")
+
+	// The API server answers again: the refusal is recorded, once.
+	r.Client = base
+	expectReconcile(t, ctx, r, req("ns", "probe"), ticked, nil)
+	requirePhase(t, ctx, base, probeKey, v1alpha1.CheckRunError, engine.ReasonNodeNotTargeted)
+	requireEvents(t, r.Recorder, "Warning "+engine.ReasonNodeNotTargeted+" ")
+	requirePods(t, ctx, base, "ns", 0)
+}
+
+// Reading the node is the only thing that can keep the engine from deciding
+// about a run created by hand. That error abandons the dispatch like the
+// other reads do: nothing is half refused, and the run stays Pending. Without
+// the flag the node is not read at all.
+func TestCheckRunReturnsTheErrorOfTheNodeRead(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name        string
+		targetsOnly bool
+		wantErr     error
+	}{
+		{name: "the flag is on", targetsOnly: true, wantErr: errAPIDown},
+		{name: "the flag is off: the node is not read"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := manualRun("probe", "w1", v1alpha1.TriggerManual)
+			base := newClient(t, node("w1", nil), echoPlugin("ns"), newTest("ns", "t", nil), run)
+			c := intercepting(base, interceptor.Funcs{
+				Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, isNode := obj.(*corev1.Node); isNode {
+						return errAPIDown
+					}
+					return cl.Get(ctx, key, obj, opts...)
+				},
+			})
+			r := newRunReconciler(c, passLine, func(r *CheckRunReconciler) { r.ManualTargetsOnly = tc.targetsOnly })
+			key := client.ObjectKeyFromObject(run)
+
+			if tc.targetsOnly {
+				// The dispatch is abandoned as a whole: the run stays queued
+				// and is decided about on a later pass.
+				expectReconcile(t, ctx, r, req("ns", "probe"), ctrl.Result{}, tc.wantErr)
+				requirePhase(t, ctx, base, key, v1alpha1.CheckRunPending, "")
+				requireEvents(t, r.Recorder)
+				requirePods(t, ctx, base, "ns", 0)
+				return
+			}
+			expectReconcile(t, ctx, r, req("ns", "probe"), ctrl.Result{RequeueAfter: watchInterval}, nil)
+			requirePhase(t, ctx, base, key, v1alpha1.CheckRunRunning, "")
+			requirePods(t, ctx, base, "ns", 1)
+		})
+	}
 }
 
 func TestRequeueOnConflict(t *testing.T) {
