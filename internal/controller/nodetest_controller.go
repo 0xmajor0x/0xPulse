@@ -182,14 +182,22 @@ func (r *NodeTestReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 	}
 
-	status.Nodes = nodeStates(targets, runs.Items, settings)
-	status.Summary = engine.Summarize(status.Nodes)
+	// The states of all target nodes drive the summary, the transition
+	// events and the metrics; the status itself carries at most
+	// engine.MaxStatusNodes of them (issue #80).
+	states := nodeStates(targets, runs.Items, settings)
+	status.Summary = engine.Summarize(states)
 	status.Active = countActive(runs.Items)
 	setConditions(&status, &test, found, plugin, targets, scheduleErr)
 
 	if !test.Spec.Actions.DisableEvents {
-		r.emitTransitions(&test, before, status.Nodes)
+		r.emitTransitions(&test, before, states)
 	}
+
+	listed, omitted := engine.TrimNodeStates(states)
+	status.Nodes = listed
+	status.NodesListed = int32(len(listed))
+	status.NodesOmitted = int32(omitted)
 
 	keep := engine.RetentionLimit(settings.HistoryLimit, settings.FailureThreshold, settings.SuccessThreshold)
 	if err := r.prune(ctx, runs.Items, keep); err != nil {
@@ -202,7 +210,11 @@ func (r *NodeTestReconciler) reconcile(ctx context.Context, req ctrl.Request) (c
 			return ctrl.Result{}, err
 		}
 	}
-	engine.SetTestStates(&test, test.Spec.Plugin)
+	// The metrics registry is fed the full derivation, so the entries of the
+	// nodes the status leaves out are kept too.
+	reported := test
+	reported.Status.Nodes = states
+	engine.SetTestStates(&reported, reported.Spec.Plugin)
 	return ctrl.Result{RequeueAfter: requeue}, nil
 }
 
