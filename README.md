@@ -918,7 +918,7 @@ All the engine's own metrics have the prefix `node_health_engine_` and are regis
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `node_health_engine_check_runs_total` | Counter | `namespace`, `test`, `node`, `trigger`, `phase` | Runs that reached a final phase. `trigger`: `Schedule` / `Trigger` / `Manual`; `phase`: `Succeeded` / `Failed` / `Error` / `TimedOut`. |
+| `node_health_engine_check_runs_total` | Counter | `namespace`, `test`, `node`, `trigger`, `phase`, `reason` | Runs that reached a final phase, the ones refused at dispatch included. `trigger`: `Schedule` / `Trigger` / `Manual`; `phase`: `Succeeded` / `Failed` / `Error` / `TimedOut`; `reason`: why the run ended, empty for `Succeeded`. |
 | `node_health_engine_check_run_duration_seconds` | Histogram | `namespace`, `test`, `node` | Time from dispatch to the final phase. |
 | `node_health_engine_check_run_queue_seconds` | Histogram | `namespace`, `test` | Time in the queue before dispatch. |
 | `node_health_engine_check_runs_active` | Gauge | `phase` | How many `Pending` and `Running` runs the dispatcher saw in the latest pass (a snapshot at the start of the pass). |

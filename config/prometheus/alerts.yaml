@@ -8,8 +8,9 @@
 #   node_health_engine_node_verdict{namespace, test, node, verdict, failing}
 #       1 for every node a NodeTest targets; verdict is Pass, Fail, Error or
 #       None, failing is "true" once failureThreshold is reached.
-#   node_health_engine_check_runs_total{namespace, test, node, trigger, phase}
-#       Finished CheckRuns; phase is Succeeded, Failed, Error or TimedOut.
+#   node_health_engine_check_runs_total{namespace, test, node, trigger, phase, reason}
+#       Finished CheckRuns, the ones refused at dispatch included; phase is
+#       Succeeded, Failed, Error or TimedOut, reason is why the run ended.
 #   node_health_engine_check_run_duration_seconds{namespace, test, node}
 #       Histogram of the time from dispatch to the final phase.
 #   node_health_engine_check_run_queue_seconds{namespace, test}

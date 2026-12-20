@@ -242,6 +242,99 @@ func conflictOn(c client.Client, kind string) client.WithWatch {
 	})
 }
 
+// laggingClient wraps c so that, for as long as *lagging is true, the list
+// of Pending CheckRuns keeps answering with stale, the copy of a refused run
+// the informer cache had before its refusal was written (T8).
+func laggingClient(c client.Client, stale *v1alpha1.CheckRun, lagging *bool) client.WithWatch {
+	return intercepting(c, interceptor.Funcs{
+		List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if err := cl.List(ctx, list, opts...); err != nil {
+				return err
+			}
+			runs, ok := list.(*v1alpha1.CheckRunList)
+			if !ok || !*lagging {
+				return nil
+			}
+			var options client.ListOptions
+			options.ApplyOptions(opts)
+			if options.FieldSelector != nil && options.FieldSelector.Matches(fields.Set{CheckRunPhaseIndex: string(v1alpha1.CheckRunPending)}) {
+				runs.Items = append(runs.Items, *stale.DeepCopy())
+			}
+			return nil
+		},
+	})
+}
+
+// countWritesOf wraps c so that the owner patches and the status updates of
+// the CheckRun name are counted, once they went through: a write the API
+// server refused with a conflict produced nothing and is not counted.
+func countWritesOf(c client.Client, name string) (client.WithWatch, *writes) {
+	count := &writes{}
+	return intercepting(c, interceptor.Funcs{
+		Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			err := cl.Patch(ctx, obj, patch, opts...)
+			if err == nil {
+				if run, ok := obj.(*v1alpha1.CheckRun); ok && run.Name == name {
+					count.patch++
+				}
+			}
+			return err
+		},
+		SubResourceUpdate: func(ctx context.Context, cl client.Client, subResource string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			err := cl.SubResource(subResource).Update(ctx, obj, opts...)
+			if err == nil {
+				if run, ok := obj.(*v1alpha1.CheckRun); ok && run.Name == name && subResource == "status" {
+					count.status++
+				}
+			}
+			return err
+		},
+	}), count
+}
+
+// runsCounted returns how many runs the check_runs_total counter has counted
+// under exactly the labels want. The counter vec is internal to the engine
+// and the registry accumulates over the whole test binary, so a test reads
+// the series of its own run out of the gathered registry and compares what
+// a reconcile added.
+func runsCounted(t *testing.T, want map[string]string) float64 {
+	t.Helper()
+	families, err := metrics.Registry.Gather()
+	if err != nil {
+		t.Fatalf("gathering the registry: %v", err)
+	}
+	var total float64
+	for _, f := range families {
+		if f.GetName() != metricNameRunsTotal {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			labels := make(map[string]string, len(m.GetLabel()))
+			for _, pair := range m.GetLabel() {
+				labels[pair.GetName()] = pair.GetValue()
+			}
+			if len(labels) == len(want) && matchesLabels(labels, want) {
+				total += m.GetCounter().GetValue()
+			}
+		}
+	}
+	return total
+}
+
+// metricNameRunsTotal is node_health_engine_check_runs_total, the counter
+// the refusals at dispatch are counted in.
+const metricNameRunsTotal = "node_health_engine_check_runs_total"
+
+// matchesLabels reports whether labels carries every entry of want.
+func matchesLabels(labels, want map[string]string) bool {
+	for name, value := range want {
+		if labels[name] != value {
+			return false
+		}
+	}
+	return true
+}
+
 // queued is a CheckRun that waits for capacity.
 func queued(namespace, name, test, nodeName string, created time.Time) *v1alpha1.CheckRun {
 	return &v1alpha1.CheckRun{
@@ -2439,6 +2532,21 @@ func manualRun(name, nodeName string, trigger v1alpha1.Trigger) *v1alpha1.CheckR
 // withTargetsOnly is the reconciler change that turns --manual-runs-targets-only on.
 func withTargetsOnly(r *CheckRunReconciler) { r.ManualTargetsOnly = true }
 
+// probeOf is a scheduled run of the test on the node, the shape a dispatch
+// pass refuses when the test cannot run it.
+func probeOf(test, node string) *v1alpha1.CheckRun {
+	run := queued("ns", "probe", test, node, time.Now())
+	run.Spec.Trigger = v1alpha1.TriggerSchedule
+	return run
+}
+
+// manualRunOf is a CheckRun created by hand, of the test and node given.
+func manualRunOf(name, test, node string) *v1alpha1.CheckRun {
+	run := manualRun(name, node, v1alpha1.TriggerManual)
+	run.Spec.Test = test
+	return run
+}
+
 // With --manual-runs-targets-only a run created by hand only starts on a node
 // its NodeTest targets. Anything else ends as Error/NodeNotTargeted when it
 // is dispatched, before a Pod exists, with the Warning every final run gets.
@@ -2639,6 +2747,220 @@ func TestCheckRunDoesNotRefuseTwiceWhileTheCacheLags(t *testing.T) {
 	requireEvents(t, r.Recorder)
 	requirePhase(t, ctx, underlying, client.ObjectKeyFromObject(next), v1alpha1.CheckRunRunning, "")
 	requirePods(t, ctx, underlying, "ns", 1)
+}
+
+// Every finished run is counted in node_health_engine_check_runs_total
+// exactly once, with the labels the run already has. A run refused at
+// dispatch is a finished run: it never started, so it carries no duration,
+// and it counts with its phase, its reason and its trigger (#29). A second
+// pass that still lists the refused run as Pending — the informer cache lags
+// behind the refusal (T8) — counts nothing.
+func TestCheckRunCountsARunRefusedAtDispatch(t *testing.T) {
+	ctx := context.Background()
+	ticked := ctrl.Result{RequeueAfter: watchInterval}
+	for _, tc := range []struct {
+		name       string
+		mutate     func(*CheckRunReconciler)
+		objects    func() []client.Object
+		probe      func() *v1alpha1.CheckRun
+		next       func() *v1alpha1.CheckRun
+		wantReason string
+		series     map[string]string
+	}{
+		{
+			name:   "a manual run outside the targets",
+			mutate: withTargetsOnly,
+			objects: func() []client.Object {
+				return []client.Object{
+					controlPlane(), node("w1", nil), echoPlugin("ns"),
+					newTest("ns", "t", func(test *v1alpha1.NodeTest) { test.Spec.IncludeControlPlane = enginePtr(false) }),
+				}
+			},
+			probe:      func() *v1alpha1.CheckRun { return manualRun("probe", "cp", v1alpha1.TriggerManual) },
+			next:       func() *v1alpha1.CheckRun { return manualRun("next", "w1", v1alpha1.TriggerManual) },
+			wantReason: engine.ReasonNodeNotTargeted,
+			series: map[string]string{
+				"namespace": "ns", "test": "t", "node": "cp", "trigger": string(v1alpha1.TriggerManual),
+				"phase": string(v1alpha1.CheckRunError), "reason": engine.ReasonNodeNotTargeted,
+			},
+		},
+		{
+			name: "a run whose NodeTest is gone",
+			objects: func() []client.Object {
+				return []client.Object{node("w1", nil), echoPlugin("ns"), newTest("ns", "t", nil)}
+			},
+			probe:      func() *v1alpha1.CheckRun { return probeOf("gone", "w1") },
+			next:       func() *v1alpha1.CheckRun { return manualRun("next", "w1", v1alpha1.TriggerManual) },
+			wantReason: engine.ReasonTestNotFound,
+			series: map[string]string{
+				"namespace": "ns", "test": "gone", "node": "w1", "trigger": string(v1alpha1.TriggerSchedule),
+				"phase": string(v1alpha1.CheckRunError), "reason": engine.ReasonTestNotFound,
+			},
+		},
+		{
+			name: "a run whose Plugin is gone",
+			objects: func() []client.Object {
+				return []client.Object{
+					node("w1", nil), echoPlugin("ns"),
+					newTest("ns", "t", func(test *v1alpha1.NodeTest) { test.Spec.Plugin = "gone" }),
+					newTest("ns", "t2", nil),
+				}
+			},
+			probe:      func() *v1alpha1.CheckRun { return probeOf("t", "w1") },
+			next:       func() *v1alpha1.CheckRun { return manualRunOf("next", "t2", "w1") },
+			wantReason: engine.ReasonPluginNotFound,
+			series: map[string]string{
+				"namespace": "ns", "test": "t", "node": "w1", "trigger": string(v1alpha1.TriggerSchedule),
+				"phase": string(v1alpha1.CheckRunError), "reason": engine.ReasonPluginNotFound,
+			},
+		},
+		{
+			name: "a run whose params are not a JSON object",
+			objects: func() []client.Object {
+				return []client.Object{
+					node("w1", nil), echoPlugin("ns"),
+					newTest("ns", "t", func(test *v1alpha1.NodeTest) {
+						test.Spec.Params = &runtime.RawExtension{Raw: []byte(`[]`)}
+					}),
+					newTest("ns", "t2", nil),
+				}
+			},
+			probe:      func() *v1alpha1.CheckRun { return probeOf("t", "w1") },
+			next:       func() *v1alpha1.CheckRun { return manualRunOf("next", "t2", "w1") },
+			wantReason: engine.ReasonInvalidParams,
+			series: map[string]string{
+				"namespace": "ns", "test": "t", "node": "w1", "trigger": string(v1alpha1.TriggerSchedule),
+				"phase": string(v1alpha1.CheckRunError), "reason": engine.ReasonInvalidParams,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			probe := tc.probe()
+			probeKey := client.ObjectKeyFromObject(probe)
+			underlying := newClient(t, append(tc.objects(), probe)...)
+			// The copy the informer cache serves before the refusal lands.
+			stale := fetch(t, ctx, underlying, probeKey, &v1alpha1.CheckRun{})
+			lagging := false
+			c := laggingClient(underlying, stale, &lagging)
+			r := newRunReconciler(c, passLine, tc.mutate)
+
+			// The refusal counts exactly once, under the labels of the run.
+			before := runsCounted(t, tc.series)
+			expectReconcile(t, ctx, r, req("ns", "probe"), ticked, nil)
+			refused := requirePhase(t, ctx, underlying, probeKey, v1alpha1.CheckRunError, tc.wantReason)
+			if got := runsCounted(t, tc.series) - before; got != 1 {
+				t.Fatalf("check_runs_total under %v grew by %v, want 1", tc.series, got)
+			}
+			requireEvents(t, r.Recorder, "Warning "+tc.wantReason)
+
+			// next is looked at while the cache still shows probe as queued:
+			// the refused run is not counted a second time.
+			next := tc.next()
+			if err := underlying.Create(ctx, next); err != nil {
+				t.Fatalf("creating CheckRun: %v", err)
+			}
+			lagging = true
+			expectReconcile(t, ctx, r, req("ns", "next"), ticked, nil)
+			lagging = false
+
+			if got := runsCounted(t, tc.series) - before; got != 1 {
+				t.Errorf("check_runs_total under %v grew by %v after the lagging pass, want 1", tc.series, got)
+			}
+			again := fetch(t, ctx, underlying, probeKey, &v1alpha1.CheckRun{})
+			if !reflect.DeepEqual(refused.Status, again.Status) || again.ResourceVersion != refused.ResourceVersion {
+				t.Errorf("the lagging pass wrote the refused run again:\nfirst  %s %s\nsecond %s %s",
+					refused.ResourceVersion, refused.Status.FinishedTime, again.ResourceVersion, again.Status.FinishedTime)
+			}
+			requireEvents(t, r.Recorder)
+			// The pass did reach the queue: next was dispatched.
+			requirePhase(t, ctx, underlying, client.ObjectKeyFromObject(next), v1alpha1.CheckRunRunning, "")
+		})
+	}
+}
+
+// A refusal that follows the owner patch can be written twice: the patch
+// hands the still Pending copy of the informer cache the current
+// resourceVersion, so its refusal lands a second time, with a second event
+// (#30). Every refusal at dispatch is therefore written before the owner
+// patch, and the lagging copy ends in a conflict, as refuseUntargeted has
+// always arranged it.
+func TestCheckRunDoesNotRefuseTwiceForAMissingPlugin(t *testing.T) {
+	ctx := context.Background()
+	ticked := ctrl.Result{RequeueAfter: watchInterval}
+	for _, tc := range []struct {
+		name       string
+		objects    func() []client.Object
+		probe      func() *v1alpha1.CheckRun
+		wantReason string
+	}{
+		{
+			name: "the Plugin of the NodeTest does not exist",
+			objects: func() []client.Object {
+				return []client.Object{
+					node("w1", nil), echoPlugin("ns"),
+					newTest("ns", "t", func(test *v1alpha1.NodeTest) { test.Spec.Plugin = "gone" }),
+					newTest("ns", "t2", nil),
+				}
+			},
+			probe:      func() *v1alpha1.CheckRun { return probeOf("t", "w1") },
+			wantReason: engine.ReasonPluginNotFound,
+		},
+		{
+			name: "the params of the NodeTest are not a JSON object",
+			objects: func() []client.Object {
+				return []client.Object{
+					node("w1", nil), echoPlugin("ns"),
+					newTest("ns", "t", func(test *v1alpha1.NodeTest) {
+						test.Spec.Params = &runtime.RawExtension{Raw: []byte(`[]`)}
+					}),
+					newTest("ns", "t2", nil),
+				}
+			},
+			probe:      func() *v1alpha1.CheckRun { return probeOf("t", "w1") },
+			wantReason: engine.ReasonInvalidParams,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			probe := tc.probe()
+			probeKey := client.ObjectKeyFromObject(probe)
+			underlying := newClient(t, append(tc.objects(), probe)...)
+			stale := fetch(t, ctx, underlying, probeKey, &v1alpha1.CheckRun{})
+			lagging := false
+			c, counted := countWritesOf(laggingClient(underlying, stale, &lagging), probeKey.Name)
+			r := newRunReconciler(c, passLine, nil)
+
+			// The run is refused once and adopted right after the refusal:
+			// one status write and one owner patch.
+			expectReconcile(t, ctx, r, req("ns", "probe"), ticked, nil)
+			refused := requirePhase(t, ctx, underlying, probeKey, v1alpha1.CheckRunError, tc.wantReason)
+			requireEvents(t, r.Recorder, "Warning "+tc.wantReason)
+			if want := (writes{patch: 1, status: 1}); *counted != want {
+				t.Fatalf("writes = %+v, want %+v", *counted, want)
+			}
+
+			// next is looked at while the cache still shows probe as queued:
+			// the stale copy must end in a conflict, not in a second refusal
+			// with a second event.
+			next := manualRunOf("next", "t2", "w1")
+			if err := underlying.Create(ctx, next); err != nil {
+				t.Fatalf("creating CheckRun: %v", err)
+			}
+			lagging = true
+			expectReconcile(t, ctx, r, req("ns", "next"), ticked, nil)
+			lagging = false
+
+			again := fetch(t, ctx, underlying, probeKey, &v1alpha1.CheckRun{})
+			if !reflect.DeepEqual(refused.Status, again.Status) || again.ResourceVersion != refused.ResourceVersion {
+				t.Errorf("the lagging pass wrote the refused run again:\nfirst  %s %s\nsecond %s %s",
+					refused.ResourceVersion, refused.Status.FinishedTime, again.ResourceVersion, again.Status.FinishedTime)
+			}
+			if want := (writes{patch: 1, status: 1}); *counted != want {
+				t.Errorf("writes = %+v after the lagging pass, want %+v", *counted, want)
+			}
+			requireEvents(t, r.Recorder)
+			requirePhase(t, ctx, underlying, client.ObjectKeyFromObject(next), v1alpha1.CheckRunRunning, "")
+		})
+	}
 }
 
 // A refused run takes no capacity: being the older run of the pass, it would

@@ -212,7 +212,7 @@ func TestEngineMetricsAreRegisteredOnce(t *testing.T) {
 		kind   dto.MetricType
 		labels []string
 	}{
-		{metricRunsTotal, dto.MetricType_COUNTER, []string{"namespace", "test", "node", "trigger", "phase"}},
+		{metricRunsTotal, dto.MetricType_COUNTER, []string{"namespace", "test", "node", "trigger", "phase", "reason"}},
 		{metricRunDuration, dto.MetricType_HISTOGRAM, []string{"namespace", "test", "node"}},
 		{metricRunQueue, dto.MetricType_HISTOGRAM, []string{"namespace", "test"}},
 		{metricRunsActive, dto.MetricType_GAUGE, []string{"phase"}},
@@ -341,10 +341,10 @@ func TestObserveRunRecordsTheOutcome(t *testing.T) {
 		Spec:       v1alpha1.CheckRunSpec{Test: "outcome", Node: "n1"},
 	}
 	succeeded := map[string]string{
-		"namespace": "metrics", "test": "outcome", "node": "n1", "trigger": "Schedule", "phase": "Succeeded",
+		"namespace": "metrics", "test": "outcome", "node": "n1", "trigger": "Schedule", "phase": "Succeeded", "reason": "",
 	}
 	failed := map[string]string{
-		"namespace": "metrics", "test": "outcome", "node": "n1", "trigger": "Trigger", "phase": "Failed",
+		"namespace": "metrics", "test": "outcome", "node": "n1", "trigger": "Trigger", "phase": "Failed", "reason": "",
 	}
 	duration := map[string]string{"namespace": "metrics", "test": "outcome", "node": "n1"}
 
@@ -375,6 +375,44 @@ func TestObserveRunRecordsTheOutcome(t *testing.T) {
 	}
 	if got := added.buckets[2.5]; got != 2 {
 		t.Errorf("%d runs took at most 2.5s, want 2", got)
+	}
+}
+
+// CountRun is the counting half of ObserveRun, callable on its own for the
+// runs that never started: a run refused at dispatch carries a phase and a
+// reason but no duration, and it counts like every other final run.
+func TestCountRunCountsEveryFinalRun(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  *v1alpha1.CheckRun
+		want map[string]string
+	}{
+		{
+			name: "a run refused at dispatch",
+			run: &v1alpha1.CheckRun{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "metrics", Name: "r1"},
+				Spec:       v1alpha1.CheckRunSpec{Test: "count", Node: "n1", Trigger: v1alpha1.TriggerManual},
+				Status:     v1alpha1.CheckRunStatus{Phase: v1alpha1.CheckRunError, Reason: "TestNotFound"},
+			},
+			want: map[string]string{
+				"namespace": "metrics", "test": "count", "node": "n1", "trigger": "Manual", "phase": "Error", "reason": "TestNotFound",
+			},
+		},
+		{
+			name: "a zero run counts under empty labels",
+			run:  &v1alpha1.CheckRun{},
+			want: map[string]string{
+				"namespace": "", "test": "", "node": "", "trigger": "", "phase": "", "reason": "",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := value(t, metricRunsTotal, tc.want)
+			CountRun(tc.run, string(tc.run.Spec.Trigger))
+			if got := value(t, metricRunsTotal, tc.want) - before; got != 1 {
+				t.Errorf("CountRun added %v to the series %v, want 1", got, tc.want)
+			}
+		})
 	}
 }
 
