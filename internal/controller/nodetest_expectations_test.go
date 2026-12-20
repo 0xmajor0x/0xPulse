@@ -95,7 +95,7 @@ func TestSetConditionsCountsOnlyMetricOutputsAsDeclared(t *testing.T) {
 			plugin.Spec.Outputs = tc.outputs
 
 			var status v1alpha1.NodeTestStatus
-			setConditions(&status, test, true, plugin, []string{"w1"}, nil)
+			setConditions(&status, test, true, plugin, []string{"w1"}, nil, nil)
 
 			got := findCondition(t, status.Conditions, ConditionExpectations)
 			if got.Status != tc.wantStatus || got.Reason != tc.wantReason || got.Message != tc.wantMessage {

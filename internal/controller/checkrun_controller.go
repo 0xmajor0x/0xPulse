@@ -680,7 +680,8 @@ func (r *CheckRunReconciler) refuseUndispatchable(ctx context.Context, run *v1al
 
 // refuseNotEngineMade ends a run that claims a trigger the engine uses but is
 // not shaped like a run the engine makes: a scheduled run without the slot it
-// was named from, or any run whose name is not what the engine would have
+// was named from, a trigger run whose nonce is longer than the cap the engine
+// takes, or any run whose name is not what the engine would have
 // computed from its spec and, for a trigger run, from the nonce it stamps on
 // the runs it makes (#31). It only runs when --manual-runs-targets-only is
 // on; manual runs are the business of refuseUntargeted. A run that carries no
@@ -703,6 +704,14 @@ func (r *CheckRunReconciler) refuseNotEngineMade(ctx context.Context, run *v1alp
 		r.refuse(ctx, run, test, engine.ReasonNotEngineMade,
 			fmt.Sprintf("NodeTest %q on node %q: CheckRun claims trigger %q without a scheduledTime, and the engine names a scheduled run from the slot it belongs to",
 				test.Name, run.Spec.Node, engine.TriggerOf(run)))
+		return true
+	case !ok && engine.TriggerOf(run) == v1alpha1.TriggerByEvent && len(run.Annotations[v1alpha1.AnnotationTrigger]) > engine.MaxTriggerNonceBytes:
+		// A trigger run whose nonce is longer than the cap: the engine
+		// refuses such a nonce in the NodeTest and fires no run of it, so a
+		// run that carries one was not made by the engine.
+		r.refuse(ctx, run, test, engine.ReasonNotEngineMade,
+			fmt.Sprintf("NodeTest %q on node %q: the nonce under the %s annotation is longer than engine.MaxTriggerNonceBytes (%d), and the engine does not make a run of it",
+				test.Name, run.Spec.Node, v1alpha1.AnnotationTrigger, engine.MaxTriggerNonceBytes))
 		return true
 	case !ok && engine.TriggerOf(run) == v1alpha1.TriggerByEvent:
 		// A trigger run without the nonce: the engine stamps the nonce of
