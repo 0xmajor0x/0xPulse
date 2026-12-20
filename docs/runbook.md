@@ -180,9 +180,11 @@ run/evaluated; `TimedOut` = it did not meet the deadline.
 | `PluginNotFound` | Error | The Plugin referenced by the NodeTest is missing | `kubectl get nhplug -n <ns>`; the test will be `Ready=False` | Restore the Plugin (or fix `spec.plugin` in the NodeTest) |
 | `InvalidParams` | Error | `spec.params` did not pass the build/validation of the plugin input | `.status.message` - the error text | Compare the NodeTest `params` with the plugin contract |
 | `NodeNotTargeted` | Error | A manual CheckRun names a node that its NodeTest does not target: it is in `spec.excludeNodes`, it is a control-plane node while `includeControlPlane` is `false`, its labels do not match `spec.nodeSelector`, or the engine does not know the node. Only with `--manual-runs-targets-only` | `.status.message` names the node and the NodeTest; `kubectl get nhtest <test> -n <ns> -o yaml` | Point the run at a target node, widen the targets of the NodeTest, or start the manager without the flag |
+| `NotEngineMade` | Error | The run claims the trigger of the engine (`spec.trigger` `Schedule` or `Trigger`) but is not shaped like a run the engine makes: a scheduled run without the name `<test>.<node>.<slot unix>` from its `spec.scheduledTime`, or a trigger run without the name `<test>.<node>.trg-<hash nonce>` for its `nodehealth.io/trigger` annotation. Takes no capacity, gets no Pod. Only with `--manual-runs-targets-only` | `.status.message` names the NodeTest, the node and the trigger | Recreate the run the way the engine shapes its own (a run by hand uses `spec.trigger: Manual`), or start the manager without the flag |
 
-The reasons `TestNotFound` / `NodeNotTargeted` / `PluginNotFound` / `InvalidParams` are set right at
-dispatch - no Pod is created at all in this case.
+The reasons `TestNotFound` / `NodeNotTargeted` / `NotEngineMade` / `PluginNotFound` / `InvalidParams` are set right at
+dispatch - no Pod is created at all in this case (`NodeNotTargeted` and `NotEngineMade`
+only while the manager runs with `--manual-runs-targets-only`).
 
 ### 2.2 NodeHealth reasons
 
@@ -242,7 +244,8 @@ The manager also accepts: `--pod-start-timeout` (default 30s - the
 threshold for `PodStuck`), `--keep-failed-pods` (keep the Pods of unsuccessful runs
 for debugging, §1.4), `--manual-runs-targets-only` (off by default; with it a
 manual CheckRun on a node its NodeTest does not target ends as `Error`/`NodeNotTargeted`,
-§2.1), `--pprof-bind-address` (profiling), the worker pool
+and a run that claims the trigger of the engine without the name of a slot or the nonce
+of a trigger ends as `Error`/`NotEngineMade`, §2.1), `--pprof-bind-address` (profiling), the worker pool
 `--nodetest-concurrency` / `--checkrun-concurrency` / `--nodehealth-concurrency`.
 
 Check after the change:
