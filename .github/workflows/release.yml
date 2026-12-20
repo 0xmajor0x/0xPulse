@@ -362,7 +362,10 @@ jobs:
             fi
             printf '%s\n' "$digest" > "$RUNNER_TEMP/final/$image"
             echo "$image manifest: $(docker buildx imagetools inspect "$IMAGE_PREFIX/$image:$TAG" --format '{{json .Manifest}}')"
-            platforms="$(docker buildx imagetools inspect "$IMAGE_PREFIX/$image:$TAG" --format '{{range .Image.Manifests}}{{.Platform.OS}}/{{.Platform.Architecture}}{{"\n"}}{{end}}' | LC_ALL=C sort | tr '\n' ' ')"
+            # For an index the platforms of the entries are under
+            # .Manifest.Manifests; .Image is a map keyed by platform, and its
+            # .Manifests is nil.
+            platforms="$(docker buildx imagetools inspect "$IMAGE_PREFIX/$image:$TAG" --format '{{range .Manifest.Manifests}}{{.Platform.OS}}/{{.Platform.Architecture}}{{"\n"}}{{end}}' | LC_ALL=C sort | tr '\n' ' ')"
             if [[ "$platforms" != "linux/amd64 linux/arm64 " ]]; then
               echo "::error::$IMAGE_PREFIX/$image:$TAG lists [$platforms], want exactly linux/amd64 and linux/arm64" >&2
               exit 1
